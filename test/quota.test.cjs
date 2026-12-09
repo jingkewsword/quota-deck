@@ -692,7 +692,7 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     showRecommended: true,
     rateForecastMode: 'simple',
     rateLogScale: false,
-    predictRate: false,
+    predictRate: true,
     cardOpacity: 'medium',
     visible: ['glm', 'codex'],
     collapsed: { glm: false, codex: false },

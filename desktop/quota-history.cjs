@@ -435,7 +435,9 @@ function buildSeries(samples, win, predictRate = false, forecast = null) {
     forecastRun.push([point.t, point.x])
   }
   return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
-    rateProfile: forecast ? calendarProfile(samples, win, forecast) : predictRate ? consumptionProfile(samples, win) : null }
+    rateProfile: forecast && forecast.mode !== 'simple'
+      ? calendarProfile(samples, win, forecast)
+      : (forecast?.mode === 'simple' || predictRate) ? consumptionProfile(samples, win) : null }
 }
 
 module.exports = { samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,

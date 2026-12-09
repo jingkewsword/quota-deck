@@ -29,7 +29,7 @@ function fixtures(shapes, plan='plus', cap=false) {
 test('four modes migrate legacy preferences and survive unrelated edits',()=>{
   assert.equal(normalizePreferences({}).rateForecastMode,'simple')
   assert.equal(normalizePreferences({showRecommended:false}).rateForecastMode,'off')
-  assert.equal(normalizePreferences({predictRate:true}).rateForecastMode,'complex')
+  assert.equal(normalizePreferences({predictRate:true}).rateForecastMode,'simple')
   const daily=applyPreferencesPatch({}, {rateForecastMode:'daily'})
   assert.equal(daily.rateForecastMode,'daily')
   assert.equal(applyPreferencesPatch(daily,{rateForecastMode:'unknown',theme:'light'}).rateForecastMode,'daily')
@@ -61,7 +61,7 @@ test('period, plan changes and capped intervals do not train a fabricated peak',
   assert.equal(series(fixtures([[-1,[17]]],'pro'),'daily','plus'),null)
   assert.equal(series(fixtures([[-1,[17]]],'plus',true),'daily'),null)
   const f=fixtures([[-1,[17]]])
-  assert.equal(series(f,'simple'),null)
+  assert.equal(series(f,'off'),null)
   assert.equal(buildSeries(f,{...window,periodMs:5*HOUR},false,{mode:'complex',planType:'plus'}).rateProfile,null)
   assert.equal(samplesFrom({provider:'codex',timestampMs:today,data:{planType:'plus', windows:[
     {...window,usedPercent:40},
@@ -99,4 +99,17 @@ test('a midnight peak survives changing the local date, including after a quiet 
   assert.equal(midnight.length,2)
   assert.ok(midnight.every(p=>p[1]>points[0][1]))
   assert.ok(Math.abs(area(points)-12)<1e-9)
+})
+
+test('simple restores the exact original wavy rate line and falls back with sparse history',()=>{
+  const samples=fixtures([[-3,[17,17.25]],[-2,[17,17.25]],[-1,[17,17.25]]])
+  const legacy=buildSeries(samples,window,true).rateProfile
+  const simple=series(samples,'simple')
+  assert.ok(legacy)
+  assert.deepEqual(simple,legacy)
+  const rates=predictedRates(simple,today,date(2),40)
+  assert.deepEqual(rates,predictedRates(legacy,today,date(2),40))
+  assert.ok(Math.max(...rates.map(p=>p[1]))>Math.min(...rates.map(p=>p[1])))
+  assert.equal(series(samples.slice(-1),'simple'),null)
+  assert.equal(series(samples,'off'),null)
 })

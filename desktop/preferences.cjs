@@ -10,10 +10,10 @@ function applyRateForecast(preferences, update) {
   } else if (update.showRecommended === false) {
     preferences.rateForecastMode = 'off'
   } else if (typeof update.predictRate === 'boolean' || (update.showRecommended === true && preferences.rateForecastMode === 'off')) {
-    preferences.rateForecastMode = update.predictRate ? 'complex' : 'simple'
+    preferences.rateForecastMode = 'simple'
   }
   preferences.showRecommended = preferences.rateForecastMode !== 'off'
-  preferences.predictRate = preferences.rateForecastMode === 'complex'
+  preferences.predictRate = preferences.rateForecastMode === 'simple' || preferences.rateForecastMode === 'complex'
 }
 
 const CHART_KEYS = ['balanceChart', 'rateChart']
@@ -76,7 +76,7 @@ function normalizePreferences(value, extraIds = []) {
     showRecommended: true,
     rateForecastMode: 'simple',
     rateLogScale: false,
-    predictRate: false,
+    predictRate: true,
     cardOpacity: 'medium',
     visible: [...ids],
     collapsed: { glm: false, codex: false },
