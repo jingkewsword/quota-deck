@@ -173,11 +173,61 @@
     }
     return value
   }
+  function calendarRates(profile, now, end, remaining) {
+    if (end - now > 7 * DAY_MS + 1000) return null
+    const pieces = []
+    let totalWeight = 0
+    for (let t = now; t < end;) {
+      const date = new Date(t)
+      const midnight = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime()
+      const to = Math.min(end, midnight)
+      const hours = (to - t) / HOUR_MS
+      if (!(hours > 0)) return null
+      const weekend = date.getDay() === 0 || date.getDay() === 6
+      const day = Math.floor(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / DAY_MS)
+      const preference = weekend ? profile.weekend : profile.weekday
+      const cadence = profile.cadence
+      const onCadence = cadence && day > cadence.last && (day - cadence.last) % cadence.days === 0
+      const scale = preference?.scale ?? (onCadence ? 1.8 : 1)
+      // Full days receive equal amounts in daily mode; partial days use their available hours.
+      const dailyWeight = hours * Math.max(0, scale)
+      const peaks = preference?.peaks ?? (onCadence && cadence.peaks.length ? cadence.peaks : profile.peaks)
+      const segments = Math.max(2, Math.ceil((to - t) / 900000))
+      const points = []
+      let area = 0
+      let maxShape = 0
+      for (let i = 0; i <= segments; i++) {
+        const time = i === segments ? to : t + (to - t) * i / segments
+        const local = ((localHour(time / HOUR_MS) % 24) + 24) % 24
+        let shape = 0
+        for (const { hour, weight } of peaks) {
+          const delta = Math.abs(local - hour)
+          const distance = Math.min(delta, 24 - delta)
+          if (distance < profile.width) shape += weight * (1 + Math.cos(Math.PI * distance / profile.width)) / 2
+        }
+        maxShape = Math.max(maxShape, shape)
+        const rate = 0.06 + shape
+        if (i) area += (points[i-1][1] + rate) / 2 * (time - points[i-1][0]) / HOUR_MS
+        points.push([time,rate])
+      }
+      // If the usual peak has already passed, don't invent a new time today.
+      pieces.push({ points, area: maxShape < 0.02 ? hours : area, dailyWeight, flat: maxShape < 0.02 })
+      totalWeight += dailyWeight
+      t = to
+    }
+    if (!totalWeight) return null
+    return pieces.flatMap(({points,area,dailyWeight,flat}) => {
+      const ratio = remaining * dailyWeight / totalWeight / area
+      return points.map(([time,rate])=>[time, (flat ? 1 : rate) * ratio])
+    })
+  }
+
   // 曲线按折线绘制，用同一组端点的梯形积分精确分配剩余额度。
   function predictedRates(profile, now, end, remaining) {
     if (!(end > now) || !Number.isFinite(remaining) || remaining < 0) return []
     const flat = remaining * 3600000 / (end - now)
     if (!profile || !remaining) return [[now, flat], [end, flat]]
+    if (profile.calendar) return calendarRates(profile, now, end, remaining) ?? [[now, flat], [end, flat]]
     const segments = Math.ceil((end - now) / 900000)
     const points = []
     let integral = 0

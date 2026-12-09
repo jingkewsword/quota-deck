@@ -2,6 +2,20 @@
 
 const PROVIDER_IDS = ['glm', 'codex']
 const CHART_HEIGHTS = { high: '高', medium: '中', low: '低', off: '关闭' }
+const RATE_FORECAST_MODES = { off: '关闭预测', simple: '简单预测', daily: '均分预测', complex: '复杂预测' }
+
+function applyRateForecast(preferences, update) {
+  if (typeof update.rateForecastMode === 'string' && Object.hasOwn(RATE_FORECAST_MODES, update.rateForecastMode)) {
+    preferences.rateForecastMode = update.rateForecastMode
+  } else if (update.showRecommended === false) {
+    preferences.rateForecastMode = 'off'
+  } else if (typeof update.predictRate === 'boolean' || (update.showRecommended === true && preferences.rateForecastMode === 'off')) {
+    preferences.rateForecastMode = update.predictRate ? 'complex' : 'simple'
+  }
+  preferences.showRecommended = preferences.rateForecastMode !== 'off'
+  preferences.predictRate = preferences.rateForecastMode === 'complex'
+}
+
 const CHART_KEYS = ['balanceChart', 'rateChart']
 const THEMES = { dark: '深色', light: '浅色', system: '跟随系统' }
 // 至少显示一家：全关时回退为全部显示。
@@ -60,6 +74,7 @@ function normalizePreferences(value, extraIds = []) {
     rateChart: 'off',
     showForecast: true,
     showRecommended: true,
+    rateForecastMode: 'simple',
     rateLogScale: false,
     predictRate: false,
     cardOpacity: 'medium',
@@ -75,9 +90,10 @@ function normalizePreferences(value, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate']) {
+  for (const key of ['showForecast', 'rateLogScale']) {
     if (typeof value[key] === 'boolean') preferences[key] = value[key]
   }
+  applyRateForecast(preferences, value)
   if (typeof value.showMcp === 'boolean') preferences.showMcp = value.showMcp
   if (typeof value.codexDaily === 'boolean') preferences.codexDaily = value.codexDaily
   if (typeof value.cardOpacity === 'string' && CARD_OPACITIES[value.cardOpacity])
@@ -109,9 +125,10 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate']) {
+  for (const key of ['showForecast', 'rateLogScale']) {
     if (typeof update[key] === 'boolean') next[key] = update[key]
   }
+  applyRateForecast(next, update)
   if (typeof update.showMcp === 'boolean') next.showMcp = update.showMcp
   if (typeof update.codexDaily === 'boolean') next.codexDaily = update.codexDaily
   if (typeof update.cardOpacity === 'string' && CARD_OPACITIES[update.cardOpacity])
@@ -132,4 +149,4 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   return next
 }
 
-module.exports = { CHART_HEIGHTS, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch, effectiveVisible }
+module.exports = { CHART_HEIGHTS, RATE_FORECAST_MODES, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch, effectiveVisible }

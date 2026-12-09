@@ -20,7 +20,7 @@ const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
   FONT_SIZES,
-  CHART_HEIGHTS,
+  CHART_HEIGHTS, RATE_FORECAST_MODES,
   THEMES,
   CARD_OPACITIES,
   PROVIDER_IDS,
@@ -194,7 +194,10 @@ function state() {
   if (preferences.balanceChart !== 'off' || preferences.rateChart !== 'off') {
     const lastTime = samples.at(-1)?.t
     const windows = providers.codex?.data?.windows || samples.filter((sample) => sample.t === lastTime)
-    charts = windows.map((win) => buildSeries(samples, win, preferences.predictRate && preferences.showRecommended && preferences.rateChart !== 'off'))
+    charts = windows.map((win) => buildSeries(samples, win, false, {
+      mode: preferences.rateChart === 'off' ? 'off' : preferences.rateForecastMode,
+      planType: providers.codex?.data?.planType
+    }))
   }
   return {
     charts,
@@ -942,7 +945,7 @@ function menu() {
     ] },
     ...[
       ['balanceChart', '余额趋势图', 'showForecast', '显示预测线'],
-      ['rateChart', '消耗速率图', 'showRecommended', '显示推荐速率线']
+      ['rateChart', '消耗速率图']
     ].map(([key, label, lineKey, lineLabel]) => ({
       label,
       submenu: [
@@ -953,19 +956,14 @@ function menu() {
           click: () => setPreferences({ [key]: height })
         })),
         { type: 'separator' },
-        {
-          label: lineLabel,
-          type: 'checkbox',
-          checked: preferences[lineKey],
+        ...(key === 'balanceChart' ? [{
+          label: lineLabel, type: 'checkbox', checked: preferences[lineKey],
           click: () => setPreferences({ [lineKey]: !preferences[lineKey] })
-        },
+        }] : Object.entries(RATE_FORECAST_MODES).map(([mode, text]) => ({
+          label: text, type: 'radio', checked: preferences.rateForecastMode === mode,
+          click: () => setPreferences({ rateForecastMode: mode })
+        }))),
         ...(key === 'rateChart' ? [{
-          label: '预测速率线',
-          type: 'checkbox',
-          enabled: preferences.showRecommended,
-          checked: preferences.predictRate,
-          click: () => setPreferences({ predictRate: !preferences.predictRate })
-        }, {
           label: '对数坐标',
           type: 'checkbox',
           checked: preferences.rateLogScale,
@@ -1453,7 +1451,7 @@ async function runSmoke() {
     })
   })()`)
   assert.deepEqual(alignedMarkers, [true, true], 'both chart time markers align with the quota bar')
-  chartMenu('消耗速率图').find(item => item.label === '显示推荐速率线').click()
+  chartMenu('消耗速率图').find(item => item.label === '关闭预测').click()
   await probeWhen(`p => prefs().showRecommended === false`)
   const scaleWithoutGuide = await win.webContents.executeJavaScript(`(() => {
     const now = Date.now()

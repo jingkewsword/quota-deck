@@ -113,7 +113,7 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
   const showRecommendation = !balance && prefs().showRecommended !== false && Boolean(latestBalance)
   const recommendation = now => showRecommendation && now < series.end && now >= series.start
     ? Math.max(0, latestBalance[1]) * 3600000 / (series.end - now) : null
-  const predict = showRecommendation && prefs().predictRate
+  const predict = showRecommendation && (prefs().predictRate || prefs().rateForecastMode === 'daily')
   const guidePoints = now => {
     const rate = recommendation(now)
     if (rate == null) return []
@@ -146,11 +146,12 @@ function historyChart(kind, height, series, renderTime = Date.now()) {
       if (displayedPoints.length < 2) return
       const box = svg.getBoundingClientRect()
       const t = series.start + (event.clientX - box.left) / box.width * (series.end - series.start)
-      const first = displayedPoints[0][0]
-      const last = displayedPoints.at(-1)[0]
-      const index = Math.max(0, Math.min(1, (t - first) / (last - first))) * (displayedPoints.length - 1)
-      const i = Math.min(Math.floor(index), displayedPoints.length - 2)
-      const rate = displayedPoints[i][1] + (displayedPoints[i + 1][1] - displayedPoints[i][1]) * (index - i)
+      const next = displayedPoints.findIndex(([time]) => time > t)
+      const i = next < 0 ? displayedPoints.length - 2 : Math.max(0, next - 1)
+      const [t0, v0] = displayedPoints[i]
+      const [t1, v1] = displayedPoints[i + 1]
+      const fraction = t1 > t0 ? Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) : 1
+      const rate = v0 + (v1 - v0) * fraction
       guideHit.dataset.tooltip = '预测速率 ' + format.formatNumber(rate * 24) + ' % / 天' +
         (series.rateProfile ? '' : '（均摊）')
       if (tooltipTarget === guideHit) tooltip.textContent = guideHit.dataset.tooltip

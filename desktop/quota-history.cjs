@@ -34,6 +34,9 @@ function samplesFrom(record) {
   const interval = record.sampleIntervalMs ?? 300000
   if (!Number.isSafeInteger(interval) || interval <= 0 || interval > MAX_INTERVAL_MS) return []
   const result = []
+  const rawPlan = record.data?.planType
+  const planType = typeof rawPlan === 'string' && /^[a-z0-9_-]{1,32}$/i.test(rawPlan) ? rawPlan : null
+  const shortCapped = windows.some(w => w?.periodMs === 5 * HOUR_MS && w.usedPercent === 100)
   for (const w of windows) {
     const id = w?.id === 'primary_window' ? 'primary_window'
       : w?.id === 'secondary_window' ? 'secondary_window' : null
@@ -42,7 +45,9 @@ function samplesFrom(record) {
         !inSampleWindow(record.timestampMs, w.resetAt, w.periodMs)) continue
     result.push({
       id, resetAt: w.resetAt, periodMs: w.periodMs,
-      t: record.timestampMs, x: 100 - w.usedPercent, interval
+      t: record.timestampMs, x: 100 - w.usedPercent, interval,
+      ...(planType ? { planType } : {}),
+      ...(shortCapped && w.periodMs === WEEK_MS ? { shortCapped: true } : {})
     })
     if (result.length === 2) break
   }
@@ -170,7 +175,7 @@ function forecastRate(run) {
   return Math.max(0, (beginning - lastBalance) / 24)
 }
 // 分桶保留绝对时间以验证跨日周期；日内相位按每个时刻的本地时间计算。
-function consumptionHours(samples, win) {
+function consumptionHours(samples, win, excludeCapped = false) {
   const bins = new Map()
   let previous
   for (const sample of samples) {
@@ -181,7 +186,7 @@ function consumptionHours(samples, win) {
     }
     const prior = previous
     previous = sample
-    if (!prior) continue
+    if (!prior || (excludeCapped && (prior.x <= 0 || prior.shortCapped || sample.shortCapped))) continue
     const dt = sample.t - prior.t
     if (!Number.isSafeInteger(sample.t) || !Number.isSafeInteger(prior.t) ||
         !Number.isSafeInteger(sample.interval) || sample.interval <= 0 ||
@@ -286,7 +291,114 @@ function consumptionProfile(samples, win) {
   return profile
 }
 
-function buildSeries(samples, win, predictRate = false) {
+const PEAK_WIDTH = 2.5
+function calendarDay(t) {
+  const d = new Date(t)
+  return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / (24 * HOUR_MS))
+}
+function isWeekend(day) {
+  const weekday = new Date(day * 24 * HOUR_MS).getUTCDay()
+  return weekday === 0 || weekday === 6
+}
+function circularDistance(left, right) {
+  const diff = Math.abs(left - right)
+  return Math.min(diff, 24 - diff)
+}
+
+// One template by default; accept a second peak only with repeated support.
+function peakTemplate(days, complex) {
+  const active = days.filter(d => d.used > 0)
+  if (!active.length) return []
+  const slots = Array(24).fill(0)
+  for (const day of active) {
+    for (let h = 0; h < 24; h++) slots[h] += day.slots[h] / day.used
+  }
+  const smoothed = slots.map((v, h) => 0.6 * v + 0.2 * (slots[(h + 23) % 24] + slots[(h + 1) % 24]))
+  const ranked = smoothed.map((v, h) => [h, v]).sort((a, b) => b[1] - a[1])
+  const [primary, score] = ranked[0]
+  if (score < active.length / 12) return []
+  // Center at the weighted time in the winning hour and its neighbors.
+  const center = hour => {
+    let offset = 0
+    let mass = 0
+    for (const d of active) {
+      for (const { local, used } of d.parts) {
+        const delta = (local - (hour + 0.5) + 36) % 24 - 12
+        if (Math.abs(delta) <= 1.5) { offset += delta * used / d.used; mass += used / d.used }
+      }
+    }
+    return ((hour + 0.5 + (mass ? offset / mass : 0)) + 24) % 24
+  }
+  const supports = h => active.filter(d => {
+    const localShare = [23, 0, 1].reduce((sum, offset) => sum + d.slots[(h + offset) % 24], 0) / d.used
+    return localShare >= 0.16
+  }).length
+  const secondary = complex && active.length >= 3 && supports(primary) >= 3
+    ? ranked.find(([h, v]) => circularDistance(h, primary) >= 4 &&
+      v >= score * 0.35 && supports(h) >= Math.max(3, Math.ceil(active.length / 2)))
+    : null
+  return secondary
+    ? [{ hour: center(primary), weight: score }, { hour: center(secondary[0]), weight: secondary[1] }]
+    : [{ hour: center(primary), weight: 1 }]
+}
+
+function calendarProfile(samples, win, { mode, planType }) {
+  if (!['daily', 'complex'].includes(mode) || win.periodMs !== WEEK_MS || !Number.isFinite(win.resetAt)) return null
+  const start = win.resetAt - WEEK_MS
+  const lower = start - (mode === 'complex' ? WEEK_MS : 0)
+  const currentPlan = typeof planType === 'string' && planType ? planType : null
+  const endSample = samples.at(-1)?.t
+  if (!Number.isFinite(endSample)) return null
+  const usable = samples.filter(p => p.id === win.id && p.periodMs === WEEK_MS &&
+    p.t >= lower && p.t <= win.resetAt &&
+    (currentPlan ? p.planType === currentPlan : p.t >= start && !p.planType))
+    .sort((a,b) => a.t - b.t)
+  // Keep the observed time to distinguish unseen dates from genuine quiet dates.
+  const bins = consumptionHours(usable, win, true)
+  const byDay = new Map()
+  const today = calendarDay(endSample)
+  for (const { h, durationMs, used } of bins) {
+    const t = h * HOUR_MS
+    const id = calendarDay(t)
+    if (id >= today) continue
+    const day = byDay.get(id) || { id, slots: Array(24).fill(0), hours: 0, used: 0, parts: [] }
+    const local = ((localHour(h) % 24) + 24) % 24
+    day.slots[Math.floor(local)] += used
+    day.hours += durationMs / HOUR_MS
+    day.used += used
+    if (used > 0) day.parts.push({ local, used })
+    byDay.set(id, day)
+  }
+  const days = [...byDay.values()].filter(d => d.hours >= (mode === 'daily' ? 4 : 8))
+  const peaks = peakTemplate(days, mode === 'complex')
+  if (!peaks.length) return null
+  if (mode === 'daily') return { calendar: true, peaks, width: PEAK_WIDTH }
+  const regular = days.filter(d => d.hours >= 14)
+  const weekdays = regular.filter(d => !isWeekend(d.id))
+  const weekends = regular.filter(d => isWeekend(d.id))
+  const average = list => list.reduce((sum,d) => sum + d.used,0) / list.length
+  const weekdayRate = average(weekdays)
+  const weekendRate = average(weekends)
+  const different = weekdays.length >= 3 && new Set(weekends.map(d =>
+    d.id - (new Date(d.id * 24 * HOUR_MS).getUTCDay() === 0 ? 1 : 0))).size >= 2 &&
+    Math.max(weekdayRate, weekendRate) > 1.4 * Math.min(weekdayRate, weekendRate)
+  const median = list => list.toSorted((a,b)=>a-b)[Math.floor(list.length / 2)]
+  const active = regular.filter(d => d.used > 0)
+  const middle = median(active.map(d => d.used))
+  const heavy = active.filter(d => d.used > 1.6 * middle)
+  const last = heavy.slice(-4)
+  const gaps = last.slice(1).map((d,i)=>d.id - last[i].id)
+  const cadence = gaps.length >= 2 && gaps.every(g => g === 2 || g === 3) &&
+    today - last.at(-1).id <= 3
+    ? { last: last.at(-1).id, days: median(gaps), peaks: peakTemplate(last, true) } : null
+  if (different) return { calendar: true, peaks, width: PEAK_WIDTH,
+    weekday: { peaks: peakTemplate(weekdays,true), scale: weekdayRate },
+    weekend: { peaks: peakTemplate(weekends,true), scale: weekendRate },
+  }
+  return { calendar: true, peaks, width: PEAK_WIDTH, cadence }
+}
+
+function buildSeries(samples, win, predictRate = false, forecast = null) {
   const end = win.resetAt
   const start = end - win.periodMs
   const balance = []
@@ -323,7 +435,7 @@ function buildSeries(samples, win, predictRate = false) {
     forecastRun.push([point.t, point.x])
   }
   return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
-    rateProfile: predictRate ? consumptionProfile(samples, win) : null }
+    rateProfile: forecast ? calendarProfile(samples, win, forecast) : predictRate ? consumptionProfile(samples, win) : null }
 }
 
 module.exports = { samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,
