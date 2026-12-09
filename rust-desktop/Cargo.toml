@@ -1,0 +1,25 @@
+[package]
+name = "quota-deck-rust"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:reqwest", "dep:tokio"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+base64 = "0.22"
+serde_json = "1"
+sha2 = "0.10"
+tauri = { version = "2", optional = true }
+tokio = { version = "1", features = ["macros"], optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"], optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true

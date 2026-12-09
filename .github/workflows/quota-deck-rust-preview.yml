@@ -1,0 +1,50 @@
+name: Quota Deck Rust preview
+on:
+  push:
+    branches: ['feat/rust-rewrite']
+    paths: ['rust-desktop/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-rust-preview.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    if: github.repository == 'jingkewsword/quota-deck'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: rust-desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - name: Run contract tests without live credentials
+        run: |
+          node --test web/bridge.test.cjs
+          cargo test --locked --no-default-features
+      - name: Build Windows x64 preview with Tauri
+        run: npx --yes @tauri-apps/cli@2.13.0 build
+      - name: Smoke-test the original renderer in the Windows WebView
+        run: |
+          $exe = Resolve-Path 'target/release/quota-deck-rust.exe'
+          $profile = Join-Path $env:RUNNER_TEMP 'quota-deck-rust-preview-smoke'
+          $env:CODEX_HOME = $profile
+          Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
+          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(25000)) { Stop-Process -Id $p.Id -Force; throw 'Demo renderer did not signal readiness' }
+          if ($p.ExitCode -ne 0) { throw "Demo process failed: $($p.ExitCode)" }
+      - name: Collect preview installer and portable bundle
+        run: |
+          New-Item -ItemType Directory -Path preview | Out-Null
+          Copy-Item target/release/bundle/nsis/*.exe preview/
+          Compress-Archive -Path target/release/quota-deck-rust.exe,../LICENSE -DestinationPath preview/Quota-Deck-Rust-Preview-win-x64.zip
+          Get-ChildItem preview | Format-Table Name,Length
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: quota-deck-rust-preview-win-x64
+          path: rust-desktop/preview
+          if-no-files-found: error
