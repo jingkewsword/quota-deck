@@ -64,3 +64,7 @@ Codex 窗口优先使用接口提供的有效时长（最长 7 天）；时长�
 想接入自己的额度来源？右键「额外供应商」可打开配置文件，编辑后刷新即可加载；内置 GLM 以相同的 JSON 映射和授权连接机制运行，可参考[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
 
 [MIT License](LICENSE)
+
+## Windows 轻量版实验
+
+[Tauri / WebView2 移植、构建及维护对照](lite/README.md)。Electron 版仍按原方式运行。

@@ -6,3 +6,6 @@ dist/
 !.env.example
 *.pem
 *.key
+
+/lite/dist/
+/src-tauri/target/
