@@ -6,3 +6,9 @@ dist/
 !.env.example
 *.pem
 *.key
+
+# Rust/Tauri preview
+/rust-desktop/dist/
+/rust-desktop/target/
+/rust-desktop/gen/
+/rust-desktop/preview/
