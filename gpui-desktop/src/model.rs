@@ -1,0 +1,110 @@
+use serde_json::{Value, json};
+
+#[derive(Debug, PartialEq)]
+pub struct Meter {
+    pub label: String,
+    pub remaining: f64,
+    pub reset_at: Option<u64>,
+    pub id: Option<String>,
+    pub period_ms: Option<u64>,
+}
+
+pub fn meters(data: &Value) -> impl Iterator<Item = Meter> + '_ {
+    data["windows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| {
+            Some(Meter {
+                label: w["label"].as_str()?.into(),
+                remaining: 100. - w["usedPercent"].as_f64()?.clamp(0., 100.),
+                reset_at: w["resetAt"].as_u64(),
+                id: w["id"].as_str().map(str::to_owned),
+                period_ms: w["periodMs"].as_u64(),
+            })
+        })
+}
+
+pub fn balance_runs(snapshot: &Value, meter: &Meter) -> Vec<Vec<(f32, f32)>> {
+    let (Some(end), Some(id), Some(period)) =
+        (meter.reset_at, meter.id.as_deref(), meter.period_ms)
+    else {
+        return Vec::new();
+    };
+    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else {
+        return Vec::new();
+    };
+    let mut points: Vec<_> = snapshot["history"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let t = r["timestampMs"]
+                .as_u64()
+                .filter(|t| (start..=end).contains(t))?;
+            let w = r["data"]["windows"]
+                .as_array()?
+                .iter()
+                .find(|w| w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
+            let remaining = 100. - w["usedPercent"].as_f64()?;
+            let interval = r["sampleIntervalMs"].as_u64().unwrap_or(300_000);
+            Some((t, remaining, interval))
+        })
+        .collect();
+    points.sort_by_key(|point| point.0);
+    let mut runs = Vec::<Vec<_>>::new();
+    let mut previous: Option<(u64, f64)> = None;
+    for (t, remaining, interval) in points {
+        if previous.is_none_or(|(p, r)| t == p || t - p > interval + interval / 2 || remaining > r)
+        {
+            runs.push(Vec::new());
+        }
+        runs.last_mut()
+            .expect("initialized run")
+            .push(((t - start) as f32 / period as f32, remaining as f32 / 100.));
+        previous = Some((t, remaining));
+    }
+    runs
+}
+
+pub fn demo(now: u64) -> Value {
+    const HOUR: u64 = 3_600_000;
+    let end = now + 24 * 3_600_000;
+    let codex = |used: f64, week: f64| {
+        quota_deck_rust::parse_codex(&json!({
+        "plan_type": "plus", "rate_limit": {
+            "primary_window":{"used_percent":used,"limit_window_seconds":18000,"reset_at":(now+3_600_000)/1000},
+            "secondary_window":{"used_percent":week,"limit_window_seconds":604800,"reset_at":end/1000}
+        }, "rate_limit_reset_credits":{"available_count":2}
+    })).expect("valid demonstration data")
+    };
+    let glm = quota_deck_rust::parse_glm(&json!({"success":true,"data":{"level":"pro","limits":[
+        {"type":"TOKENS_LIMIT","percentage":38,"nextResetTime":now+3_600_000},
+        {"type":"TIME_LIMIT","usage":60,"currentValue":14,"remaining":46}
+    ]}}))
+    .expect("valid demonstration data");
+    let history: Vec<_> = (0..=60)
+        .filter(|i| !(24..31).contains(i))
+        .map(|i| {
+            json!({
+                "provider":"codex","timestampMs":now-(60-i)*HOUR,"sampleIntervalMs":HOUR,
+                "data":codex(29., 11. + i as f64 * 0.75)
+            })
+        })
+        .collect();
+    json!({"providers":{"codex":{"data":codex(29.,56.)},"glm":{"data":glm}},"history":history})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn fixture_uses_the_shared_rust_parsers() {
+        let d = demo(1_800_000_000_000);
+        let m: Vec<_> = meters(&d["providers"]["codex"]["data"]).collect();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1].remaining, 44.);
+        assert_eq!(d["providers"]["glm"]["data"]["others"][0]["current"], 14.);
+        assert_eq!(balance_runs(&d, &m[1]).len(), 2);
+    }
+}

@@ -1,0 +1,49 @@
+name: Quota Deck GPUI
+on:
+  push:
+    branches: ['feat/gpui-rewrite']
+    paths: ['gpui-desktop/**', 'rust-desktop/**', '.github/workflows/quota-deck-gpui.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: gpui-desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test models and shared Rust backend
+        run: |
+          cargo test --locked
+          cargo test --locked --manifest-path ../rust-desktop/Cargo.toml --no-default-features --features providers
+      - name: Build native Windows x64 executable
+        run: cargo build --locked --release
+      - name: Open native window with synthetic data
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path 'target/release/quota-deck-gpui.exe'
+          $scratch = Join-Path $env:RUNNER_TEMP ('qd-gpui-smoke-' + [guid]::NewGuid())
+          $env:CODEX_HOME = $scratch
+          $env:QUOTA_DECK_USER_DATA_DIR = $scratch
+          Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
+          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(25000)) { Stop-Process -Id $p.Id -Force; throw 'GPUI window smoke timed out' }
+          if ($p.ExitCode -ne 0) { throw "GPUI smoke failed: $($p.ExitCode)" }
+          if (Test-Path $scratch) { throw 'Demo unexpectedly wrote to the profile' }
+      - name: Bundle portable executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path preview | Out-Null
+          Compress-Archive -Path target/release/quota-deck-gpui.exe,../LICENSE -DestinationPath preview/Quota-Deck-GPUI-win-x64.zip
+          Get-Item target/release/quota-deck-gpui.exe,preview/*.zip | Format-Table Name,Length
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: quota-deck-gpui-win-x64
+          path: gpui-desktop/preview
+          if-no-files-found: error

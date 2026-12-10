@@ -1,0 +1,356 @@
+use crate::model::{self, Meter};
+use gpui_kit::*;
+use quota_deck_rust::providers;
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Deck {
+    snapshot: Value,
+    runtime: Option<tokio::runtime::Runtime>,
+    live: bool,
+    busy: bool,
+    light: bool,
+    chart: bool,
+    smoke: bool,
+    issue: Option<&'static str>,
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn profile() -> Result<PathBuf, &'static str> {
+    let (var, suffix) = if std::env::var_os("QUOTA_DECK_USER_DATA_DIR").is_some() {
+        ("QUOTA_DECK_USER_DATA_DIR", None)
+    } else {
+        ("APPDATA", Some("quota-deck-community"))
+    };
+    let p = std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("原版数据目录无效")?;
+    Ok(match suffix {
+        Some(s) => p.join(s),
+        None => p,
+    })
+}
+impl Deck {
+    fn refresh(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.smoke {
+            return;
+        }
+        if self.runtime.is_none() {
+            self.runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .ok();
+        }
+        let Some(rt) = &self.runtime else {
+            self.issue = Some("无法启动额度查询");
+            cx.notify();
+            return;
+        };
+        self.busy = true;
+        self.issue = None;
+        let task = rt.spawn(async move {
+            let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
+            let profile = profile();
+            Ok::<_, &'static str>(
+                providers::refresh(&client, profile.as_deref().map_err(|e| *e), 5).await,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await.unwrap_or(Err("额度查询已中止"));
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        this.snapshot = snapshot;
+                        this.live = true;
+                    }
+                    Err(e) => this.issue = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn ink(&self) -> Rgba {
+        if self.light {
+            rgb(0x151d2c)
+        } else {
+            rgb(0xf4f4f5)
+        }
+    }
+    fn panel(&self) -> Rgba {
+        if self.light {
+            rgba(0xf9fafcd1)
+        } else {
+            rgba(0x111215d1)
+        }
+    }
+    fn track(&self) -> Rgba {
+        if self.light {
+            rgba(0x151d2c24)
+        } else {
+            rgba(0xffffff21)
+        }
+    }
+    fn green(&self) -> Rgba {
+        if self.light {
+            rgb(0x08673e)
+        } else {
+            rgb(0x4ade80)
+        }
+    }
+    fn meter(&self, m: &Meter) -> Div {
+        let tone = if m.remaining < 15. {
+            rgb(0xff6568)
+        } else if m.remaining < 40. {
+            rgb(0xeab308)
+        } else {
+            self.green()
+        };
+        let reset = m
+            .reset_at
+            .map(|t| {
+                let min = t.saturating_sub(now()) / 60_000;
+                format!(" · {}h {:02}m 重置", min / 60, min % 60)
+            })
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(format!("{}{reset}", m.label))
+                    .child(format!("{:.0}%", m.remaining)),
+            )
+            .child(
+                div().h(px(5.)).rounded(px(3.)).bg(self.track()).child(
+                    div()
+                        .w(relative(m.remaining as f32 / 100.))
+                        .h_full()
+                        .rounded(px(3.))
+                        .bg(tone),
+                ),
+            )
+    }
+    fn chart(&self, m: &Meter) -> impl IntoElement {
+        let series = model::balance_runs(&self.snapshot, m);
+        let tone = self.green();
+        canvas(
+            |_, _, _| (),
+            move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                for run in &series {
+                    let mut points = run.iter().map(|&(x, y)| {
+                        point(
+                            bounds.origin.x + bounds.size.width * x,
+                            bounds.origin.y + bounds.size.height * (1. - y),
+                        )
+                    });
+                    let Some(first) = points.next() else { continue };
+                    let mut path = PathBuilder::stroke(px(1.5));
+                    path.move_to(first);
+                    for p in points {
+                        path.line_to(p)
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, tone);
+                    }
+                }
+            },
+        )
+        .w_full()
+        .h(px(58.))
+    }
+    fn card(&self, title: &str) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(self.track())
+            .bg(self.panel())
+            .child(div().text_size(px(15.)).child(title.to_owned()))
+    }
+}
+impl Render for Deck {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.smoke {
+            self.smoke = false;
+            let data = &self.snapshot["providers"]["codex"]["data"];
+            let meters: Vec<_> = model::meters(data).collect();
+            assert_eq!(meters.len(), 2);
+            assert_eq!(model::balance_runs(&self.snapshot, &meters[1]).len(), 2);
+            cx.on_next_frame(window, |_, _, cx| cx.quit());
+        }
+        let codex = &self.snapshot["providers"]["codex"];
+        let glm = &self.snapshot["providers"]["glm"];
+        let mut cd = self.card("Codex");
+        if let Some(s) = codex["error"].as_str() {
+            cd = cd.child(s.to_owned());
+        }
+        for m in model::meters(&codex["data"]) {
+            cd = cd.child(self.meter(&m));
+            if self.chart
+                && self.snapshot["history"]
+                    .as_array()
+                    .is_some_and(|h| !h.is_empty())
+            {
+                cd = cd.child(self.chart(&m));
+            }
+        }
+        if let Some(n) = codex["data"]["credits"].as_f64() {
+            cd = cd.child(format!("重置额度 {n}"));
+        }
+        if let Some(n) = self.snapshot["historyNotice"].as_str() {
+            cd = cd.child(n.to_owned());
+        }
+        let mut gl = self.card("GLM Coding Plan");
+        if let Some(s) = glm["error"].as_str() {
+            gl = gl.child(s.to_owned());
+        }
+        if let Some(used) = glm["data"]["tokenWindow"]["usedPercent"].as_f64() {
+            let m = Meter {
+                label: "5h 窗口".into(),
+                remaining: 100. - used,
+                reset_at: glm["data"]["tokenWindow"]["resetAt"].as_u64(),
+                id: None,
+                period_ms: None,
+            };
+            gl = gl.child(self.meter(&m));
+        }
+        for other in glm["data"]["others"].as_array().into_iter().flatten() {
+            if let (Some(label), Some(a), Some(total)) = (
+                other["label"].as_str(),
+                other["current"].as_f64(),
+                other["total"].as_f64(),
+            ) {
+                gl = gl.child(format!("{label} · {a} / {total}"));
+            }
+        }
+        let action = |id: &'static str, text: &'static str| {
+            div()
+                .id(id)
+                .p(px(5.))
+                .rounded(px(5.))
+                .bg(self.track())
+                .child(text)
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(10.))
+            .text_size(px(13.))
+            .text_color(self.ink())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .p(px(5.))
+                    .rounded(px(7.))
+                    .bg(self.panel())
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(if self.live {
+                                "Quota Deck"
+                            } else {
+                                "Quota Deck · 演示"
+                            })
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        action("theme", if self.light { "深色" } else { "浅色" }).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                s.light = !s.light;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        action(
+                            "chart",
+                            if self.chart {
+                                "隐藏图表"
+                            } else {
+                                "显示图表"
+                            },
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.chart = !s.chart;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action(
+                            "refresh",
+                            if self.busy {
+                                "刷新中"
+                            } else if self.live {
+                                "刷新"
+                            } else {
+                                "连接"
+                            },
+                        )
+                        .on_click(cx.listener(Self::refresh)),
+                    )
+                    .child(action("exit", "退出").on_click(|_, _, cx| cx.quit())),
+            )
+            .children(self.issue)
+            .child(cd)
+            .child(gl)
+    }
+}
+
+pub fn run() {
+    let smoke = std::env::args().any(|a| a == "--smoke-test");
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        // A transparent GPUI window without the Base Root's opaque theme background.
+        let bounds = Bounds::centered(None, size(px(392.), px(440.)), cx);
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(342.), px(350.))),
+                ..Default::default()
+            },
+            move |_, cx| {
+                cx.new(|_| Deck {
+                    snapshot: model::demo(now()),
+                    runtime: None,
+                    live: false,
+                    busy: false,
+                    light: false,
+                    chart: true,
+                    smoke,
+                    issue: None,
+                })
+            },
+        );
+        cx.spawn(async move |_| {
+            if let Err(err) = opening.await {
+                eprintln!("GPUI window initialization failed: {err}");
+                std::process::exit(1);
+            }
+        })
+        .detach();
+    });
+}

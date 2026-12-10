@@ -5,7 +5,8 @@ edition = "2021"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:tauri", "dep:tauri-build", "dep:reqwest", "dep:tokio"]
+desktop = ["dep:tauri", "dep:tauri-build", "providers"]
+providers = ["dep:reqwest", "dep:tokio"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
