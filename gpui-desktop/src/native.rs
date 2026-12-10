@@ -1,21 +1,70 @@
-use crate::model::{self, Meter};
-use gpui_kit::*;
-use quota_deck_rust::providers;
+use crate::{
+    model::{self, Meter},
+    windows_shell::{self, TrayAction},
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use quota_deck_rust::{extra_service::ExtraService, providers};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct Deck {
     snapshot: Value,
     runtime: Option<tokio::runtime::Runtime>,
+    shell: windows_shell::Preferences,
+    tray: Option<tray_icon::TrayIcon>,
+    extras: Arc<ExtraService>,
+    suppliers: Vec<Supplier>,
+    extra_history: HashMap<String, Vec<Value>>,
     live: bool,
     busy: bool,
     light: bool,
     chart: bool,
     smoke: bool,
     issue: Option<&'static str>,
+}
+struct Supplier {
+    meta: Value,
+    provider: Value,
+}
+
+async fn approved_sources(service: Arc<ExtraService>, profile: Option<PathBuf>) -> Vec<Supplier> {
+    let Some(profile) = profile else {
+        return Vec::new();
+    };
+    let sources = service.list(&profile).unwrap_or_default();
+    let mut result = Vec::new();
+    // The core re-checks each approval before sending a request. The frontend
+    // never looks up a Key or authorizes an unapproved provider.
+    let enabled: Vec<Value> = sources.into_iter().filter(|s| s["saved"] == true).collect();
+    for group in enabled.chunks(4) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for meta in group.iter().cloned() {
+            let service = service.clone();
+            let path = profile.clone();
+            tasks.spawn(async move {
+                let (Some(id), Some(rev)) = (meta["id"].as_str(), meta["revision"].as_str()) else {
+                    return None;
+                };
+                let provider = match service.refresh(&path, id, rev).await {
+                    Ok(row) => row["provider"].clone(),
+                    Err(error) => serde_json::json!({"data":null,"error":error}),
+                };
+                Some(Supplier { meta, provider })
+            });
+        }
+        while let Some(item) = tasks.join_next().await {
+            if let Ok(Some(item)) = item {
+                result.push(item);
+            }
+        }
+    }
+    result.sort_by(|a, b| a.meta["id"].as_str().cmp(&b.meta["id"].as_str()));
+    result
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -40,6 +89,38 @@ fn profile() -> Result<PathBuf, &'static str> {
 }
 impl Deck {
     fn refresh(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_refresh(cx);
+    }
+    fn apply_suppliers(&mut self, items: Vec<Supplier>) {
+        self.extra_history.retain(|id, _| {
+            items.iter().any(|p| {
+                p.meta["id"] == id.as_str()
+                    && p.provider["data"].is_object()
+                    && self.suppliers.iter().any(|old| {
+                        old.meta["id"] == id.as_str() && old.meta["revision"] == p.meta["revision"]
+                    })
+            })
+        });
+        for item in &items {
+            if item.meta["display"]["balance"] != true {
+                continue;
+            }
+            let (Some(id), Some(t), Some(windows)) = (
+                item.meta["id"].as_str(),
+                item.provider["dataAt"].as_u64(),
+                item.provider["data"]["windows"].as_array(),
+            ) else {
+                continue;
+            };
+            let history = self.extra_history.entry(id.to_owned()).or_default();
+            history.push(serde_json::json!({"timestampMs":t,"sampleIntervalMs":300000,"data":{"windows":windows}}));
+            if history.len() > 2016 {
+                history.remove(0);
+            }
+        }
+        self.suppliers = items;
+    }
+    fn request_refresh(&mut self, cx: &mut Context<Self>) {
         if self.busy || self.smoke {
             return;
         }
@@ -57,19 +138,23 @@ impl Deck {
         };
         self.busy = true;
         self.issue = None;
+        let extras = self.extras.clone();
         let task = rt.spawn(async move {
             let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
             let profile = profile();
-            Ok::<_, &'static str>(
-                providers::refresh(&client, profile.as_deref().map_err(|e| *e), 5).await,
-            )
+            let approved = profile.as_ref().ok().cloned();
+            Ok::<_, &'static str>(tokio::join!(
+                providers::refresh(&client, profile.as_deref().map_err(|e| *e), 5),
+                approved_sources(extras, approved)
+            ))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or(Err("额度查询已中止"));
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(snapshot) => {
+                    Ok((snapshot, suppliers)) => {
+                        this.apply_suppliers(suppliers);
                         this.snapshot = snapshot;
                         this.live = true;
                     }
@@ -80,6 +165,66 @@ impl Deck {
         })
         .detach();
         cx.notify();
+    }
+    fn save_shell(&mut self) {
+        if self.shell.save().is_err() {
+            self.issue = Some("窗口设置未能保存");
+        }
+    }
+    fn start_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = windows_shell::topmost(window, self.shell.topmost);
+        if self.shell.locked {
+            let _ = windows_shell::set_resizable(window, false);
+        }
+        match windows_shell::create_tray() {
+            Ok((tray, mut events)) => {
+                self.tray = Some(tray);
+                window.on_window_should_close(cx, |window, _| !windows_shell::hide(window));
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Some(action) = events.recv().await {
+                        if this
+                            .update_in(cx, |deck, window, cx| match action {
+                                TrayAction::Open => {
+                                    let _ = windows_shell::restore(window);
+                                }
+                                TrayAction::Refresh => {
+                                    if deck.live {
+                                        deck.request_refresh(cx);
+                                    } else {
+                                        let _ = windows_shell::restore(window);
+                                    }
+                                }
+                                TrayAction::Quit => cx.quit(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => self.issue = Some(err),
+        }
+        if !self.smoke {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    executor.timer(Duration::from_secs(300)).await;
+                    if this
+                        .update(cx, |deck, cx| {
+                            if deck.live {
+                                deck.request_refresh(cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
     fn ink(&self) -> Rgba {
         if self.light {
@@ -146,7 +291,9 @@ impl Deck {
             )
     }
     fn chart(&self, m: &Meter) -> impl IntoElement {
-        let series = model::balance_runs(&self.snapshot, m);
+        self.balance_plot(model::balance_runs(&self.snapshot, m))
+    }
+    fn balance_plot(&self, series: Vec<Vec<(f32, f32)>>) -> impl IntoElement {
         let tone = self.green();
         canvas(
             |_, _, _| (),
@@ -194,7 +341,16 @@ impl Render for Deck {
             let meters: Vec<_> = model::meters(data).collect();
             assert_eq!(meters.len(), 2);
             assert_eq!(model::balance_runs(&self.snapshot, &meters[1]).len(), 2);
-            cx.on_next_frame(window, |_, _, cx| cx.quit());
+            cx.on_next_frame(window, |deck, window, cx| {
+                assert!(windows_shell::topmost(window, true));
+                assert!(windows_shell::is_topmost(window));
+                assert!(windows_shell::topmost(window, false));
+                assert!(!windows_shell::is_topmost(window));
+                assert!(deck.tray.is_some(), "native notification-area icon");
+                assert!(windows_shell::hide(window));
+                assert!(windows_shell::restore(window));
+                cx.quit();
+            });
         }
         let codex = &self.snapshot["providers"]["codex"];
         let glm = &self.snapshot["providers"]["glm"];
@@ -241,6 +397,32 @@ impl Render for Deck {
                 gl = gl.child(format!("{label} · {a} / {total}"));
             }
         }
+        let custom: Vec<_> = self
+            .suppliers
+            .iter()
+            .map(|item| {
+                let name = item.meta["name"].as_str().unwrap_or("自定义供应商");
+                let mut card = self.card(name);
+                if let Some(e) = item.provider["error"].as_str() {
+                    card = card.child(e.to_owned());
+                }
+                for m in model::meters(&item.provider["data"]) {
+                    card = card.child(self.meter(&m));
+                    if self.chart && item.meta["display"]["balance"] == true {
+                        if let Some(history) = item.meta["id"]
+                            .as_str()
+                            .and_then(|id| self.extra_history.get(id))
+                        {
+                            let runs = model::balance_history(history, &m);
+                            if !runs.is_empty() {
+                                card = card.child(self.balance_plot(runs));
+                            }
+                        }
+                    }
+                }
+                card
+            })
+            .collect();
         let action = |id: &'static str, text: &'static str| {
             div()
                 .id(id)
@@ -250,7 +432,9 @@ impl Render for Deck {
                 .child(text)
         };
         div()
+            .id("quota-deck-scroll")
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -261,6 +445,7 @@ impl Render for Deck {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(6.))
                     .p(px(5.))
                     .rounded(px(7.))
@@ -273,7 +458,9 @@ impl Render for Deck {
                             } else {
                                 "Quota Deck · 演示"
                             })
-                            .window_control_area(WindowControlArea::Drag),
+                            .when(!self.shell.locked, |el| {
+                                el.window_control_area(WindowControlArea::Drag)
+                            }),
                     )
                     .child(
                         action("theme", if self.light { "深色" } else { "浅色" }).on_click(
@@ -310,11 +497,66 @@ impl Render for Deck {
                         )
                         .on_click(cx.listener(Self::refresh)),
                     )
-                    .child(action("exit", "退出").on_click(|_, _, cx| cx.quit())),
+                    .child(
+                        action(
+                            "pin",
+                            if self.shell.topmost {
+                                "取消置顶"
+                            } else {
+                                "置顶"
+                            },
+                        )
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            let next = !deck.shell.topmost;
+                            if windows_shell::topmost(window, next) {
+                                deck.shell.topmost = next;
+                                deck.save_shell();
+                            } else {
+                                deck.issue = Some("无法切换置顶");
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action(
+                            "lock",
+                            if self.shell.locked {
+                                "解锁"
+                            } else {
+                                "锁定"
+                            },
+                        )
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            let next = !deck.shell.locked;
+                            if windows_shell::set_resizable(window, !next) {
+                                deck.shell.locked = next;
+                                deck.save_shell();
+                            } else {
+                                deck.issue = Some("无法切换锁定");
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        action(
+                            "hide",
+                            if self.tray.is_some() {
+                                "隐藏"
+                            } else {
+                                "退出"
+                            },
+                        )
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            if deck.tray.is_none() || !windows_shell::hide(window) {
+                                cx.quit();
+                            }
+                        })),
+                    ),
             )
             .children(self.issue)
             .child(cd)
             .child(gl)
+            .children(custom)
     }
 }
 
@@ -332,16 +574,29 @@ pub fn run() {
                 window_min_size: Some(size(px(342.), px(350.))),
                 ..Default::default()
             },
-            move |_, cx| {
-                cx.new(|_| Deck {
-                    snapshot: model::demo(now()),
-                    runtime: None,
-                    live: false,
-                    busy: false,
-                    light: false,
-                    chart: true,
-                    smoke,
-                    issue: None,
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = Deck {
+                        snapshot: model::demo(now()),
+                        runtime: None,
+                        shell: if smoke {
+                            windows_shell::Preferences::default()
+                        } else {
+                            windows_shell::Preferences::load()
+                        },
+                        tray: None,
+                        extras: Arc::new(ExtraService::default()),
+                        suppliers: vec![],
+                        extra_history: HashMap::new(),
+                        live: false,
+                        busy: false,
+                        light: false,
+                        chart: true,
+                        smoke,
+                        issue: None,
+                    };
+                    view.start_shell(window, cx);
+                    view
                 })
             },
         );

@@ -4,6 +4,8 @@ mod model;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
+mod windows_shell;
+#[cfg(windows)]
 fn main() {
     native::run();
 }

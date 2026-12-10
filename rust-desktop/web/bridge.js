@@ -18,7 +18,64 @@
     fetchedAt: Date.now(), nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
   }
   let timer, pendingMove = false, samples = []
-  const extraResults = new Map()
+  const extraResults = new Map(), extraSamples = new Map()
+  const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
+  let extraMutation = false
+  const displayFor = source => {
+    const values = extraDisplay.get(source.id)
+    return Object.fromEntries(['daily','balance','rate'].map(k=>[k,
+      typeof values?.[k] === 'boolean' ? values[k] : source.display?.[k] === true]))
+  }
+  function clearExtra(id) {
+    extraResults.delete(id)
+    extraSamples.delete(id)
+    delete state.providers[id]
+  }
+  function addExtraSample(source, provider) {
+    const t=provider?.dataAt, interval=state.intervalMinutes*60000
+    if (!Number.isSafeInteger(t)) return
+    const samples=extraSamples.get(source.id) || []
+    for (const w of provider.data?.windows || []) {
+      if (typeof w.id !== 'string' || !Number.isFinite(w.usedPercent) || w.usedPercent<0 || w.usedPercent>100 ||
+          !Number.isFinite(w.resetAt) || !Number.isFinite(w.periodMs) || w.periodMs<=0 || w.periodMs>604800000 ||
+          t < w.resetAt-w.periodMs-1000 || t>w.resetAt+1000) continue
+      samples.push({id:w.id,t,x:100-w.usedPercent,resetAt:w.resetAt,periodMs:w.periodMs,interval})
+    }
+    extraSamples.set(source.id,samples.slice(-30240))
+  }
+  async function refreshExtras() {
+    const epoch=liveEpoch
+    let sources
+    try { sources=await invoke('list_electron_sources') } catch { sources=[] }
+    if (!Array.isArray(sources)) sources=[]
+    if (state.demo || epoch!==liveEpoch) return
+    const enabled=sources.filter(s=>s.saved)
+    for (const old of state.extraProviders) {
+      const next=enabled.find(s=>s.id===old.id)
+      if (!next || next.revision!==old.revision) clearExtra(old.id)
+    }
+    state.extraProviders=enabled.map(s=>({id:s.id,name:s.name,revision:s.revision,hasWebsite:s.hasWebsite===true,display:displayFor(s)}))
+    state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(s=>s.id))
+    for (let i=0;i<enabled.length;i+=4) {
+      await Promise.all(enabled.slice(i,i+4).map(async source=>{
+        try {
+          const result=await invoke('refresh_extra_source',{id:source.id,revision:source.revision})
+          if (state.demo || epoch!==liveEpoch || result.source?.revision!==source.revision) return
+          extraResults.set(source.id,result.provider)
+          state.providers[source.id]=result.provider
+          const display=displayFor(source)
+          if (display.balance || display.rate) addExtraSample(source,result.provider)
+        } catch (error) {
+          if (state.demo || epoch!==liveEpoch) return
+          clearExtra(source.id)
+          state.providers[source.id]={data:null,error:typeof error==='string' ? error : '供应商查询失败'}
+        }
+      }))
+      if (state.demo || epoch!==liveEpoch) return
+      chart()
+      emit()
+    }
+  }
   let liveEpoch = 0, extraGeneration = 0
   const button = (text, label, fn) => {
     const b=document.createElement('button')
@@ -31,11 +88,12 @@
     return b
   }
   const footer = document.querySelector('.footer-actions')
-  const live = button('连接', '读取本机 Codex 与环境变量中的 GLM 配额', async () => {
-    if (state.refreshing || !invoke) return
+  const live = button('连接', '连接 Codex、GLM 与已授权供应商', async () => {
+    if (state.refreshing || extraMutation || !invoke) return
     state.demo = !state.demo
     liveEpoch += 1
     extraResults.clear()
+    extraSamples.clear()
     state.extraProviders = []
     state.preferences = normalizePreferences(state.preferences)
     live.textContent = state.demo ? '连接' : '演示'
@@ -50,6 +108,7 @@
   const panel = document.createElement('dialog')
   panel.setAttribute('aria-label','配额面板设置')
   document.body.append(panel)
+  panel.addEventListener('close',()=>panel.querySelectorAll('input[type=password]').forEach(input=>{input.value=''}))
   footer.append(button('⚙','显示设置',()=>showSettings()),button('×','关闭面板',()=>doWindow(w=>w.close(),false)))
   const note=document.createElement('div')
   note.className='rust-history-note'
@@ -57,7 +116,8 @@
   document.getElementById('surface').append(note)
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
-      preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop
+      preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
+      extraDisplay:Object.fromEntries(extraDisplay)
     })) } catch {}
   }
   function snapshot() {
@@ -73,6 +133,15 @@
     const p = state.preferences
     state.charts = p.balanceChart === 'off' && p.rateChart === 'off' ? [] :
       (state.providers.codex?.data?.windows ?? []).map(w => buildSeries(samples,w,p.predictRate && p.showRecommended && p.rateChart !== 'off')).filter(Boolean)
+    state.extraCharts=Object.fromEntries(state.extraProviders.map(s=>{
+      const show=s.display || {}
+      const windows=state.providers[s.id]?.data?.windows || []
+      const hist=extraSamples.get(s.id) || []
+      const charts=windows.filter(w=>hist.length && Number.isFinite(w.resetAt) && Number.isFinite(w.periodMs)
+        && w.periodMs>0 && w.periodMs<=604800000 && (show.balance || show.rate))
+        .map(w=>buildSeries(hist,w,p.predictRate && p.showRecommended && p.rateChart!=='off'))
+      return [s.id,charts]
+    }))
   }
   function doWindow(fn, respectLock=true) {
     if ((!respectLock || !state.locked) && appWindow) void fn(appWindow).catch(()=>{})
@@ -87,7 +156,7 @@
     }
   }
   async function refresh() {
-    if (state.refreshing) return
+    if (state.refreshing || extraMutation) return
     clearTimeout(timer)
     state.refreshing = true
     state.nextRefreshAt = null
@@ -106,6 +175,9 @@
         })
         samples = data ? r.history.flatMap(samplesFrom) : []
         state.historyNotice = r.historyNotice
+        chart()
+        emit()
+        await refreshExtras()
       }
       state.fetchedAt = Object.values(state.providers).some(p=>p.data) ? Date.now() : null
     } catch {
@@ -147,58 +219,72 @@
     emit()
   }
   function customSection(panel) {
-    const message = document.createElement('small')
+    const message=document.createElement('small')
     message.setAttribute('role','status')
-    const list = document.createElement('div')
-    panel.append(button('读取原版自定义供应商','只读原版供应商配置，不自动联网',async()=>{
+    const list=document.createElement('div')
+    const load=async()=>{
       const g=++extraGeneration
       list.replaceChildren()
       message.textContent=''
-      extraResults.clear()
-      for (const old of state.extraProviders) delete state.providers[old.id]
-      state.extraProviders=[]
-      state.preferences=normalizePreferences(state.preferences)
-      emit()
       try {
         const sources=await invoke('list_electron_sources')
         if (g!==extraGeneration) return
         if (!sources.length) message.textContent='原版配置没有启用的供应商'
         for (const source of sources) {
-          const row = document.createElement('div')
-          const label=document.createElement('small')
-          label.textContent=source.name+' · '+source.url
-          const credential=document.createElement('input')
-          credential.type='password'
-          credential.maxLength=2048
-          credential.autocomplete='off'
-          credential.setAttribute('aria-label',source.name+' API Key，仅本次查询')
-          credential.placeholder='Key 不保存，仅本次查询'
-          const test=button('查询一次','核对上方 HTTPS 地址后查询一次',async()=>{
-            if (state.demo) { message.textContent='请先点面板的「连接」'; return }
-            const epoch=liveEpoch
-            const key=credential.value
-            credential.value=''
-            test.disabled=true
-            try {
-              const r=await invoke('query_electron_source',{ id:source.id,revision:source.revision,key })
-              if (g!==extraGeneration || epoch!==liveEpoch || state.demo) return
-              if (!state.extraProviders.some(x=>x.id===source.id)) state.extraProviders.push({id:source.id,name:source.name})
-              extraResults.set(source.id,r.provider)
-              state.providers[source.id]=r.provider
-              state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(x=>x.id))
-              message.textContent='查询成功，额度卡已显示'
-              emit()
-            } catch (e) {
-              if (g===extraGeneration && epoch===liveEpoch) message.textContent=typeof e==='string' ? e : '查询失败'
-            } finally { test.disabled=false }
+          const row=document.createElement('div'), label=document.createElement('small')
+          label.textContent=source.name+' · '+source.url+(source.saved ? ' · 已授权' : source.needsReview ? ' · 待重新授权' : '')
+          const notice=document.createElement('small')
+          const key=document.createElement('input')
+          key.type='password'; key.maxLength=2048; key.autocomplete='off'
+          key.setAttribute('aria-label',source.name+' API Key，不回填')
+          key.placeholder='输入一次 Key'; key.disabled=true
+          let reviewed=null
+          const mutate=async(fn)=>{
+            if (state.refreshing || extraMutation) { notice.textContent='请等本次刷新完成'; return }
+            extraMutation=true
+            try { await fn(); clearExtra(source.id); await load() }
+            catch (e) { notice.textContent=typeof e==='string' ? e : '无法保存设置' }
+            finally { extraMutation=false; if (!state.demo && !state.refreshing) await refresh() }
+          }
+          const authorize=button('保存并授权','允许此供应商按当前刷新间隔查询',async()=>{
+            if (!reviewed) return
+            await mutate(async()=>{
+              const entered=key.value; key.value=''
+              await invoke('authorize_extra_source',{id:source.id,revision:reviewed.source.revision,binding:reviewed.binding,key:entered})
+            })
           })
-          row.append(label,credential,test)
-          list.append(row)
+          authorize.disabled=true
+          const inspect=button('核对地址','查询 DNS，尚不访问额度接口',async()=>{
+            key.value=''; key.disabled=true; authorize.disabled=true; reviewed=null
+            try {
+              const result=await invoke('inspect_extra_source',{id:source.id})
+              if (g!==extraGeneration || result.source?.revision!==source.revision) {notice.textContent='配置已变更，请重读';return}
+              reviewed=result
+              notice.textContent=`${result.source.url} · ${result.header} · ${result.addresses.join(', ')}${result.private ? '（含私有地址，确认网络可信）' : ''}`
+              key.disabled=false; authorize.disabled=false
+            } catch (e) { notice.textContent=typeof e==='string' ? e : '无法核对地址' }
+          })
+          const revoke=button('忘记 Key','从 Windows 凭据库清除该 Key 并停止自动查询',()=>mutate(()=>invoke('clear_extra_source',{id:source.id})))
+          row.append(label,inspect,key,authorize,revoke,notice)
+          const views=document.createElement('span')
+          for (const [field,text] of [['daily','按天'],['balance','余额图'],['rate','消耗图']]) {
+            const choice=document.createElement('input'); choice.type='checkbox'; choice.checked=displayFor(source)[field]
+            const title=document.createElement('label'); title.append(choice,text); views.append(title)
+            choice.addEventListener('change',()=>{
+              extraDisplay.set(source.id,{...extraDisplay.get(source.id),[field]:choice.checked})
+              const card=state.extraProviders.find(s=>s.id===source.id)
+              if (card) card.display=displayFor(source)
+              if (!displayFor(source).balance && !displayFor(source).rate) extraSamples.delete(source.id)
+              persisted(); chart(); emit()
+            })
+          }
+          row.append(views); list.append(row)
         }
-      } catch (e) {
-        if (g===extraGeneration) message.textContent=typeof e==='string' ? e : '无法读取原版供应商配置'
+      } catch(e) {
+        if (g===extraGeneration) message.textContent=typeof e==='string' ? e : '无法读取供应商配置'
       }
-    }),list,message)
+    }
+    panel.append(button('自定义供应商','读取配置及授权状态，不联网',load),list,message)
   }
   function showSettings() {
     if (panel.open) return
@@ -300,7 +386,10 @@
     state: async()=>snapshot(),
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
     lock, refresh, preferences:patch, menu:showSettings,
-    openExtraWebsite() {},
+    openExtraWebsite(id) {
+      const s=state.extraProviders.find(x=>x.id===id && x.hasWebsite)
+      if(s) void invoke('open_extra_website',{id:s.id,revision:s.revision}).catch(()=>{})
+    },
     moveStart(){pendingMove=true},
     resizeStart(edge){if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))},
     gestureStep(){if(pendingMove){pendingMove=false;doWindow(w=>w.startDragging())}},

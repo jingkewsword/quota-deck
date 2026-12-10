@@ -26,6 +26,14 @@ pub fn meters(data: &Value) -> impl Iterator<Item = Meter> + '_ {
 }
 
 pub fn balance_runs(snapshot: &Value, meter: &Meter) -> Vec<Vec<(f32, f32)>> {
+    let rows = snapshot["history"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    balance_history(rows, meter)
+}
+
+pub fn balance_history(rows: &[Value], meter: &Meter) -> Vec<Vec<(f32, f32)>> {
     let (Some(end), Some(id), Some(period)) =
         (meter.reset_at, meter.id.as_deref(), meter.period_ms)
     else {
@@ -34,10 +42,8 @@ pub fn balance_runs(snapshot: &Value, meter: &Meter) -> Vec<Vec<(f32, f32)>> {
     let Some(start) = end.checked_sub(period).filter(|_| period > 0) else {
         return Vec::new();
     };
-    let mut points: Vec<_> = snapshot["history"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut points: Vec<_> = rows
+        .iter()
         .filter_map(|r| {
             let t = r["timestampMs"]
                 .as_u64()
@@ -98,6 +104,27 @@ pub fn demo(now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn supplier_charts_use_only_the_rows_supplied_for_that_provider() {
+        let reset = 1_800_000_000_000u64;
+        let meter = Meter {
+            label: "Quota".into(),
+            remaining: 80.,
+            reset_at: Some(reset),
+            id: Some("primary".into()),
+            period_ms: Some(18_000_000),
+        };
+        let rows = |used: f64| {
+            vec![
+                json!({"timestampMs":reset-300_000,"sampleIntervalMs":300_000,
+            "data":{"windows":[{"id":"primary","periodMs":18_000_000,"usedPercent":used}]}}),
+            ]
+        };
+        assert_eq!(balance_history(&rows(20.), &meter)[0][0].1, 0.8);
+        assert_eq!(balance_history(&rows(50.), &meter)[0][0].1, 0.5);
+        assert!(balance_history(&[], &meter).is_empty());
+    }
+
     #[test]
     fn fixture_uses_the_shared_rust_parsers() {
         let d = demo(1_800_000_000_000);
