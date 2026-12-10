@@ -73,6 +73,15 @@ pub fn balance_history(rows: &[Value], meter: &Meter) -> Vec<Vec<(f32, f32)>> {
     runs
 }
 
+// The normal entry point never fills the widget or history with a fixture.
+#[cfg(any(windows, test))]
+pub fn startup_snapshot(smoke: bool, now: u64) -> Value {
+    if smoke {
+        return demo(now);
+    }
+    json!({"providers": {}, "history": []})
+}
+
 pub fn demo(now: u64) -> Value {
     const HOUR: u64 = 3_600_000;
     let end = now + 24 * 3_600_000;
@@ -123,6 +132,15 @@ mod tests {
         assert_eq!(balance_history(&rows(20.), &meter)[0][0].1, 0.8);
         assert_eq!(balance_history(&rows(50.), &meter)[0][0].1, 0.5);
         assert!(balance_history(&[], &meter).is_empty());
+    }
+
+    #[test]
+    fn ordinary_start_does_not_seed_example_usage_or_history() {
+        let empty = startup_snapshot(false, 1_800_000_000_000);
+        assert!(empty["providers"].as_object().unwrap().is_empty());
+        assert!(empty["history"].as_array().unwrap().is_empty());
+        let smoke = startup_snapshot(true, 1_800_000_000_000);
+        assert!(!smoke["history"].as_array().unwrap().is_empty());
     }
 
     #[test]
