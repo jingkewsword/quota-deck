@@ -73,7 +73,7 @@ test('Windows tray refresh reuses widget refresh without opting demo into live d
   await live.events.click()
   await refresh()
   assert.equal((await bridge.state()).demo,false)
-  assert.deepEqual(calls.map(c=>c[0]),['refresh','refresh'])
+  assert.deepEqual(calls.map(c=>c[0]),['refresh','list_electron_sources','refresh','list_electron_sources'])
 })
 
 const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
@@ -110,26 +110,45 @@ test('GLM key entry is one-way and never appears in widget state or saved layout
   assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-only'))
   assert.ok(!JSON.stringify([...storage.values()]).includes('synthetic-only'))
 })
-test('old custom source config never sends a key until an explicit live query',async()=>{
-  const {bridge,calls,dialog,live}=mock(name=>{
+test('custom source has explicit consent, timed refresh and per-provider in-memory history',async()=>{
+  let saved=false, at=Date.now()-HOUR
+  const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
+  const {bridge,calls,dialog,live,storage,timers}=mock((name,args)=>{
     if(name==='glm_key_status') return {supported:true}
-    if(name==='list_electron_sources') return [{id:'example',name:'Example',url:'https://example.org/usage',revision:'rev'}]
+    if(name==='list_electron_sources') return [{...meta,saved}]
+    if(name==='inspect_extra_source') return {source:meta,addresses:['8.8.8.8'],header:'Authorization',binding:'binding'}
+    if(name==='authorize_extra_source') { assert.equal(args.key,'synthetic-extra');assert.equal(args.binding,'binding');saved=true;return }
+    if(name==='clear_extra_source') {saved=false;return}
     if(name==='refresh') return {providers:{},history:[]}
-    if(name==='query_electron_source') return {provider:{data:{windows:[]},dataAt:1}}
+    if(name==='refresh_extra_source') {
+      at+=5*60000
+      assert.equal(saved,true);assert.equal(args.revision,'rev');assert.ok(!Object.hasOwn(args,'key'))
+      return {source:meta,provider:{data:{windows:[{id:'primary',usedPercent:30+calls.filter(c=>c[0]==='refresh_extra_source').length,
+        resetAt:Date.now()+HOUR,periodMs:5*HOUR}]},dataAt:at}}
+    }
     assert.fail(name)
   })
   bridge.menu()
-  await label(dialog,'读取原版自定义供应商').events.click()
-  assert.equal(calls.filter(([n])=>n==='query_electron_source').length,0)
+  await label(dialog,'自定义供应商').events.click()
+  assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,0)
+  assert.equal(label(dialog,'保存并授权').disabled,true)
+  await label(dialog,'核对地址').events.click()
   const input=all(dialog).filter(n=>n.type==='password').at(-1)
   input.value='synthetic-extra'
-  await label(dialog,'查询一次').events.click()
-  assert.equal(calls.filter(([n])=>n==='query_electron_source').length,0)
-  await live.events.click()
-  await label(dialog,'查询一次').events.click()
+  await label(dialog,'保存并授权').events.click()
   assert.equal(input.value,'')
-  assert.equal((await bridge.state()).providers.example.dataAt,1)
-  assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-extra'))
+  assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,0)
   await live.events.click()
+  assert.ok((await bridge.state()).providers.example.data)
+  bridge.preferences({balanceChart:'medium'})
+  const timer=[...timers.keys()][0]
+  await timer()
+  const plots=(await bridge.state()).extraCharts.example
+  assert.equal(plots[0].balance[0].length,2)
+  assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-extra'))
+  assert.ok(!JSON.stringify([...storage.values()]).includes('synthetic-extra'))
+  await label(dialog,'忘记 Key').events.click()
   assert.equal((await bridge.state()).providers.example,undefined)
+  assert.equal((await bridge.state()).extraCharts.example,undefined)
+  assert.equal(saved,false)
 })

@@ -14,6 +14,7 @@ pub struct Source<'a> {
     pub header: &'a str,
     pub prefix: &'a str,
     pub revision: String,
+    pub allow_private: bool,
     config: &'a Value,
 }
 
@@ -73,7 +74,10 @@ fn amount(v: &Value) -> Option<f64> {
     v.as_f64().filter(|x| x.is_finite() && *x >= 0.)
 }
 fn typed(v: &Value, units: &[&str]) -> bool {
-    object(v, &["path", "unit"])
+    object(v, &["path", "unit", "legacyNumber", "optional"])
+        && ["optional", "legacyNumber"]
+            .iter()
+            .all(|k| v.get(*k).is_none_or(Value::is_boolean))
         && path(&v["path"])
         && v["unit"].as_str().is_some_and(|u| units.contains(&u))
 }
@@ -98,11 +102,42 @@ fn period(v: &Value) -> Option<f64> {
     let p = amount(&v["value"])? * m;
     (0. < p && p <= 366. * 86400e3 && object(v, &["unit", "value"])).then_some(p)
 }
+fn checked_https(v: &Value) -> Option<&str> {
+    let url = string(v, 2048)?;
+    let authority = url.strip_prefix("https://")?.split('/').next()?;
+    (!url.contains(['?', '#', '\\'])
+        && authority.contains('.')
+        && !authority.ends_with('.')
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    .then_some(url)
+}
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(x) => *x,
+        Value::Number(x) => x.as_f64().is_some_and(|x| x != 0.),
+        Value::String(x) => !x.is_empty(),
+        _ => true,
+    }
+}
+fn old_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(x) => x.as_f64(),
+        Value::String(s) if s.trim().is_empty() => Some(0.),
+        Value::String(s) => s.trim().parse().ok().filter(|x: &f64| x.is_finite()),
+        Value::Bool(v) => Some(if *v { 1. } else { 0. }),
+        Value::Null => Some(0.),
+        _ => None,
+    }
+}
 pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
     if !object(
         v,
         &[
-            "id", "name", "visible", "auth", "request", "success", "slots",
+            "id", "name", "visible", "auth", "request", "success", "slots", "display", "plan",
+            "details", "website",
         ],
     ) {
         return Err(INVALID);
@@ -119,25 +154,59 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
     if v.get("visible").is_some_and(|b| !b.is_boolean()) {
         return Err(INVALID);
     }
+    if let Some(display) = v.get("display") {
+        if !object(display, &["daily", "balance", "rate"])
+            || display
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|v| !v.is_boolean())
+        {
+            return Err(INVALID);
+        }
+    }
     let req = &v["request"];
-    let url = string(&req["url"], 2048).ok_or(INVALID)?;
-    // Additional URL, DNS and TLS checks remain mandatory at the request boundary.
-    let authority = url
-        .strip_prefix("https://")
-        .ok_or(INVALID)?
-        .split('/')
-        .next()
-        .ok_or(INVALID)?;
+    let url = checked_https(&req["url"]).ok_or(INVALID)?;
     if !object(req, &["url", "allowPrivate"])
-        || req.get("allowPrivate").is_some_and(|v| !v.is_boolean())
-        || url.contains(['?', '#', '\\'])
-        || !authority.contains('.')
-        || authority.ends_with('.')
-        || !authority
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        || req.get("allowPrivate").is_some_and(|x| !x.is_boolean())
     {
         return Err(INVALID);
+    }
+    if v.get("website").is_some_and(|x| checked_https(x).is_none()) {
+        return Err(INVALID);
+    }
+    if v.get("plan")
+        .is_some_and(|x| !object(x, &["path"]) || !path(&x["path"]))
+    {
+        return Err(INVALID);
+    }
+    if let Some(details) = v.get("details") {
+        if !object(
+            details,
+            &[
+                "path",
+                "typeField",
+                "exclude",
+                "labels",
+                "currentField",
+                "totalField",
+                "remainingField",
+            ],
+        ) || !path(&details["path"])
+            || ["typeField", "currentField", "totalField", "remainingField"]
+                .iter()
+                .any(|field| !details[*field].as_str().is_some_and(valid_field))
+            || !details["exclude"].as_array().is_some_and(|a| {
+                a.len() <= 20 && a.iter().all(|x| x.as_str().is_some_and(|x| x.len() <= 80))
+            })
+            || !details["labels"].as_object().is_some_and(|m| {
+                m.len() <= 20
+                    && m.iter()
+                        .all(|(k, v)| valid_field(k) && string(v, 60).is_some())
+            })
+        {
+            return Err(INVALID);
+        }
     }
     let auth = &v["auth"];
     let header = auth["header"]
@@ -165,7 +234,8 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         return Err(INVALID);
     }
     if let Some(s) = v.get("success") {
-        if !object(s, &["path", "equals"])
+        if !object(s, &["path", "equals", "truthy"])
+            || s.get("truthy").is_some_and(|b| !b.is_boolean())
             || !path(&s["path"])
             || !(s["equals"].is_string() || s["equals"].is_number() || s["equals"].is_boolean())
         {
@@ -191,7 +261,13 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         if (i == 0 && id != "primary")
             || (i > 0 && !matches!(id, "weekly" | "monthly"))
             || !seen.insert(id)
-            || !object(s, &["id", "label", "used", "limit", "reset", "period"])
+            || !object(
+                s,
+                &[
+                    "id", "label", "used", "limit", "reset", "period", "optional",
+                ],
+            )
+            || s.get("optional").is_some_and(|v| !v.is_boolean())
             || string(&s["label"], 120).is_none()
             || !typed(&s["used"], ALL)
         {
@@ -215,6 +291,7 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
                     "unix-auto",
                     "in-seconds",
                     "in-ms",
+                    "iso",
                 ],
             )
         }) || s.get("period").is_some_and(|p| period(p).is_none())
@@ -229,6 +306,7 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         header,
         prefix,
         revision: format!("{:x}", Sha256::digest(v.to_string())),
+        allow_private: req["allowPrivate"] != false,
         config: v,
     })
 }
@@ -236,19 +314,33 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
 impl Source<'_> {
     pub fn map(&self, data: &Value, now: u64) -> Result<Value, &'static str> {
         if let Some(s) = self.config.get("success") {
-            if read(data, &s["path"]) != s.get("equals") {
+            let value = read(data, &s["path"]).ok_or(RESPONSE)?;
+            let success = if s["truthy"] == true {
+                truthy(value)
+            } else {
+                Some(value) == s.get("equals")
+            };
+            if !success {
                 return Err(RESPONSE);
             }
         }
         let mut rows = Vec::new();
         for s in self.config["slots"].as_array().ok_or(RESPONSE)? {
-            let field = |k: &str| read(data, &s[k]["path"]).and_then(amount).ok_or(RESPONSE);
-            let mut used = field("used")?;
+            let field = |k: &str| read(data, &s[k]["path"]);
+            let used_field = field("used");
+            if used_field.is_none() && s["optional"] == true {
+                continue;
+            }
+            let mut used = if s["used"]["legacyNumber"] == true {
+                used_field.and_then(old_number).unwrap_or_default()
+            } else {
+                used_field.and_then(amount).ok_or(RESPONSE)?
+            };
             if let Some(l) = s.get("limit") {
-                let n = field("limit")?;
-                if n == 0. {
-                    return Err(RESPONSE);
-                }
+                let n = field("limit")
+                    .and_then(amount)
+                    .filter(|&x| x > 0.)
+                    .ok_or(RESPONSE)?;
                 used = used * bytes(&s["used"]["unit"]).ok_or(RESPONSE)?
                     / (n * bytes(&l["unit"]).ok_or(RESPONSE)?)
                     * 100.;
@@ -258,28 +350,107 @@ impl Source<'_> {
             }
             let mut reset = None;
             if let Some(r) = s.get("reset") {
-                let n = field("reset")?;
-                let t = match r["unit"].as_str() {
-                    Some("in-ms") => now as f64 + n,
-                    Some("in-seconds") => now as f64 + n * 1e3,
-                    Some("unix-seconds") => n * 1e3,
-                    Some("unix-auto") if n <= 1e12 => n * 1e3,
-                    _ => n,
-                };
-                if !(0. < t && t <= 8.64e15) {
-                    return Err(RESPONSE);
+                let raw = field("reset");
+                let unit = r["unit"].as_str().ok_or(RESPONSE)?;
+                if r["legacyNumber"] == true {
+                    reset = raw.and_then(old_number).filter(|&n| n > 0.).map(|n| {
+                        if n <= 1e12 {
+                            n * 1e3
+                        } else {
+                            n
+                        }
+                    });
+                } else if raw.is_some() || r["optional"] != true {
+                    let raw = raw.ok_or(RESPONSE)?;
+                    let t = if unit == "iso" {
+                        let v = raw
+                            .as_str()
+                            .filter(|s| (20..=29).contains(&s.len()))
+                            .ok_or(RESPONSE)?;
+                        chrono::DateTime::parse_from_rfc3339(v)
+                            .map_err(|_| RESPONSE)?
+                            .timestamp_millis() as f64
+                    } else {
+                        let n = amount(raw).ok_or(RESPONSE)?;
+                        match unit {
+                            "in-ms" => now as f64 + n,
+                            "in-seconds" => now as f64 + n * 1e3,
+                            "unix-seconds" => n * 1e3,
+                            "unix-auto" if n <= 1e12 => n * 1e3,
+                            _ => n,
+                        }
+                    };
+                    if !(0. < t && t <= 8.64e15) {
+                        return Err(RESPONSE);
+                    }
+                    reset = Some(t);
                 }
-                reset = Some(t);
             }
             rows.push(
                 json!({"id":s["id"],"label":s["label"],"usedPercent":used.clamp(0.,100.),
                 "resetAt":reset,"periodMs":s.get("period").and_then(period)}),
             );
         }
-        Ok(json!({"windows":rows}))
+        let mut result = json!({"windows":rows});
+        if let Some(plan) = read(data, &self.config["plan"]["path"]).and_then(|x| string(x, 120)) {
+            result["planType"] = json!(plan);
+        }
+        if let Some(items) = read(data, &self.config["details"]["path"]).and_then(Value::as_array) {
+            let spec = &self.config["details"];
+            let rows: Vec<_> = items
+                .iter()
+                .take(100)
+                .filter_map(|row| {
+                    let r = row.as_object()?;
+                    let ty = r
+                        .get(spec["typeField"].as_str()?)
+                        .and_then(|x| string(x, 80))
+                        .unwrap_or("");
+                    if spec["exclude"].as_array()?.iter().any(|x| x == ty) {
+                        return None;
+                    }
+                    let label = spec["labels"][ty].as_str().unwrap_or(if ty.is_empty() {
+                        "其他配额"
+                    } else {
+                        ty
+                    });
+                    let n = |k| {
+                        spec[k]
+                            .as_str()
+                            .and_then(|f| r.get(f))
+                            .and_then(old_number)
+                            .unwrap_or_default()
+                    };
+                    Some(json!({"type":ty,"label":label,"current":n("currentField"),
+                    "total":n("totalField"),"remaining":n("remainingField")}))
+                })
+                .collect();
+            result["details"] = json!(rows);
+        }
+        Ok(result)
+    }
+    pub fn request_identity(&self) -> [u8; 32] {
+        let fields = json!([
+            self.id,
+            "GET",
+            self.url,
+            self.config["request"]["allowPrivate"],
+            self.config["auth"]["env"],
+            self.header,
+            self.prefix
+        ]);
+        Sha256::digest(fields.to_string()).into()
+    }
+    pub fn website(&self) -> Option<&str> {
+        checked_https(&self.config["website"])
     }
     pub fn meta(&self) -> Value {
-        json!({"id":self.id,"name":self.name,"url":self.url,"revision":self.revision})
+        json!({"id":self.id,"name":self.name,"url":self.url,"revision":self.revision,"hasWebsite":self.website().is_some(),
+        "display":{
+            "daily":self.config["display"]["daily"]==true,
+            "balance":self.config["display"]["balance"]==true,
+            "rate":self.config["display"]["rate"]==true
+        }})
     }
 }
 
@@ -338,6 +509,50 @@ mod tests {
         assert!(!v.to_string().contains("secret"));
         assert!(s.map(&json!({"ok":false}), 100).is_err());
     }
+    #[test]
+    fn replacement_keeps_existing_views_and_mapping() {
+        let mut cfg = config();
+        cfg["website"] = json!("https://quota.example.org/dashboard");
+        cfg["display"] = json!({"daily":true,"balance":true,"rate":true});
+        cfg["success"] = json!({"path":["ok"],"equals":true,"truthy":true});
+        cfg["plan"] = json!({"path":["plan"]});
+        cfg["details"] = json!({"path":["details"],"typeField":"type","exclude":[],
+            "labels":{"mcp":"MCP"},"currentField":"used","totalField":"total","remainingField":"left"});
+        cfg["slots"][0]["used"]["legacyNumber"] = json!(true);
+        cfg["slots"][0]["reset"] = json!({"path":["reset"],"unit":"iso"});
+        cfg["slots"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"weekly","label":"周","optional":true,
+            "used":{"path":["missing","weekly"],"unit":"percent"}}));
+        let source = parse(&cfg).unwrap();
+        let r = source
+            .map(
+                &json!({"used":"1","limit":4,"ok":1,"reset":"2026-12-10T12:00:00Z",
+            "plan":"Pro","details":[{"type":"mcp","used":2,"total":"8","left":6}]}),
+                100,
+            )
+            .unwrap();
+        assert_eq!(r["windows"][0]["usedPercent"], 25.);
+        assert_eq!(r["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(r["planType"], "Pro");
+        assert_eq!(r["details"][0]["label"], "MCP");
+        assert_eq!(r["details"][0]["total"], 8.);
+        assert_eq!(source.meta()["hasWebsite"], true);
+        assert_eq!(source.meta()["display"]["rate"], true);
+        let mut display_only = cfg.clone();
+        display_only["display"]["daily"] = json!(false);
+        assert_eq!(
+            source.request_identity(),
+            parse(&display_only).unwrap().request_identity()
+        );
+        display_only["auth"]["header"] = json!("Authorization");
+        assert_ne!(
+            source.request_identity(),
+            parse(&display_only).unwrap().request_identity()
+        );
+    }
+
     #[test]
     fn validates_credentials_targets_and_duplicate_sources() {
         assert!(visible(&json!([config(), config()])).is_err());
