@@ -3,6 +3,7 @@ use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     io::{Read, Write},
     path::PathBuf,
 };
@@ -13,11 +14,12 @@ use tray_icon::{
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, SetLastError},
-    Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
+    Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute},
+    System::LibraryLoader::{GetModuleHandleA, GetProcAddress},
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
         SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_TOPMOST,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
         WS_THICKFRAME,
     },
 };
@@ -94,6 +96,49 @@ pub(crate) fn hide_frame_border(window: &Window) {
             h, DWMWA_BORDER_COLOR as u32, (&DWMWA_COLOR_NONE as *const u32).cast(),
             std::mem::size_of::<u32>() as u32,
         );
+        // GPUI already gives this window a premultiplied DirectComposition
+        // surface. Suppress separate native background effects, not its alpha.
+        if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP != 0 {
+            disable_legacy_widget_accent(h);
+            const DWMSBT_NONE: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&DWMSBT_NONE as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+// Match the Windows composition attribute ABI used by GPUI itself. Resolve
+// at run time rather than introducing a static dependency on this export.
+fn disable_legacy_widget_accent(h: HWND) {
+    #[repr(C)]
+    struct CompositionData {
+        attribute: u32,
+        data: *mut std::ffi::c_void,
+        size: usize,
+    }
+    type SetCompositionAttribute = unsafe extern "system" fn(HWND, *mut CompositionData) -> i32;
+    const WCA_ACCENT_POLICY: u32 = 19;
+    unsafe {
+        let module = GetModuleHandleA(c"user32.dll".as_ptr().cast());
+        if module.is_null() {
+            return;
+        }
+        let Some(proc) = GetProcAddress(module, c"SetWindowCompositionAttribute".as_ptr().cast()) else {
+            return;
+        };
+        let set: SetCompositionAttribute = std::mem::transmute(proc);
+        // ACCENT_DISABLED, no flags, tint or animation.
+        let mut policy = [0u32; 4];
+        let mut attr = CompositionData {
+            attribute: WCA_ACCENT_POLICY,
+            data: policy.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(&policy),
+        };
+        let _ = set(h, &mut attr);
     }
 }
 pub(crate) fn topmost(window: &Window, on: bool) -> bool {
@@ -195,7 +240,7 @@ impl CardOpacity {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
     pub(crate) topmost: bool,
@@ -204,6 +249,11 @@ pub(crate) struct Preferences {
     pub(crate) chart: bool,
     pub(crate) show_balance_forecast: bool,
     pub(crate) card_opacity: CardOpacity,
+    pub(crate) codex_daily: bool,
+    pub(crate) rate_chart: bool,
+    pub(crate) collapsed: BTreeSet<String>,
+    pub(crate) hidden: BTreeSet<String>,
+    pub(crate) expanded_details: BTreeSet<String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -214,6 +264,11 @@ impl Default for Preferences {
             chart: true,
             show_balance_forecast: true,
             card_opacity: CardOpacity::default(),
+            codex_daily: true,
+            rate_chart: true,
+            collapsed: BTreeSet::new(),
+            hidden: BTreeSet::new(),
+            expanded_details: BTreeSet::new(),
         }
     }
 }
@@ -227,22 +282,50 @@ impl Preferences {
         (|| {
             let file = std::fs::File::open(preferences_file()?).ok()?;
             let mut bytes = Vec::new();
-            file.take(4097).read_to_end(&mut bytes).ok()?;
-            if bytes.len() > 4096 {
+            file.take(65537).read_to_end(&mut bytes).ok()?;
+            if bytes.len() > 65536 {
                 return None;
             }
             serde_json::from_slice(&bytes).ok()
         })()
         .unwrap_or_default()
     }
-    pub(crate) fn save(self) -> std::io::Result<()> {
+    pub(crate) fn save(&self) -> std::io::Result<()> {
         let file = preferences_file().ok_or(std::io::ErrorKind::InvalidInput)?;
         let dir = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(temp.as_file_mut(), &self)?;
+        serde_json::to_writer(temp.as_file_mut(), self)?;
         temp.as_file_mut().flush()?;
         temp.persist(file).map_err(|e| e.error)?;
         Ok(())
+    }
+}
+
+pub(crate) fn toggle(set: &mut BTreeSet<String>, id: &str) {
+    if !set.remove(id) {
+        set.insert(id.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_preferences_preserve_defaults_and_round_trip_independent_card_state() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"locked":true}"#).unwrap();
+        assert!(prefs.locked && prefs.codex_daily);
+        assert!(prefs.collapsed.is_empty() && prefs.hidden.is_empty() && prefs.expanded_details.is_empty());
+        toggle(&mut prefs.collapsed, "codex");
+        toggle(&mut prefs.collapsed, "glm");
+        toggle(&mut prefs.collapsed, "codex");
+        toggle(&mut prefs.hidden, "custom-1");
+        toggle(&mut prefs.expanded_details, "custom-2");
+        let saved = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.collapsed.contains("codex") && restored.collapsed.contains("glm"));
+        assert!(restored.hidden.contains("custom-1") && restored.expanded_details.contains("custom-2"));
+        assert!(!restored.hidden.contains("custom-2") && !restored.expanded_details.contains("custom-1"));
     }
 }

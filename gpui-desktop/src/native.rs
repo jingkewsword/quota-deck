@@ -13,7 +13,14 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[derive(Clone)]
+enum QuickAction {
+    Refresh, Separator, Provider(String), Chart, Balance, Dates, Settings, Pin, Lock, Hide, Quit,
+    
+}
+
 struct Deck {
+    quick_open: bool,
     snapshot: Value,
     runtime: Option<tokio::runtime::Runtime>,
     shell: windows_shell::Preferences,
@@ -413,6 +420,9 @@ impl Deck {
         .h(px(49.))
     }
     fn card(&self, title: &str) -> Div {
+        self.card_frame().child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
+    }
+    fn card_frame(&self) -> Div {
         div()
             .flex()
             .flex_col()
@@ -425,8 +435,146 @@ impl Deck {
             .border_color(self.track())
             .bg(self.panel())
             .shadow_md()
-            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
     }
+    fn provider_header(
+        &self, id: &str, title: &str, provider: &Value, cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let collapsed = self.shell.collapsed.contains(id);
+        let data = &provider["data"];
+        let summary = if collapsed {
+            let used = model::meters(data).map(|m| 100. - m.remaining).next()
+                .or_else(|| data["tokenWindow"]["usedPercent"].as_f64());
+            used.map(|n| format!("已用 {n:.0}%")).unwrap_or_else(|| {
+                if provider["error"].is_string() { "读取失败".into() } else { "暂无额度".into() }
+            })
+        } else {
+            String::new()
+        };
+        let badge = data["planType"].as_str().or_else(|| data["level"].as_str()).unwrap_or("");
+        let key = id.to_owned();
+        div().id(SharedString::from(format!("provider-header-{id}")))
+            .flex().items_center().justify_between().gap(px(5.)).cursor_pointer()
+            .text_size(px(14.)).font_weight(FontWeight::SEMIBOLD)
+            .child(title.to_owned())
+            .when(!badge.is_empty(), |el| el.child(div().text_size(px(11.)).text_color(self.muted()).child(badge.to_owned())))
+            .child(div().flex().gap(px(6.)).items_center().text_size(px(11.)).text_color(self.muted())
+                .child(summary).child(if collapsed { "▸" } else { "▾" }))
+            .on_click(cx.listener(move |deck, _, _, cx| {
+                windows_shell::toggle(&mut deck.shell.collapsed, &key);
+                deck.save_shell();
+                cx.notify();
+            }))
+    }
+
+    fn details_toggle(&self, id: &str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let open = self.shell.expanded_details.contains(id);
+        let key = id.to_owned();
+        self.setting_button(SharedString::from(format!("details-{id}")), if open { "收起额外用量" } else { "展开额外用量" }, open)
+            .on_click(cx.listener(move |deck, _, _, cx| {
+                windows_shell::toggle(&mut deck.shell.expanded_details, &key);
+                deck.save_shell();
+                cx.notify();
+            }))
+    }
+
+    fn open_quick_menu(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open = !self.quick_open;
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn dismiss_quick_menu(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open {
+            self.quick_open = false;
+            cx.notify();
+        }
+    }
+
+    fn quick_menu(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let suppliers = self.suppliers.iter().filter_map(|s| {
+            if s.meta["visible"] == false { return None; }
+            Some((s.meta["id"].as_str()?.to_owned(), s.meta["name"].as_str().unwrap_or("自定义供应商").to_owned()))
+        });
+        let providers: Vec<_> = [("codex".to_owned(), "Codex".to_owned()),
+            ("glm".to_owned(), "GLM Coding Plan".to_owned())].into_iter().chain(suppliers).collect();
+        let visible = providers.iter().filter(|(id, _)| !self.shell.hidden.contains(id)).count();
+        let mut items = Vec::new();
+        let mut add = |action, title: String, checked, enabled| {
+            items.push((action, title, checked, enabled));
+        };
+        add(QuickAction::Refresh, "立即刷新".into(), false, !self.busy);
+        add(QuickAction::Separator, String::new(), false, false);
+        for (id, name) in providers {
+            let shown = !self.shell.hidden.contains(&id);
+            add(QuickAction::Provider(id), format!("显示 {name}"), shown, !shown || visible > 1);
+        }
+        add(QuickAction::Separator, String::new(), false, false);
+        add(QuickAction::Dates, "Codex 按天显示".into(), self.shell.codex_daily, true);
+        add(QuickAction::Chart, "显示余额趋势图".into(), self.chart, true);
+        add(QuickAction::Balance, "显示余额预测线".into(), self.show_balance_forecast, true);
+        
+        add(QuickAction::Separator, String::new(), false, false);
+        add(QuickAction::Pin, "始终置顶".into(), self.shell.topmost, true);
+        add(QuickAction::Lock, "锁定位置和大小".into(), self.shell.locked, true);
+        add(QuickAction::Settings, "设置…".into(), false, true);
+        add(QuickAction::Hide, "隐藏到托盘".into(), false, self.tray.is_some());
+        add(QuickAction::Quit, "退出".into(), false, true);
+        div().id("quota-quick-menu")
+            .absolute().right(px(10.)).top(px(10.)).w(px(258.)).max_h(relative(0.92))
+            .overflow_y_scroll().rounded(px(9.)).border_1().border_color(self.track())
+            .bg(self.surface(255)).shadow_md().p(px(5.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(items.into_iter().enumerate().map(|(i, (action, title, checked, enabled))| {
+                let hover = self.track();
+                div().id(SharedString::from(format!("quick-item-{i}"))).w_full()
+                    .when(title.is_empty(), |el| el.h(px(1.)).my(px(4.)).bg(self.track()))
+                    .when(!title.is_empty(), |el| el.flex().gap(px(6.)).px(px(7.)).py(px(4.)).rounded(px(4.))
+                        .text_color(if enabled { self.ink() } else { self.muted() })
+                        .child(div().w(px(12.)).child(if checked { "✓" } else { " " })).child(title))
+                    .when(enabled, |el| el.cursor_pointer().hover(move |style| style.bg(hover))
+                        .on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.apply_quick_action(action.clone(), window, cx);
+                        })))
+            }))
+    }
+
+    fn apply_quick_action(&mut self, action: QuickAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open = false;
+        cx.notify();
+        match action {
+            QuickAction::Refresh => { self.request_refresh(cx); return; }
+            QuickAction::Settings => { self.open_settings(window, cx, false); return; }
+            QuickAction::Hide => { let _ = windows_shell::hide(window); return; }
+            QuickAction::Quit => { cx.quit(); return; }
+            QuickAction::Separator => return,
+            QuickAction::Provider(id) => windows_shell::toggle(&mut self.shell.hidden, &id),
+            QuickAction::Chart => { self.chart = !self.chart;  }
+            QuickAction::Balance => self.show_balance_forecast = !self.show_balance_forecast,
+            QuickAction::Dates => self.shell.codex_daily = !self.shell.codex_daily,
+            QuickAction::Pin => {
+                let next = !self.shell.topmost;
+                if windows_shell::topmost(window, next) {
+                    self.shell.topmost = next;
+                    if let Some(handle) = self.settings_window {
+                        let _ = handle.update(cx, |_, panel, _| windows_shell::topmost(panel, next));
+                    }
+                } else { self.issue = Some("无法切换置顶"); }
+            }
+            QuickAction::Lock => {
+                let next = !self.shell.locked;
+                if windows_shell::set_resizable(window, !next) {
+                    self.shell.locked = next;
+                } else { self.issue = Some("无法切换锁定"); }
+            }
+            
+        }
+        self.save_shell();
+        if let Some(handle) = self.settings_window {
+            let _ = handle.update(cx, |_, window, _| window.refresh());
+        }
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>, smoke: bool) {
         if let Some(handle) = self.settings_window
             && handle.update(cx, |_, win, _| { let _ = windows_shell::restore(win); }).is_ok()
@@ -479,7 +627,7 @@ impl Deck {
         });
     }
 
-    fn setting_button(&self, id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+    fn setting_button(&self, id: impl Into<ElementId>, label: &'static str, selected: bool) -> Stateful<Div> {
         let hover = self.track();
         div()
             .id(id)
@@ -587,7 +735,7 @@ impl Deck {
         self.card("额度与外观")
             .child(self.setting_row("主题", theme))
             .child(self.setting_row("卡片不透明度", opacity))
-            .child(self.setting_row("图表", charts))
+            .child(self.setting_row("余额趋势图", charts))
             .child(self.setting_row("余额预测线", balance))
             .child(self.setting_row("窗口", desktop))
     }
@@ -645,70 +793,89 @@ impl Render for Deck {
         }
         let codex = &self.snapshot["providers"]["codex"];
         let glm = &self.snapshot["providers"]["glm"];
-        let mut cd = self.card("Codex");
-        if let Some(s) = codex["error"].as_str() {
-            cd = cd.child(s.to_owned());
-        } else if self.busy && codex["data"].is_null() {
-            cd = cd.child("正在读取额度…");
-        }
-        let at = now();
-        for m in model::meters(&codex["data"]) {
-            let days = match (m.reset_at, m.period_ms) {
-                (Some(end), Some(period)) if period == 7 * 24 * 3_600_000 =>
-                    chart_parity::day_segments(end, period, at),
-                _ => Vec::new(),
-            };
-            cd = cd.child(self.meter_heading(&m, !days.is_empty(), true));
-            if self.chart
-                && self.snapshot["history"]
-                    .as_array()
-                    .is_some_and(|h| !h.is_empty())
-            {
-                cd = cd.child(self.chart(&m, at));
+        let has_custom = self.suppliers.iter().any(|s| s.meta["visible"] != false &&
+            s.meta["id"].as_str().is_some_and(|id| !self.shell.hidden.contains(id)));
+        let show_glm = !self.shell.hidden.contains("glm");
+        let show_codex = !self.shell.hidden.contains("codex") || (!show_glm && !has_custom);
+        let mut cd = self.card_frame().child(self.provider_header("codex", "Codex", codex, cx));
+        if show_codex && !self.shell.collapsed.contains("codex") {
+            if let Some(s) = codex["error"].as_str() {
+                cd = cd.child(s.to_owned());
+            } else if self.busy && codex["data"].is_null() {
+                cd = cd.child("正在读取额度…");
             }
-            cd = cd.child(self.meter_calendar(&m, days, at));
+            let at = now();
+            for m in model::meters(&codex["data"]) {
+                let days = match (m.reset_at, m.period_ms) {
+                    (Some(end), Some(period)) if self.shell.codex_daily && period == 7 * 24 * 3_600_000 =>
+                        chart_parity::day_segments(end, period, at),
+                    _ => Vec::new(),
+                };
+                cd = cd.child(self.meter_heading(&m, !days.is_empty(), true));
+                if self.chart
+                    && self.snapshot["history"]
+                        .as_array()
+                        .is_some_and(|h| !h.is_empty())
+                {
+                    cd = cd.child(self.chart(&m, at));
+                }
+                cd = cd.child(self.meter_calendar(&m, days, at));
+            }
+            if let Some(n) = codex["data"]["credits"].as_f64() {
+                cd = cd.child(format!("重置额度 {n}"));
+            }
+            if let Some(n) = self.snapshot["historyNotice"].as_str() {
+                cd = cd.child(n.to_owned());
+            }
         }
-        if let Some(n) = codex["data"]["credits"].as_f64() {
-            cd = cd.child(format!("重置额度 {n}"));
-        }
-        if let Some(n) = self.snapshot["historyNotice"].as_str() {
-            cd = cd.child(n.to_owned());
-        }
-        let mut gl = self.card("GLM Coding Plan");
-        if let Some(s) = glm["error"].as_str() {
-            gl = gl.child(s.to_owned());
-        } else if self.busy && glm["data"].is_null() {
-            gl = gl.child("正在读取额度…");
-        }
-        if let Some(used) = glm["data"]["tokenWindow"]["usedPercent"].as_f64() {
-            let m = Meter {
-                label: "5h 窗口".into(),
-                remaining: 100. - used,
-                reset_at: glm["data"]["tokenWindow"]["resetAt"].as_u64(),
-                id: None,
-                period_ms: None,
-            };
-            gl = gl.child(self.meter(&m));
-        }
-        for other in glm["data"]["others"].as_array().into_iter().flatten() {
-            if let (Some(label), Some(a), Some(total)) = (
-                other["label"].as_str(),
-                other["current"].as_f64(),
-                other["total"].as_f64(),
-            ) {
-                gl = gl.child(format!("{label} · {a} / {total}"));
+        let mut gl = self.card_frame().child(self.provider_header("glm", "GLM Coding Plan", glm, cx));
+        if show_glm && !self.shell.collapsed.contains("glm") {
+            if let Some(s) = glm["error"].as_str() {
+                gl = gl.child(s.to_owned());
+            } else if self.busy && glm["data"].is_null() {
+                gl = gl.child("正在读取额度…");
+            }
+            if let Some(used) = glm["data"]["tokenWindow"]["usedPercent"].as_f64() {
+                let m = Meter {
+                    label: "5h 窗口".into(),
+                    remaining: 100. - used,
+                    reset_at: glm["data"]["tokenWindow"]["resetAt"].as_u64(),
+                    id: None,
+                    period_ms: None,
+                };
+                gl = gl.child(self.meter(&m));
+            }
+            let others = glm["data"]["others"].as_array();
+            if others.is_some_and(|rows| !rows.is_empty()) {
+                gl = gl.child(self.details_toggle("glm", cx));
+            }
+            for other in others.filter(|_| self.shell.expanded_details.contains("glm")).into_iter().flatten() {
+                if let (Some(label), Some(a), Some(total)) = (
+                    other["label"].as_str(),
+                    other["current"].as_f64(),
+                    other["total"].as_f64(),
+                ) {
+                    gl = gl.child(format!("{label} · {a} / {total}（剩 {}）",
+                        other["remaining"].as_f64().unwrap_or_else(|| (total - a).max(0.))));
+                }
             }
         }
         let custom: Vec<_> = self
             .suppliers
             .iter()
-            .map(|item| {
+            .filter_map(|item| {
+                let id = item.meta["id"].as_str()?;
+                if item.meta["visible"] == false || self.shell.hidden.contains(id) { return None; }
                 let name = item.meta["name"].as_str().unwrap_or("自定义供应商");
-                let mut card = self.card(name);
+                let mut card = self.card_frame().child(self.provider_header(id, name, &item.provider, cx));
+                if self.shell.collapsed.contains(id) { return Some(card); }
+                let open = self.shell.expanded_details.contains(id);
+                let data = &item.provider["data"];
+                let details = data["details"].as_array();
                 if let Some(e) = item.provider["error"].as_str() {
                     card = card.child(e.to_owned());
                 }
-                for m in model::meters(&item.provider["data"]) {
+                for m in model::meters(data).take(if open { 3 } else { 1 }) {
                     card = card.child(self.meter(&m));
                     if self.chart && item.meta["display"]["balance"] == true {
                         if let Some(history) = item.meta["id"]
@@ -722,7 +889,19 @@ impl Render for Deck {
                         }
                     }
                 }
-                card
+                if model::meters(data).nth(1).is_some() || details.is_some_and(|rows| !rows.is_empty()) {
+                    card = card.child(self.details_toggle(id, cx));
+                }
+                if open {
+                    for row in details.into_iter().flatten() {
+                        if let (Some(label), Some(a), Some(total)) = (row["label"].as_str(),
+                            row["current"].as_f64(), row["total"].as_f64()) {
+                            let remaining = row["remaining"].as_f64().unwrap_or_else(|| (total-a).max(0.));
+                            card = card.child(format!("{label} · {a} / {total}（剩 {remaining}）"));
+                        }
+                    }
+                }
+                Some(card)
             })
             .collect();
         let status = if self.busy {
@@ -786,7 +965,7 @@ impl Render for Deck {
             .children(self.issue.map(|issue| {
                 div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(self.panel()).child(issue)
             }));
-        let cards = cards.child(cd).child(gl).children(custom);
+        let cards = cards.children(show_codex.then_some(cd)).children(show_glm.then_some(gl)).children(custom);
         // No fill on the window-sized root or its scrolling stack. Individual
         // cards and the status bar are the only background surfaces.
         div()
@@ -797,8 +976,12 @@ impl Render for Deck {
             .p(px(10.))
             .text_size(px(13.))
             .text_color(self.ink())
+            .relative()
             .child(cards)
             .child(footer)
+            .children(self.quick_open.then(|| self.quick_menu(cx)))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::dismiss_quick_menu))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::open_quick_menu))
     }
 }
 
@@ -824,9 +1007,10 @@ pub fn run() {
                         windows_shell::Preferences::load()
                     };
                     let mut view = Deck {
+                        quick_open: false,
                         snapshot: model::startup_snapshot(smoke, now()),
                         runtime: None,
-                        shell,
+                        shell: shell.clone(),
                         tray: None,
                         extras: Arc::new(ExtraService::default()),
                         suppliers: vec![],
