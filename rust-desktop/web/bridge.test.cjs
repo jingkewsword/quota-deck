@@ -11,20 +11,20 @@ const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
 function mock(response) {
-  const calls=[],storage=new Map(),timers=new Map()
+  const calls=[],storage=new Map(),timers=new Map(),native=new Map()
   const element=()=>({children:[],events:{},dataset:{},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
   const document={body:element(),createElement:element,querySelector:()=>footer,getElementById:()=>surface}
   const fakeWindow={addEventListener(){},__TAURI__:{core:{async invoke(name,args){calls.push([name,args]);return response()}},
-    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{}})}}}
+    window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
   for (const file of ['dist/quota-format.js','dist/upstream.js','web/bridge.js']) vm.runInContext(read(file),context)
-  return { bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers }
+  return { bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers,native }
 }
 test('demo starts with both original cards and never invokes a network command',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
@@ -62,4 +62,16 @@ test('live requires opt-in and stale charts clear after failed refresh',async()=
   await live.events.click()
   assert.equal((await bridge.state()).demo,true)
   assert.equal(timers.size,0)
+})
+
+test('Windows tray refresh reuses widget refresh without opting demo into live data',async()=>{
+  const {bridge,live,calls,native}=mock(()=>({providers:{},history:[]}))
+  const refresh=native.get('quota-tray-refresh')
+  assert.ok(refresh)
+  await refresh()
+  assert.equal(calls.length,0)
+  await live.events.click()
+  await refresh()
+  assert.equal((await bridge.state()).demo,false)
+  assert.deepEqual(calls.map(c=>c[0]),['refresh','refresh'])
 })
