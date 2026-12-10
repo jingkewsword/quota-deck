@@ -24,5 +24,10 @@ opt-level = "s"
 lto = "thin"
 strip = true
 
+[dev-dependencies]
+ring = "0.17"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+ring = "0.17"
+zeroize = "1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography"] }

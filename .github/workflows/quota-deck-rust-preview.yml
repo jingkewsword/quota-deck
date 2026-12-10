@@ -26,6 +26,18 @@ jobs:
         run: |
           node --test web/bridge.test.cjs
           cargo test --locked --no-default-features
+      - name: Verify both directions with Electron 45.3.2 and synthetic history
+        shell: pwsh
+        run: |
+          $env:QD_HISTORY_TEST_ROOT = Join-Path $env:RUNNER_TEMP ('qd-history-' + [guid]::NewGuid())
+          $env:QD_HISTORY_TEST_PHASE = 'seed'
+          npm exec --yes --package electron@45.3.2 -- electron web/electron-history-contract.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Electron fixture failed' }
+          cargo test --locked --no-default-features real_electron_round_trip -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Rust history compatibility failed' }
+          $env:QD_HISTORY_TEST_PHASE = 'verify'
+          npm exec --yes --package electron@45.3.2 -- electron web/electron-history-contract.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'Electron could not read Rust history' }
       - name: Build Windows x64 preview with Tauri
         run: npx --yes @tauri-apps/cli@2.13.0 build
       - name: Smoke-test the original renderer in the Windows WebView

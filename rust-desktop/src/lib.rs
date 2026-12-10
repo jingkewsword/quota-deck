@@ -1,11 +1,11 @@
 pub mod credentials;
 pub mod custom_source;
+pub mod history;
 pub mod legacy_layout;
 pub mod window_layout;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 const HOUR: u64 = 3_600_000;
 const WEEK: u64 = 168 * HOUR;
@@ -104,11 +104,16 @@ fn claims(token: &str) -> Option<Value> {
 }
 fn identity(v: &Value) -> Option<&str> {
     v.as_str().filter(|s| {
-        !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        !s.is_empty()
+            && s.encode_utf16().count() <= 256
+            && !s.chars().any(|c| {
+                matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}' | '\u{feff}')
+                    || (c != '\u{85}' && c.is_whitespace())
+            })
     })
 }
 // Unsigned claims only separate local history; server performs authentication.
-pub fn history_key(tokens: &Value, workspace: &str) -> Option<String> {
+pub fn history_member(tokens: &Value, workspace: &str) -> Option<String> {
     identity(&json!(workspace))?;
     let id_claims = claims(tokens["id_token"].as_str()?)?;
     let id = id_claims.get(CLAIM)?.as_object()?;
@@ -160,12 +165,7 @@ pub fn history_key(tokens: &Value, workspace: &str) -> Option<String> {
     if id.get("chatgpt_account_id").and_then(Value::as_str) != Some(workspace) && !matching_access {
         return None;
     }
-    let mut h = Sha256::new();
-    h.update(b"quota-deck-rust-history-v1\0");
-    h.update(workspace.as_bytes());
-    h.update([0]);
-    h.update(user.as_bytes());
-    Some(format!("{:x}", h.finalize()))
+    Some(user.to_owned())
 }
 
 #[cfg(test)]
@@ -212,15 +212,15 @@ mod tests {
     #[test]
     fn history_isolates_workspace_and_user() {
         let t = json!({"id_token":token("work","user"),"access_token":token("work","user")});
-        assert_eq!(history_key(&t, "work").unwrap().len(), 64);
-        assert!(history_key(&t, "other").is_none());
+        assert_eq!(history_member(&t, "work"), Some("user".into()));
+        assert!(history_member(&t, "other").is_none());
         let other = json!({"id_token":token("work","user2"),"access_token":token("work","user2")});
-        assert_ne!(history_key(&t, "work"), history_key(&other, "work"));
+        assert_ne!(history_member(&t, "work"), history_member(&other, "work"));
         let mismatch =
             json!({"id_token":token("work","user"),"access_token":token("work","user2")});
-        assert!(history_key(&mismatch, "work").is_none());
+        assert!(history_member(&mismatch, "work").is_none());
         let switched =
             json!({"id_token":token("work","user"),"access_token":token("other","user")});
-        assert!(history_key(&switched, "other").is_some());
+        assert!(history_member(&switched, "other").is_some());
     }
 }
