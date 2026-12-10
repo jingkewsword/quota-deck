@@ -2,6 +2,8 @@ pub mod credentials;
 pub mod custom_source;
 pub mod history;
 pub mod legacy_layout;
+#[cfg(feature = "providers")]
+pub mod providers;
 pub mod window_layout;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};

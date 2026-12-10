@@ -9,24 +9,17 @@ mod shell;
 #[cfg(feature = "desktop")]
 mod desktop {
     use quota_deck_rust::{
-        credentials, credit_details, custom_source, history_member, legacy_layout, parse_codex,
-        parse_glm,
+        credentials, custom_source, legacy_layout,
+        providers::{self, env_glm, fetch_with_encoding_policy, read_bounded, sample},
     };
-    use reqwest::{Client, RequestBuilder};
+    use reqwest::Client;
     use serde_json::{json, Value};
     use std::{
-        fs::File,
-        io::Read,
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        time::Duration,
     };
     use tauri::Manager;
-
-    const ORIGIN: &str = "https://chatgpt.com";
-    const CODEX: &str = "https://chatgpt.com/backend-api/wham/usage";
-    const CREDIT: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
-    const GLM: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
     struct AppState {
         busy: AtomicBool,
         client: Client,
@@ -36,112 +29,6 @@ mod desktop {
         fn drop(&mut self) {
             self.0.store(false, Ordering::Release);
         }
-    }
-    struct Auth {
-        token: String,
-        workspace: String,
-        member: Option<String>,
-    }
-    fn clock() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
-    }
-    fn read_bounded(file: &Path, max: usize) -> std::io::Result<Vec<u8>> {
-        let f = File::open(file)?;
-        if !f.metadata()?.is_file() {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        let mut data = Vec::new();
-        f.take(max as u64 + 1).read_to_end(&mut data)?;
-        if data.len() > max {
-            return Err(std::io::ErrorKind::InvalidData.into());
-        }
-        Ok(data)
-    }
-    fn auth() -> Result<Auth, &'static str> {
-        let dir = match std::env::var_os("CODEX_HOME") {
-            Some(p) if Path::new(&p).is_absolute() => p.into(),
-            Some(_) => return Err("CODEX_HOME 必须是绝对路径"),
-            None => std::env::home_dir()
-                .ok_or("未找到用户主目录")?
-                .join(".codex"),
-        };
-        let bytes = read_bounded(&dir.join("auth.json"), 65_536)
-            .map_err(|_| "未找到可用的 Codex 文件式登录")?;
-        let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Codex 登录文件格式不正确")?;
-        let tokens = &v["tokens"];
-        let token = tokens["access_token"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("缺少 Codex 登录信息")?;
-        let workspace = tokens["account_id"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("缺少 Codex 账号信息")?;
-        Ok(Auth {
-            token: token.into(),
-            workspace: workspace.into(),
-            member: history_member(tokens, workspace),
-        })
-    }
-    async fn fetch(req: RequestBuilder) -> Result<Value, &'static str> {
-        fetch_with_encoding_policy(req, false).await
-    }
-    async fn fetch_with_encoding_policy(
-        req: RequestBuilder,
-        identity_only: bool,
-    ) -> Result<Value, &'static str> {
-        let mut resp = req.send().await.map_err(|_| "网络请求失败或超时")?;
-        match resp.status().as_u16() {
-            200 => (),
-            401 => return Err("认证失败（HTTP 401）"),
-            403 => return Err("访问被拒绝（HTTP 403）"),
-            429 => return Err("请求太频繁，请稍后重试"),
-            _ => return Err("服务返回错误"),
-        }
-        if identity_only
-            && resp
-                .headers()
-                .get_all(reqwest::header::CONTENT_ENCODING)
-                .iter()
-                .any(|v| !v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("identity")))
-        {
-            return Err("额度接口返回不支持的压缩响应");
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|_| "额度响应读取失败")? {
-            if body.len() + chunk.len() > 262_144 {
-                return Err("额度响应过大");
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| "响应不是有效 JSON")
-    }
-    fn sample(res: Result<Value, &'static str>) -> Value {
-        match res {
-            Ok(data) => json!({"data":data,"dataAt":clock(),"error":null}),
-            Err(error) => json!({"data":null,"error":error}),
-        }
-    }
-    fn env_glm() -> Option<String> {
-        std::env::var("GLM_API_KEY")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    }
-    fn glm_credential() -> Result<String, &'static str> {
-        if let Some(key) = env_glm() {
-            return credentials::valid(&key)
-                .then_some(key)
-                .ok_or("GLM_API_KEY 格式无效");
-        }
-        credentials::get(credentials::GLM_TARGET)
-            .map_err(|_| "Windows 凭据读取失败")?
-            .ok_or("请在设置中配置 GLM API Key，或设置 GLM_API_KEY")
     }
     #[tauri::command]
     fn glm_key_status() -> Value {
@@ -277,7 +164,7 @@ mod desktop {
             true,
         )
         .await?;
-        let normalized = source.map(&raw, clock())?;
+        let normalized = source.map(&raw, providers::clock())?;
         let current = extra_config(&app)?;
         if !custom_source::visible(&current)?
             .iter()
@@ -286,89 +173,6 @@ mod desktop {
             return Err("查询期间配置已变更，结果已丢弃");
         }
         Ok(json!({"source":source.meta(),"provider":sample(Ok(normalized))}))
-    }
-    async fn glm(client: &Client) -> Value {
-        let key = match glm_credential() {
-            Ok(key) => key,
-            Err(e) => return sample(Err(e)),
-        };
-        sample(
-            fetch(
-                client
-                    .get(GLM)
-                    .header("Authorization", key.trim())
-                    .header("Accept-Language", "en-US,en"),
-            )
-            .await
-            .and_then(|v| parse_glm(&v)),
-        )
-    }
-    async fn codex(
-        client: &Client,
-        app: &tauri::AppHandle,
-        interval: u64,
-        login: &Result<Auth, &'static str>,
-    ) -> (Value, Vec<Value>, Option<&'static str>) {
-        let a = match login {
-            Ok(a) => a,
-            Err(e) => return (sample(Err(e)), vec![], None),
-        };
-        let request = |url| {
-            client
-                .get(url)
-                .bearer_auth(&a.token)
-                .header("ChatGPT-Account-Id", &a.workspace)
-                .header("User-Agent", "Mozilla/5.0")
-                .header("Accept", "application/json")
-                .header("Origin", ORIGIN)
-                .header("Referer", "https://chatgpt.com/")
-        };
-        let mut data = match fetch(request(CODEX)).await.and_then(|v| parse_codex(&v)) {
-            Ok(d) => d,
-            Err(e) => return (sample(Err(e)), vec![], None),
-        };
-        #[cfg(windows)]
-        let fetched_at = clock();
-        if data["credits"].as_f64().is_some_and(|v| v > 0.) {
-            if let Ok(c) = fetch(request(CREDIT).timeout(Duration::from_secs(3))).await {
-                if let Some(d) = credit_details(&c) {
-                    data["creditExpiries"] = json!(d);
-                }
-            }
-        }
-        let valid = auth().ok().is_some_and(|b| {
-            b.workspace == a.workspace && b.token == a.token && b.member == a.member
-        });
-        if !valid {
-            return (sample(Err("Codex 登录已变更，请重新刷新")), vec![], None);
-        }
-        #[cfg(not(windows))]
-        let history: Result<Vec<Value>, &'static str> = {
-            let _ = (app, interval);
-            Err("此平台暂不支持接管原版额度历史")
-        };
-        #[cfg(windows)]
-        let history = (|| {
-            let member = a.member.as_deref().ok_or("未确认账户归属，不记录历史")?;
-            quota_deck_rust::history::record(
-                &electron_dir(app)?,
-                &a.workspace,
-                member,
-                &data,
-                fetched_at,
-                interval,
-                || {
-                    auth().ok().is_some_and(|b| {
-                        b.workspace == a.workspace && b.token == a.token && b.member == a.member
-                    })
-                },
-            )
-            .map_err(|_| "无法安全读写原版额度历史；额度刷新正常")
-        })();
-        match history {
-            Ok(rows) => (sample(Ok(data)), rows, None),
-            Err(note) => (sample(Ok(data)), vec![], Some(note)),
-        }
     }
     #[tauri::command]
     async fn refresh(
@@ -380,25 +184,13 @@ mod desktop {
             return Err("已有额度查询在运行");
         }
         let _guard = Busy(&state.busy);
-        let interval = interval_minutes.clamp(1, 60) * 60_000;
-        let login = auth();
-        let ((codex, rows, note), glm) = tokio::join!(
-            codex(&state.client, &app, interval, &login),
-            glm(&state.client)
-        );
-        // The GLM request can outlast Codex; recheck login immediately before returning.
-        if let Ok(a) = login {
-            if codex["data"].is_object()
-                && !auth().ok().is_some_and(|b| {
-                    b.workspace == a.workspace && b.token == a.token && b.member == a.member
-                })
-            {
-                return Ok(
-                    json!({"providers":{"codex":sample(Err("Codex 登录已变更，请重新刷新")),"glm":glm},"history":[]}),
-                );
-            }
-        }
-        Ok(json!({"providers":{"codex":codex,"glm":glm},"history":rows,"historyNotice":note}))
+        let profile = electron_dir(&app);
+        Ok(providers::refresh(
+            &state.client,
+            profile.as_deref().map_err(|e| *e),
+            interval_minutes,
+        )
+        .await)
     }
     #[tauri::command]
     fn renderer_ready(app: tauri::AppHandle) {
@@ -408,11 +200,7 @@ mod desktop {
     }
 
     pub fn run() {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("HTTPS client");
+        let client = providers::client().expect("HTTPS client");
         tauri::Builder::default()
             .setup(|app| {
                 super::shell::setup(app);
