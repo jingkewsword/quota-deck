@@ -570,6 +570,7 @@ impl Deck {
                         let next = !deck.shell.topmost;
                         if main.update(cx, |_, window, _| windows_shell::topmost(window, next)).unwrap_or(false) {
                             deck.shell.topmost = next;
+                            let _ = windows_shell::topmost(settings, next);
                             deck.save_shell();
                         } else {
                             deck.issue = Some("无法切换置顶");
@@ -607,7 +608,7 @@ impl Render for SettingsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let main = self.main;
         let Some(deck) = self.deck.upgrade() else {
-            return div().child("Quota Deck 未运行");
+            return div().id("quota-deck-settings").child("Quota Deck 未运行");
         };
         let (card, bg, ink, accent) = deck.update(cx, |deck, cx| {
             (deck.settings(main, cx),
