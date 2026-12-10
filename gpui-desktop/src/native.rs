@@ -1242,6 +1242,7 @@ pub fn run() {
                         windows_shell::Preferences::load()
                     };
                     let mut view = Deck {
+                        quick_open: false,
                         snapshot: Arc::new(model::startup_snapshot(smoke, now())),
                         mode,
                         forecast_revision: 0,
