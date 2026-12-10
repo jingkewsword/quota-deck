@@ -4,6 +4,9 @@
 fn main() {}
 
 #[cfg(feature = "desktop")]
+mod shell;
+
+#[cfg(feature = "desktop")]
 mod desktop {
     use quota_deck_rust::{credit_details, history_key, parse_codex, parse_glm};
     use reqwest::{Client, RequestBuilder};
@@ -299,6 +302,10 @@ mod desktop {
             .build()
             .expect("HTTPS client");
         tauri::Builder::default()
+            .setup(|app| {
+                super::shell::setup(app);
+                Ok(())
+            })
             .manage(AppState {
                 busy: AtomicBool::new(false),
                 client,

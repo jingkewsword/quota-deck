@@ -44,7 +44,7 @@
   const panel = document.createElement('dialog')
   panel.setAttribute('aria-label','配额面板设置')
   document.body.append(panel)
-  footer.append(button('⚙','显示设置',()=>showSettings()),button('×','关闭窗口',()=>doWindow(w=>w.close(),false)))
+  footer.append(button('⚙','显示设置',()=>showSettings()),button('×','关闭面板',()=>doWindow(w=>w.close(),false)))
   const note=document.createElement('div')
   note.className='rust-history-note'
   note.setAttribute('role','status')
@@ -179,6 +179,8 @@
     gestureEnd(){pendingMove=false},
   }
   doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
+  // Native tray refresh uses the same path as the button; demo is still offline.
+  void appWindow?.listen?.('quota-tray-refresh', refresh)?.catch(()=>{})
   dark.addEventListener('change',emit)
   note.hidden=true
   // Verify the original renderer has painted the two synthetic cards, never live data.
