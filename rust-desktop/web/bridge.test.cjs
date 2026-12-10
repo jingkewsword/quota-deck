@@ -13,10 +13,10 @@ const HOUR=3600000
 function mock(response) {
   const calls=[],storage=new Map(),timers=new Map(),native=new Map()
   const element=()=>({children:[],events:{},dataset:{},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
-    setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
+    replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
   const document={body:element(),createElement:element,querySelector:()=>footer,getElementById:()=>surface}
-  const fakeWindow={addEventListener(){},__TAURI__:{core:{async invoke(name,args){calls.push([name,args]);return response()}},
+  const fakeWindow={addEventListener(){},__TAURI__:{core:{async invoke(name,args){calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
@@ -24,7 +24,7 @@ function mock(response) {
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
   for (const file of ['dist/quota-format.js','dist/upstream.js','web/bridge.js']) vm.runInContext(read(file),context)
-  return { bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers,native }
+  return { bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers,native,dialog:document.body.children[0] }
 }
 test('demo starts with both original cards and never invokes a network command',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
@@ -74,4 +74,62 @@ test('Windows tray refresh reuses widget refresh without opting demo into live d
   await refresh()
   assert.equal((await bridge.state()).demo,false)
   assert.deepEqual(calls.map(c=>c[0]),['refresh','refresh'])
+})
+
+const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
+const label = (dialog,text) => all(dialog).find(n=>n.textContent===text)
+test('read-only display inheritance applies safe preferences without connecting',async()=>{
+  const {bridge,calls,dialog}=mock(name=>{
+    if(name==='glm_key_status') return {supported:true,environment:false,saved:false}
+    if(name==='read_electron_display') return {preferences:{theme:'light',order:['codex','glm']},locked:true,intervalMinutes:15}
+    assert.fail(name)
+  })
+  bridge.menu()
+  await label(dialog,'沿用原版显示设置').events.click()
+  const state=await bridge.state()
+  assert.equal(state.demo,true)
+  assert.equal(state.locked,true)
+  assert.equal(state.intervalMinutes,15)
+  assert.equal(state.preferences.theme,'light')
+  assert.deepEqual(state.preferences.order,['codex','glm'])
+  assert.ok(!calls.some(c=>c[0]==='refresh'))
+})
+test('GLM key entry is one-way and never appears in widget state or saved layout',async()=>{
+  const {bridge,calls,storage,dialog}=mock(name=>{
+    if(name==='glm_key_status') return {supported:true,environment:false,saved:true}
+    if(name==='save_glm_key') return undefined
+    assert.fail(name)
+  })
+  bridge.menu()
+  await Promise.resolve()
+  const input=all(dialog).find(n=>n.type==='password')
+  input.value='synthetic-only'
+  await label(dialog,'保存 GLM Key').events.click()
+  assert.equal(input.value,'')
+  assert.ok(calls.some(([n,a])=>n==='save_glm_key' && a.key==='synthetic-only'))
+  assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-only'))
+  assert.ok(!JSON.stringify([...storage.values()]).includes('synthetic-only'))
+})
+test('old custom source config never sends a key until an explicit live query',async()=>{
+  const {bridge,calls,dialog,live}=mock(name=>{
+    if(name==='glm_key_status') return {supported:true}
+    if(name==='list_electron_sources') return [{id:'example',name:'Example',url:'https://example.org/usage',revision:'rev'}]
+    if(name==='refresh') return {providers:{},history:[]}
+    if(name==='query_electron_source') return {provider:{data:{windows:[]},dataAt:1}}
+    assert.fail(name)
+  })
+  bridge.menu()
+  await label(dialog,'读取原版自定义供应商').events.click()
+  assert.equal(calls.filter(([n])=>n==='query_electron_source').length,0)
+  const input=all(dialog).filter(n=>n.type==='password').at(-1)
+  input.value='synthetic-extra'
+  await label(dialog,'查询一次').events.click()
+  assert.equal(calls.filter(([n])=>n==='query_electron_source').length,0)
+  await live.events.click()
+  await label(dialog,'查询一次').events.click()
+  assert.equal(input.value,'')
+  assert.equal((await bridge.state()).providers.example.dataAt,1)
+  assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-extra'))
+  await live.events.click()
+  assert.equal((await bridge.state()).providers.example,undefined)
 })

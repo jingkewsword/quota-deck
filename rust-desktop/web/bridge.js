@@ -18,6 +18,8 @@
     fetchedAt: Date.now(), nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
   }
   let timer, pendingMove = false, samples = []
+  const extraResults = new Map()
+  let liveEpoch = 0, extraGeneration = 0
   const button = (text, label, fn) => {
     const b=document.createElement('button')
     b.type='button'
@@ -32,6 +34,10 @@
   const live = button('连接', '读取本机 Codex 与环境变量中的 GLM 配额', async () => {
     if (state.refreshing || !invoke) return
     state.demo = !state.demo
+    liveEpoch += 1
+    extraResults.clear()
+    state.extraProviders = []
+    state.preferences = normalizePreferences(state.preferences)
     live.textContent = state.demo ? '连接' : '演示'
     samples = []
     state.providers = {}
@@ -92,7 +98,7 @@
         samples = []
       } else {
         const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes})
-        state.providers = r.providers
+        state.providers = { ...r.providers, ...Object.fromEntries(extraResults) }
         const data = r.providers.codex?.data
         if (Array.isArray(data?.creditExpiries)) data.creditExpiries = data.creditExpiries.map(d => {
           const n=typeof d === 'string' ? Date.parse(d) : d
@@ -104,7 +110,7 @@
       state.fetchedAt = Object.values(state.providers).some(p=>p.data) ? Date.now() : null
     } catch {
       // Don't retain a previous account after an unsuccessful refresh.
-      state.providers = { codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
+      state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null
       state.historyNotice = null
       samples = []
@@ -116,12 +122,84 @@
     }
   }
   function patch(update) {
-    state.preferences=applyPreferencesPatch(state.preferences,update)
+    state.preferences=applyPreferencesPatch(state.preferences,update,state.extraProviders.map(s=>s.id))
     persisted()
     chart()
     emit()
   }
   function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
+  function inheritDisplay(saved) {
+    const received = saved?.preferences
+    if (!received || typeof received !== 'object') return
+    const order = received.order
+    const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
+    if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
+    state.preferences = normalizePreferences(merged)
+    if (typeof saved.locked === 'boolean') state.locked = saved.locked
+    if (typeof saved.alwaysOnTop === 'boolean') {
+      state.alwaysOnTop = saved.alwaysOnTop
+      doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
+    }
+    if ([1,2,5,10,15,30,60].includes(saved.intervalMinutes)) state.intervalMinutes = saved.intervalMinutes
+    persisted()
+    chart()
+    schedule()
+    emit()
+  }
+  function customSection(panel) {
+    const message = document.createElement('small')
+    message.setAttribute('role','status')
+    const list = document.createElement('div')
+    panel.append(button('读取原版自定义供应商','只读原版供应商配置，不自动联网',async()=>{
+      const g=++extraGeneration
+      list.replaceChildren()
+      message.textContent=''
+      extraResults.clear()
+      for (const old of state.extraProviders) delete state.providers[old.id]
+      state.extraProviders=[]
+      state.preferences=normalizePreferences(state.preferences)
+      emit()
+      try {
+        const sources=await invoke('list_electron_sources')
+        if (g!==extraGeneration) return
+        if (!sources.length) message.textContent='原版配置没有启用的供应商'
+        for (const source of sources) {
+          const row = document.createElement('div')
+          const label=document.createElement('small')
+          label.textContent=source.name+' · '+source.url
+          const credential=document.createElement('input')
+          credential.type='password'
+          credential.maxLength=2048
+          credential.autocomplete='off'
+          credential.setAttribute('aria-label',source.name+' API Key，仅本次查询')
+          credential.placeholder='Key 不保存，仅本次查询'
+          const test=button('查询一次','核对上方 HTTPS 地址后查询一次',async()=>{
+            if (state.demo) { message.textContent='请先点面板的「连接」'; return }
+            const epoch=liveEpoch
+            const key=credential.value
+            credential.value=''
+            test.disabled=true
+            try {
+              const r=await invoke('query_electron_source',{ id:source.id,revision:source.revision,key })
+              if (g!==extraGeneration || epoch!==liveEpoch || state.demo) return
+              if (!state.extraProviders.some(x=>x.id===source.id)) state.extraProviders.push({id:source.id,name:source.name})
+              extraResults.set(source.id,r.provider)
+              state.providers[source.id]=r.provider
+              state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(x=>x.id))
+              message.textContent='查询成功，额度卡已显示'
+              emit()
+            } catch (e) {
+              if (g===extraGeneration && epoch===liveEpoch) message.textContent=typeof e==='string' ? e : '查询失败'
+            } finally { test.disabled=false }
+          })
+          row.append(label,credential,test)
+          list.append(row)
+        }
+      } catch (e) {
+        if (g===extraGeneration) message.textContent=typeof e==='string' ? e : '无法读取原版供应商配置'
+      }
+    }),list,message)
+  }
   function showSettings() {
     if (panel.open) return
     panel.replaceChildren()
@@ -163,9 +241,59 @@
       ['showRecommended','显示参考消耗'],['predictRate','推算参考消耗'],['rateLogScale','对数刻度']])
       check(label,p[key],v=>patch({[key]:v}))
     check('窗口置顶',state.alwaysOnTop,v=>{state.alwaysOnTop=v; persisted(); doWindow(w=>w.setAlwaysOnTop(v),false); emit()})
-    const help=document.createElement('small')
-    help.textContent='GLM 仅从 GLM_API_KEY 环境变量读取。此预览不会导入 Electron 的旧配置、密钥或历史。'
-    panel.append(help,button('完成','关闭设置',()=>panel.close()))
+    if (invoke) {
+      const status = document.createElement('small')
+      status.setAttribute('role','status')
+      const key = document.createElement('input')
+      key.type = 'password'
+      key.autocomplete = 'off'
+      key.maxLength = 2048
+      key.setAttribute('aria-label','GLM API Key')
+      key.placeholder = '不会回填已保存的密钥'
+      let keyBusy = false
+      const refreshKeyStatus = async () => {
+        const s = await invoke('glm_key_status')
+        status.textContent = s.environment ? 'GLM_API_KEY 环境变量优先' :
+          s.error ? '无法读取 Windows 凭据' : s.saved ? 'GLM Key 已在 Windows 凭据中保存' :
+          s.supported ? '尚未保存 GLM Key' : '此系统仅支持 GLM_API_KEY 环境变量'
+        key.disabled = !s.supported
+        saveKey.disabled = clearKey.disabled = !s.supported
+      }
+      const changeKey = async (save) => {
+        if (keyBusy) return
+        if (state.refreshing) { status.textContent='请等本次刷新完成后再改 Key'; return }
+        keyBusy = true
+        try {
+          if (save) {
+            const value=key.value
+            key.value=''
+            await invoke('save_glm_key', {key:value})
+          } else {
+            key.value=''
+            await invoke('clear_glm_key')
+          }
+          await refreshKeyStatus()
+          if (!state.demo) await refresh()
+        } catch { status.textContent = save ? '未保存：请检查 Key 或 Windows 凭据权限' : '未清除：请检查 Windows 凭据权限' }
+        finally { keyBusy = false }
+      }
+      const saveKey = button('保存 GLM Key','保存到 Windows 凭据管理器',()=>changeKey(true))
+      const clearKey = button('清除本机 GLM Key','清除 Rust 版保存的 GLM Key',()=>changeKey(false))
+      key.disabled = saveKey.disabled = clearKey.disabled = true
+      panel.append(key,saveKey,clearKey,status)
+      void refreshKeyStatus().catch(()=>{status.textContent='无法读取 Windows 凭据状态'})
+      const imported = document.createElement('small')
+      imported.setAttribute('role','status')
+      panel.append(button('沿用原版显示设置','只读原版显示设置，不读取任何账号或密钥',async()=>{
+        try {
+          inheritDisplay(await invoke('read_electron_display'))
+          panel.close()
+          showSettings()
+        } catch { imported.textContent='未找到可读的原版显示设置；Rust 设置未改动' }
+      }),imported)
+      customSection(panel)
+    }
+    panel.append(button('完成','关闭设置',()=>panel.close()))
     panel.showModal()
   }
   window.quotaDeck = {
