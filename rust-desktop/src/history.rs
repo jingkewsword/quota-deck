@@ -71,9 +71,26 @@ mod format {
             }
             windows.push(json!({"id":id,"usedPercent":used,"resetAt":reset,"periodMs":period}));
         }
-        (!windows.is_empty()).then(|| json!({
-            "provider":"codex","timestampMs":ts,"sampleIntervalMs":interval,"data":{"windows":windows}
-        }))
+        if windows.is_empty() {
+            return None;
+        }
+        let mut data = json!({"windows":windows});
+        if let Some(plan) = record["data"]["planType"].as_str().filter(|v| {
+            (1..=32).contains(&v.len())
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        }) {
+            data["planType"] = json!(plan);
+        }
+        if record["data"]["windows"].as_array().is_some_and(|items| {
+            items.iter().any(|w| {
+                w["periodMs"].as_u64() == Some(18_000_000)
+                    && w["usedPercent"].as_f64() == Some(100.)
+            })
+        }) {
+            data["shortCapped"] = json!(true);
+        }
+        Some(json!({"provider":"codex","timestampMs":ts,"sampleIntervalMs":interval,"data":data}))
     }
 
     // One bounded scan of the existing file; never compact, truncate, or rewrite
@@ -179,6 +196,25 @@ mod format {
                 scope(&[0x42; 32], "工作区", "user-1"),
                 "v2:6a826eb43e15e6b78510459ae908f0e0c59c7064d91696b2a402e42377328166"
             );
+        }
+
+        #[test]
+        fn chart_rows_keep_only_sanitized_forecast_metadata() {
+            let row = json!({"timestampMs":NOW,"provider":"codex","historyScope":"expected",
+            "data":{"planType":"plus","accountId":"do-not-emit","windows":[
+              {"id":"primary_window","periodMs":18_000_000,"usedPercent":100,"resetAt":null},
+              {"id":"secondary_window","periodMs":604_800_000,"usedPercent":12,"resetAt":NOW+3600000}
+            ]}});
+            let out = chart_row(&row, "expected", NOW).unwrap();
+            assert_eq!(out["data"]["planType"], "plus");
+            assert_eq!(out["data"]["shortCapped"], true);
+            assert_eq!(out["data"]["windows"].as_array().unwrap().len(), 1);
+            assert!(out["data"].get("accountId").is_none());
+            let mut bad = row;
+            bad["data"]["planType"] = json!("invalid plan");
+            assert!(chart_row(&bad, "expected", NOW).unwrap()["data"]
+                .get("planType")
+                .is_none());
         }
 
         #[test]

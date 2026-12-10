@@ -7,9 +7,12 @@ publish = false
 [dependencies]
 quota-deck-rust = { path = "../rust-desktop", default-features = false }
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+rquickjs = { version = "=0.11.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre"] }
+tempfile = "3"
 quota-deck-rust = { path = "../rust-desktop", default-features = false, features = ["providers"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 

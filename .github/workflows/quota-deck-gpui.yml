@@ -1,7 +1,7 @@
 name: Quota Deck GPUI
 on:
   push:
-    branches: ['feat/gpui-rewrite']
+    branches: ['feat/gpui-rewrite', 'feat/gpui-forecast-modes']
     paths: ['gpui-desktop/**', 'rust-desktop/**', '.github/workflows/quota-deck-gpui.yml']
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path preview | Out-Null
-          Compress-Archive -Path target/release/quota-deck-gpui.exe,../LICENSE -DestinationPath preview/Quota-Deck-GPUI-win-x64.zip
+          Compress-Archive -Path target/release/quota-deck-gpui.exe,../LICENSE,FORECAST-NOTICES.txt -DestinationPath preview/Quota-Deck-GPUI-win-x64.zip
           Get-Item target/release/quota-deck-gpui.exe,preview/*.zip | Format-Table Name,Length
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

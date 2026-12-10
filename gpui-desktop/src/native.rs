@@ -1,14 +1,23 @@
-use crate::model::{self, Meter};
-use gpui_kit::*;
+use crate::{
+    forecast::{self, Mode, RatePlot},
+    model::{self, Meter},
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
 use quota_deck_rust::providers;
 use serde_json::Value;
 use std::{
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 struct Deck {
-    snapshot: Value,
+    snapshot: Arc<Value>,
+    mode: Mode,
+    mode_panel: bool,
+    forecast_revision: u64,
+    plots: Vec<Arc<RatePlot>>,
     runtime: Option<tokio::runtime::Runtime>,
     live: bool,
     busy: bool,
@@ -38,7 +47,108 @@ fn profile() -> Result<PathBuf, &'static str> {
         None => p,
     })
 }
+fn settings_path() -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("APPDATA")?);
+    root.is_absolute().then(|| {
+        root.join("quota-deck-gpui")
+            .join("forecast-preferences.json")
+    })
+}
+
+fn read_mode(file: &Path) -> Option<Mode> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(65_537)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > 65_536 {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_value(value["rateForecastMode"].clone())
+        .or_else(|_| serde_json::from_value(value["preferences"]["rateForecastMode"].clone()))
+        .ok()
+        .or_else(|| (value["preferences"]["showRecommended"] == false).then_some(Mode::Off))
+}
+
+fn save_mode(file: &Path, mode: Mode) -> std::io::Result<()> {
+    let dir = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(
+        temp.as_file_mut(),
+        &serde_json::json!({"rateForecastMode":mode}),
+    )?;
+    temp.as_file_mut().flush()?;
+    temp.persist(file).map_err(|e| e.error)?;
+    Ok(())
+}
+
 impl Deck {
+    fn rebuild_forecast(&mut self, cx: &mut Context<Self>) {
+        self.forecast_revision = self.forecast_revision.wrapping_add(1);
+        let revision = self.forecast_revision;
+        let snapshot = self.snapshot.clone();
+        let mode = self.mode;
+        let task = cx
+            .background_executor()
+            .spawn(async move { forecast::calculate(&snapshot, mode, now()) });
+        cx.spawn(async move |view, cx| {
+            let plots = task
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let _ = view.update(cx, |view, cx| {
+                if view.forecast_revision == revision {
+                    view.plots = plots;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn start_forecast_clock(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_forecast(cx);
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                executor.timer(Duration::from_secs(60)).await;
+                if view
+                    .update(cx, |view, cx| {
+                        if view.chart
+                            && view.mode != Mode::Off
+                            && !view.busy
+                            && view.snapshot["history"]
+                                .as_array()
+                                .is_some_and(|h| !h.is_empty())
+                        {
+                            view.rebuild_forecast(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn change_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.mode_panel = false;
+        self.plots.clear();
+        self.rebuild_forecast(cx);
+        if let Some(path) = settings_path() {
+            if save_mode(&path, mode).is_err() {
+                self.issue = Some("预测设置未能保存，本次运行仍可使用");
+            }
+        }
+        cx.notify();
+    }
+
     fn refresh(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.smoke {
             return;
@@ -70,8 +180,10 @@ impl Deck {
                 this.busy = false;
                 match result {
                     Ok(snapshot) => {
-                        this.snapshot = snapshot;
+                        this.snapshot = Arc::new(snapshot);
                         this.live = true;
+                        this.plots.clear();
+                        this.rebuild_forecast(cx);
                     }
                     Err(e) => this.issue = Some(e),
                 }
@@ -173,6 +285,85 @@ impl Deck {
         .w_full()
         .h(px(58.))
     }
+    fn rate_chart(&self, plot: Arc<RatePlot>) -> impl IntoElement {
+        let scale = format!("消耗 · 0–{} % / h", plot.max);
+        let tone = self.green();
+        let guide_color = if self.light {
+            rgba(0xa06e2cbf)
+        } else {
+            rgba(0xe5bd72b0)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().text_size(px(11.)).child(scale))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                        let point_for = |[x, y]: [f32; 2]| {
+                            point(
+                                bounds.origin.x + bounds.size.width * x,
+                                bounds.origin.y + bounds.size.height * (0.97 - 0.94 * y),
+                            )
+                        };
+                        for run in &plot.rates {
+                            let mut points = run.iter().copied().map(point_for);
+                            let Some(first) = points.next() else { continue };
+                            let mut path = PathBuilder::stroke(px(1.3));
+                            path.move_to(first);
+                            for p in points {
+                                path.line_to(p);
+                            }
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, tone);
+                            }
+                        }
+                        // Dash in screen coordinates so zoom/scaling doesn't stretch the dash pattern.
+                        let mut path = PathBuilder::stroke(px(1.4));
+                        let mut phase = 0.0_f32;
+                        const ON: f32 = 4.;
+                        const PERIOD: f32 = 7.;
+                        for pair in plot.guide.windows(2) {
+                            let a = point_for(pair[0]);
+                            let b = point_for(pair[1]);
+                            let dx = (b.x - a.x).as_f32();
+                            let dy = (b.y - a.y).as_f32();
+                            let len = dx.hypot(dy);
+                            if !(len.is_finite() && len > 0.0001) {
+                                continue;
+                            }
+                            let along =
+                                |r: f32| point(a.x + px(dx * r / len), a.y + px(dy * r / len));
+                            let mut offset = 0.;
+                            while len - offset > 0.0001 {
+                                let draw = phase < ON;
+                                let boundary = if draw { ON } else { PERIOD };
+                                let step = (boundary - phase).min(len - offset);
+                                if step <= 0.0001 {
+                                    phase = if draw { ON } else { 0. };
+                                    continue;
+                                }
+                                if draw {
+                                    path.move_to(along(offset));
+                                    path.line_to(along(offset + step));
+                                }
+                                offset += step;
+                                phase = (phase + step) % PERIOD;
+                            }
+                        }
+                        if !plot.guide.is_empty() {
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, guide_color);
+                            }
+                        }
+                    },
+                )
+                .w_full()
+                .h(px(48.)),
+            )
+    }
     fn card(&self, title: &str) -> Div {
         div()
             .flex()
@@ -194,6 +385,15 @@ impl Render for Deck {
             let meters: Vec<_> = model::meters(data).collect();
             assert_eq!(meters.len(), 2);
             assert_eq!(model::balance_runs(&self.snapshot, &meters[1]).len(), 2);
+            for mode in Mode::ALL {
+                let plots =
+                    forecast::calculate(&self.snapshot, mode, now()).expect("forecast demo");
+                let weekly = plots.iter().find(|p| p.id == "secondary_window").unwrap();
+                assert_eq!(weekly.guide.is_empty(), mode == Mode::Off);
+                if mode == Mode::Simple {
+                    self.plots = plots.into_iter().map(Arc::new).collect();
+                }
+            }
             cx.on_next_frame(window, |_, _, cx| cx.quit());
         }
         let codex = &self.snapshot["providers"]["codex"];
@@ -210,6 +410,15 @@ impl Render for Deck {
                     .is_some_and(|h| !h.is_empty())
             {
                 cd = cd.child(self.chart(&m));
+                if let Some(plot) = self
+                    .plots
+                    .iter()
+                    .find(|p| Some(p.id.as_str()) == m.id.as_deref())
+                {
+                    if !plot.rates.is_empty() || !plot.guide.is_empty() {
+                        cd = cd.child(self.rate_chart(plot.clone()));
+                    }
+                }
             }
         }
         if let Some(n) = codex["data"]["credits"].as_f64() {
@@ -249,8 +458,24 @@ impl Render for Deck {
                 .bg(self.track())
                 .child(text)
         };
+        let mode_choices = self.mode_panel.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .p(px(5.))
+                .rounded(px(7.))
+                .bg(self.panel())
+                .children(Mode::ALL.map(|mode| {
+                    action(mode.key(), mode.label())
+                        .when(self.mode == mode, |el| el.text_color(self.green()))
+                        .on_click(cx.listener(move |s, _, _, cx| s.change_mode(mode, cx)))
+                }))
+        });
         div()
+            .id("quota-scroll")
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -294,6 +519,9 @@ impl Render for Deck {
                         )
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.chart = !s.chart;
+                            if s.chart {
+                                s.rebuild_forecast(cx);
+                            }
                             cx.notify();
                         })),
                     )
@@ -310,8 +538,15 @@ impl Render for Deck {
                         )
                         .on_click(cx.listener(Self::refresh)),
                     )
+                    .child(
+                        action("forecast", "预测").on_click(cx.listener(|s, _, _, cx| {
+                            s.mode_panel = !s.mode_panel;
+                            cx.notify();
+                        })),
+                    )
                     .child(action("exit", "退出").on_click(|_, _, cx| cx.quit())),
             )
+            .children(mode_choices)
             .children(self.issue)
             .child(cd)
             .child(gl)
@@ -323,7 +558,7 @@ pub fn run() {
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
         // A transparent GPUI window without the Base Root's opaque theme background.
-        let bounds = Bounds::centered(None, size(px(392.), px(440.)), cx);
+        let bounds = Bounds::centered(None, size(px(414.), px(568.)), cx);
         let opening = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -333,15 +568,38 @@ pub fn run() {
                 ..Default::default()
             },
             move |_, cx| {
-                cx.new(|_| Deck {
-                    snapshot: model::demo(now()),
-                    runtime: None,
-                    live: false,
-                    busy: false,
-                    light: false,
-                    chart: true,
-                    smoke,
-                    issue: None,
+                cx.new(|cx| {
+                    let mode = if smoke {
+                        Mode::Simple
+                    } else {
+                        settings_path()
+                            .as_deref()
+                            .and_then(read_mode)
+                            .or_else(|| {
+                                profile()
+                                    .ok()
+                                    .and_then(|p| read_mode(&p.join("layout.json")))
+                            })
+                            .unwrap_or_default()
+                    };
+                    let mut view = Deck {
+                        snapshot: Arc::new(model::demo(now())),
+                        mode,
+                        mode_panel: false,
+                        forecast_revision: 0,
+                        plots: Vec::new(),
+                        runtime: None,
+                        live: false,
+                        busy: false,
+                        light: false,
+                        chart: true,
+                        smoke,
+                        issue: None,
+                    };
+                    if !smoke {
+                        view.start_forecast_clock(cx);
+                    }
+                    view
                 })
             },
         );
