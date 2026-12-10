@@ -26,7 +26,6 @@ struct Deck {
     extras: Arc<ExtraService>,
     suppliers: Vec<Supplier>,
     extra_history: HashMap<String, Vec<Value>>,
-    live: bool,
     busy: bool,
     light: bool,
     chart: bool,
@@ -265,7 +264,6 @@ impl Deck {
                     Ok((snapshot, suppliers)) => {
                         this.apply_suppliers(suppliers);
                         this.snapshot = Arc::new(snapshot);
-                        this.live = true;
                         this.plots.clear();
                         this.rebuild_forecast(cx);
                     }
@@ -303,11 +301,7 @@ impl Deck {
                                     let _ = windows_shell::restore(window);
                                 }
                                 TrayAction::Refresh => {
-                                    if deck.live {
-                                        deck.request_refresh(cx);
-                                    } else {
-                                        let _ = windows_shell::restore(window);
-                                    }
+                                    deck.request_refresh(cx);
                                 }
                                 TrayAction::Quit => cx.quit(),
                             })
@@ -334,9 +328,7 @@ impl Deck {
                     executor.timer(Duration::from_secs(300)).await;
                     if this
                         .update(cx, |deck, cx| {
-                            if deck.live {
-                                deck.request_refresh(cx);
-                            }
+                            deck.request_refresh(cx);
                         })
                         .is_err()
                     {
@@ -860,6 +852,8 @@ impl Render for Deck {
         let mut cd = self.card("Codex");
         if let Some(s) = codex["error"].as_str() {
             cd = cd.child(s.to_owned());
+        } else if self.busy && codex["data"].is_null() {
+            cd = cd.child("正在读取额度…");
         }
         let at = now();
         for m in model::meters(&codex["data"]) {
@@ -896,6 +890,8 @@ impl Render for Deck {
         let mut gl = self.card("GLM Coding Plan");
         if let Some(s) = glm["error"].as_str() {
             gl = gl.child(s.to_owned());
+        } else if self.busy && glm["data"].is_null() {
+            gl = gl.child("正在读取额度…");
         }
         if let Some(used) = glm["data"]["tokenWindow"]["usedPercent"].as_f64() {
             let m = Meter {
@@ -944,12 +940,11 @@ impl Render for Deck {
             .collect();
         let status = if self.busy {
             "刷新中…".to_owned()
-        } else if self.live {
-            codex["dataAt"].as_u64().and_then(chart_parity::local_reset_label)
-                .and_then(|s| s.split_once(' ').map(|(_, time)| format!("更新 {time} · 每 5 分钟刷新")))
-                .unwrap_or_else(|| "每 5 分钟刷新".to_owned())
         } else {
-            "Quota Deck · 演示".to_owned()
+            [codex, glm].iter().filter_map(|provider| provider["dataAt"].as_u64()).max()
+                .and_then(chart_parity::local_reset_label)
+                .and_then(|s| s.split_once(' ').map(|(_, time)| format!("更新 {time} · 每 5 分钟刷新")))
+                .unwrap_or_else(|| "等待可用额度数据".to_owned())
         };
         let footer = div()
             .flex_none()
@@ -984,7 +979,7 @@ impl Render for Deck {
                     })),
             )
             .child(
-                self.setting_button("refresh", if self.live || self.busy { "刷新" } else { "连接" }, false)
+                self.setting_button("refresh", "刷新", false)
                     .on_click(cx.listener(Self::refresh)),
             )
             .child(
@@ -1055,7 +1050,7 @@ pub fn run() {
                         windows_shell::Preferences::load()
                     };
                     let mut view = Deck {
-                        snapshot: Arc::new(model::demo(now())),
+                        snapshot: Arc::new(model::startup_snapshot(smoke, now())),
                         mode,
                         forecast_revision: 0,
                         plots: Vec::new(),
@@ -1065,7 +1060,6 @@ pub fn run() {
                         extras: Arc::new(ExtraService::default()),
                         suppliers: vec![],
                         extra_history: HashMap::new(),
-                        live: false,
                         busy: false,
                         light: shell.light,
                         chart: shell.chart,
@@ -1075,6 +1069,9 @@ pub fn run() {
                         smoke,
                         issue: None,
                     };
+                    if !smoke {
+                        view.request_refresh(cx);
+                    }
                     view.start_shell(window, cx);
                     if !smoke {
                         view.start_forecast_clock(cx);
