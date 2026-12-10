@@ -1,5 +1,7 @@
 pub mod credentials;
 pub mod custom_source;
+#[cfg(feature = "providers")]
+pub mod extra_service;
 pub mod history;
 pub mod legacy_layout;
 #[cfg(feature = "providers")]

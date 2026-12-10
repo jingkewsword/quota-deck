@@ -116,8 +116,8 @@ pub fn env_glm() -> Option<String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
 }
-fn glm_credential() -> Result<String, &'static str> {
-    if let Some(key) = env_glm() {
+fn glm_credential() -> Result<zeroize::Zeroizing<String>, &'static str> {
+    if let Some(key) = env_glm().map(zeroize::Zeroizing::new) {
         return credentials::valid(&key)
             .then_some(key)
             .ok_or("GLM_API_KEY 格式无效");
