@@ -1,0 +1,24 @@
+[package]
+name = "quota-deck-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+quota-deck-rust = { path = "../rust-desktop", default-features = false }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre"] }
+quota-deck-rust = { path = "../rust-desktop", default-features = false, features = ["providers"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+raw-window-handle = "0.6.2"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+tray-icon = { version = "=0.27.0", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+strip = "symbols"
+opt-level = "s"

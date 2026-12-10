@@ -12,3 +12,7 @@ dist/
 /rust-desktop/target/
 /rust-desktop/gen/
 /rust-desktop/preview/
+
+# Native GPUI rewrite
+/gpui-desktop/target/
+/gpui-desktop/preview/
