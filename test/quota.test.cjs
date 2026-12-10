@@ -690,6 +690,8 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     rateChart: 'off',
     showForecast: true,
     showRecommended: true,
+    showLastWeek: false,
+    dailyUsageMode: 'off',
     rateLogScale: false,
     predictRate: false,
     cardOpacity: 'medium',

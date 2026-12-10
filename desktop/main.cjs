@@ -21,6 +21,7 @@ const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = requi
 const {
   FONT_SIZES,
   CHART_HEIGHTS,
+  DAILY_USAGE_MODES,
   THEMES,
   CARD_OPACITIES,
   PROVIDER_IDS,
@@ -191,10 +192,11 @@ function buildContext() {
 
 function state() {
   let charts = []
-  if (preferences.balanceChart !== 'off' || preferences.rateChart !== 'off') {
+  if (preferences.showLastWeek || preferences.balanceChart !== 'off' || preferences.rateChart !== 'off') {
     const lastTime = samples.at(-1)?.t
     const windows = providers.codex?.data?.windows || samples.filter((sample) => sample.t === lastTime)
-    charts = windows.map((win) => buildSeries(samples, win, preferences.predictRate && preferences.showRecommended && preferences.rateChart !== 'off'))
+    const predict = !preferences.showLastWeek && preferences.predictRate && preferences.showRecommended && preferences.rateChart !== 'off'
+    charts = windows.map(win => buildSeries(samples, win, predict, preferences.showLastWeek))
   }
   return {
     charts,
@@ -893,7 +895,8 @@ function menu() {
     {
       label: 'Codex', submenu: [
         { label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
-        { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) }
+        { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) },
+        { label: '显示上周用量', type: 'checkbox', checked: preferences.showLastWeek, click: () => setPreferences({ showLastWeek: !preferences.showLastWeek }) }
       ]
     },
     ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
@@ -965,6 +968,14 @@ function menu() {
           enabled: preferences.showRecommended,
           checked: preferences.predictRate,
           click: () => setPreferences({ predictRate: !preferences.predictRate })
+        }, {
+          label: '每日消耗量',
+          submenu: Object.entries(DAILY_USAGE_MODES).map(([mode, label]) => ({
+            label,
+            type: 'radio',
+            checked: preferences.dailyUsageMode === mode,
+            click: () => setPreferences({ dailyUsageMode: mode })
+          }))
         }, {
           label: '对数坐标',
           type: 'checkbox',
@@ -1463,6 +1474,38 @@ async function runSmoke() {
     return [chart.querySelector('svg').getAttribute('aria-label'), Boolean(chart.querySelector('.chart-recommended'))]
   })()`)
   assert.deepEqual(scaleWithoutGuide, ['消耗，0–1 % / h', false], 'a hidden recommendation does not change the rate scale')
+  const dailyItems = () => chartMenu('消耗速率图').find(item => item.label === '每日消耗量').submenu.items
+  assert.deepEqual(dailyItems().map(item => item.label), ['关闭', '开启（%）', '开启（% / h）'])
+  dailyItems()[1].click()
+  await probeWhen(`p => document.querySelector('[data-kind="rate"] .chart-daily-bar') &&
+    !document.querySelector('[data-kind="balance"] .chart-daily-bar')`)
+  assert.equal(await win.webContents.executeJavaScript(`(() => {
+    const series = state.charts.find(chart => chart.balance.some(run => run.length > 1))
+    const extra = windowBlock({ label: 'Extra', usedPercent: 30 }, Date.now(),
+      { series, chartKinds: { rate: true, balance: true } })
+    return Boolean(extra.querySelector('[data-kind="rate"]')) && !extra.querySelector('.chart-daily-bar')
+  })()`), true, 'Codex daily mode does not change extra provider rate charts')
+  dailyItems()[2].click()
+  await probeWhen(`p => document.querySelector('.chart-daily-bar')?.dataset.tooltip.includes('% / h')`)
+  dailyItems()[0].click()
+  await probeWhen(`p => !document.querySelector('.chart-daily-bar')`)
+  const lastWeekItem = () => menu().items.find(item => item.label === 'Codex').submenu.items.find(item => item.label === '显示上周用量')
+  lastWeekItem().click()
+  await probeWhen(`p => {
+    const window = document.querySelector('[data-provider="codex"] .window-last-week')
+    return window?.querySelectorAll('.history-chart').length === 2 &&
+      window.querySelector('.bar-days') && !window.querySelector('.bar-expected, .bar-fill, .chart-recommended')
+  }`)
+  const chartPrefs = { balanceChart: preferences.balanceChart, rateChart: preferences.rateChart }
+  setPreferences({ balanceChart: 'off', rateChart: 'off' })
+  await probeWhen(`p => {
+    const section = document.querySelector('[data-provider="codex"] .window-last-week')
+    return section?.querySelector('.history-summary')?.textContent &&
+      !section.querySelector('.history-chart')
+  }`)
+  setPreferences(chartPrefs)
+  lastWeekItem().click()
+  await probeWhen(`p => !document.querySelector('.window-last-week') && document.querySelector('[data-provider="codex"] .bar-expected')`)
   chartMenu('余额趋势图')[3].click()
   await probeWhen(`p => !document.querySelector('[data-kind="balance"]') && document.querySelector('[data-kind="rate"]')`)
   chartMenu('消耗速率图')[3].click()
@@ -1479,7 +1522,7 @@ async function runSmoke() {
   visibleCodex().click()
   assert.equal(visibleCodex().checked, true)
   const codexMenu = menu().items.find(item => item.label === 'Codex').submenu.items
-  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示'])
+  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示', '显示上周用量'])
   assert.equal(codexMenu[1].checked, preferences.codexDaily)
   codexMenu[1].click()
   assert.equal(preferences.codexDaily, false)

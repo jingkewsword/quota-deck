@@ -16,7 +16,7 @@ tempfile = "3"
 quota-deck-rust = { path = "../rust-desktop", default-features = false, features = ["providers"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 tray-icon = { version = "=0.27.0", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
 

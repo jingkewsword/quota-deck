@@ -63,6 +63,29 @@
     return segments.length > maxDays ? [] : segments
   }
 
+  function dailyUsage(balance, start, end) {
+    const days = daySegments(end, end - start).map(day => ({ ...day, used: 0, observedMs: 0, observedEnd: null }))
+    let index = 0
+    for (const run of balance) {
+      for (let i = 1; i < run.length; i++) {
+        const [from, before] = run[i - 1]
+        const [to, after] = run[i]
+        let t = from
+        while (t < to && index < days.length) {
+          const day = days[index]
+          if (t >= day.end) { index++; continue }
+          const until = Math.min(to, day.end)
+          day.used += (before - after) * (until - t) / (to - from)
+          day.observedMs += until - t
+          day.observedEnd = until
+          t = until
+        }
+      }
+    }
+    return days.filter(day => day.observedMs > 0)
+      .map(day => ({ ...day, rate: day.used * HOUR_MS / day.observedMs }))
+  }
+
   // 重置券摘要左侧文案：最近一张可用券距到期还有多久。
   function creditExpiryLabel(expiries = [], now) {
     const current = Number.isFinite(now) ? now : Date.now()
@@ -208,6 +231,7 @@
     creditExpiryTooltip,
     formatMonthDay,
     daySegments,
+    dailyUsage,
     creditExpiryLabel,
     inPeriodResets,
     DAY_MS,

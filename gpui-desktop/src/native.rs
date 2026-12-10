@@ -1,7 +1,8 @@
 use crate::{
+    chart_parity,
     forecast::{self, Mode, RatePlot},
     model::{self, Meter},
-    windows_shell::{self, TrayAction},
+    windows_shell::{self, CardOpacity, TrayAction},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use quota_deck_rust::{extra_service::ExtraService, providers};
@@ -17,7 +18,6 @@ use std::{
 struct Deck {
     snapshot: Arc<Value>,
     mode: Mode,
-    mode_panel: bool,
     forecast_revision: u64,
     plots: Vec<Arc<RatePlot>>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -30,6 +30,9 @@ struct Deck {
     busy: bool,
     light: bool,
     chart: bool,
+    show_balance_forecast: bool,
+    settings_window: Option<WindowHandle<SettingsPanel>>,
+    settings_pending: bool,
     smoke: bool,
     issue: Option<&'static str>,
 }
@@ -184,7 +187,6 @@ impl Deck {
     }
     fn change_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.mode = mode;
-        self.mode_panel = false;
         self.plots.clear();
         self.rebuild_forecast(cx);
         if let Some(path) = settings_path() {
@@ -276,6 +278,9 @@ impl Deck {
         cx.notify();
     }
     fn save_shell(&mut self) {
+        self.shell.light = self.light;
+        self.shell.chart = self.chart;
+        self.shell.show_balance_forecast = self.show_balance_forecast;
         if self.shell.save().is_err() {
             self.issue = Some("窗口设置未能保存");
         }
@@ -285,6 +290,7 @@ impl Deck {
         if self.shell.locked {
             let _ = windows_shell::set_resizable(window, false);
         }
+        windows_shell::hide_frame_border(window);
         match windows_shell::create_tray() {
             Ok((tray, mut events)) => {
                 self.tray = Some(tray);
@@ -313,7 +319,13 @@ impl Deck {
                 })
                 .detach();
             }
-            Err(err) => self.issue = Some(err),
+            Err(err) => {
+                self.issue = Some(err);
+                window.on_window_should_close(cx, |_, app| {
+                    app.quit();
+                    true
+                });
+            }
         }
         if !self.smoke {
             let executor = cx.background_executor().clone();
@@ -343,11 +355,17 @@ impl Deck {
         }
     }
     fn panel(&self) -> Rgba {
-        if self.light {
-            rgba(0xf9fafcd1)
-        } else {
-            rgba(0x111215d1)
-        }
+        self.surface(self.shell.card_opacity.alpha())
+    }
+    fn footer_fill(&self) -> Rgba {
+        self.surface((u16::from(self.shell.card_opacity.alpha()) * 2 / 3) as u8)
+    }
+    fn surface(&self, alpha: u8) -> Rgba {
+        let base = if self.light { 0xf9fafc00 } else { 0x11121500 };
+        rgba(base | u32::from(alpha))
+    }
+    fn muted(&self) -> Rgba {
+        if self.light { rgb(0x354155) } else { rgba(0xf4f4f5bb) }
     }
     fn track(&self) -> Rgba {
         if self.light {
@@ -363,75 +381,155 @@ impl Deck {
             rgb(0x4ade80)
         }
     }
-    fn meter(&self, m: &Meter) -> Div {
-        let tone = if m.remaining < 15. {
+    fn meter_heading(&self, m: &Meter, dated: bool, codex: bool) -> Div {
+        let reset = (!dated).then(|| m.reset_at).flatten().map(|t| {
+            let min = t.saturating_sub(now()) / 60_000;
+            format!(" · {}h {:02}m 重置", min / 60, min % 60)
+        }).unwrap_or_default();
+        div()
+            .flex()
+            .justify_between()
+            .child(format!("{}{reset}", m.label))
+            .child(div().text_color(if codex { self.codex_tone(m) } else { self.meter_tone(m) })
+                .child(format!("{:.0}%", if codex { 100. - m.remaining } else { m.remaining })))
+    }
+
+    fn meter_tone(&self, m: &Meter) -> Rgba {
+        if m.remaining < 15. {
             rgb(0xff6568)
         } else if m.remaining < 40. {
             rgb(0xeab308)
         } else {
             self.green()
+        }
+    }
+
+    fn codex_tone(&self, m: &Meter) -> Rgba {
+        if m.remaining <= 10. { rgb(0xff6568) }
+        else if m.remaining <= 25. { rgb(0xeab308) }
+        else { self.green() }
+    }
+
+    fn meter_bar(&self, m: &Meter) -> Div {
+        div().h(px(5.)).rounded(px(3.)).bg(self.track()).child(
+            div().w(relative(m.remaining as f32 / 100.)).h_full().rounded(px(3.))
+                .bg(self.meter_tone(m)),
+        )
+    }
+
+    fn meter(&self, m: &Meter) -> Div {
+        div().flex().flex_col().gap(px(4.))
+            .child(self.meter_heading(m, false, false))
+            .child(self.meter_bar(m))
+    }
+
+    fn meter_calendar(&self, m: &Meter, days: Vec<chart_parity::DaySegment>, at: u64) -> Div {
+        let ink = if self.light { rgb(0x142030) } else { rgb(0xe4e9f0) };
+        let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
+        let elapsed = match (m.reset_at, m.period_ms) {
+            (Some(end), Some(period)) if period > 0 =>
+                ((at.saturating_sub(end.saturating_sub(period))) as f64 / period as f64).clamp(0., 1.) as f32,
+            _ => 0.,
         };
-        let reset = m
-            .reset_at
-            .map(|t| {
-                let min = t.saturating_sub(now()) / 60_000;
-                format!(" · {}h {:02}m 重置", min / 60, min % 60)
-            })
-            .unwrap_or_default();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(format!("{}{reset}", m.label))
-                    .child(format!("{:.0}%", m.remaining)),
-            )
-            .child(
-                div().h(px(5.)).rounded(px(3.)).bg(self.track()).child(
-                    div()
-                        .w(relative(m.remaining as f32 / 100.))
-                        .h_full()
-                        .rounded(px(3.))
-                        .bg(tone),
-                ),
-            )
+        let mut bar = div().relative().h(px(5.)).rounded(px(3.)).overflow_hidden().bg(self.track())
+            .child(div().absolute().left(px(0.)).top(px(0.)).h_full().w(relative(elapsed)).bg(self.track()))
+            .child(div().absolute().left(px(0.)).top(px(0.)).h_full()
+                .w(relative(1. - m.remaining as f32 / 100.)).rounded(px(3.)).bg(self.codex_tone(m)));
+        if days.is_empty() { return bar; }
+        let mut labels = div().relative().h(px(14.)).text_size(px(10.));
+        for (i, day) in days.into_iter().enumerate() {
+            if i > 0 {
+                bar = bar.child(div().absolute().left(relative(day.start)).top(px(0.))
+                    .w(px(1.)).h_full().bg(self.panel()));
+            }
+            labels = labels.child(
+                div().absolute().left(relative(day.start)).w(relative(day.end - day.start))
+                    .overflow_hidden().text_color(if day.today { ink } else { dim })
+                    .child(day.label),
+            );
+        }
+        let mut timeline = div().flex().flex_col().gap(px(2.)).child(bar).child(labels);
+        if let Some(end) = m.reset_at {
+            let mins = end.saturating_sub(at) / 60_000;
+            let countdown = if mins >= 1440 {
+                format!("{} 天 {} 小时后重置", mins / 1440, mins / 60 % 24)
+            } else if mins > 0 {
+                format!("{}h {:02}m 后重置", mins / 60, mins % 60)
+            } else {
+                "即将重置".to_owned()
+            };
+            let label = chart_parity::local_reset_label(end).unwrap_or_default();
+            timeline = timeline.child(div().flex().justify_between().text_size(px(10.))
+                .text_color(dim).child(countdown).child(label));
+        }
+        timeline
     }
-    fn chart(&self, m: &Meter) -> impl IntoElement {
-        self.balance_plot(model::balance_runs(&self.snapshot, m))
+
+    fn chart(&self, m: &Meter, at: u64) -> impl IntoElement {
+        let forecast = self.show_balance_forecast
+            .then(|| chart_parity::balance_forecast(&self.snapshot, m, at))
+            .flatten();
+        let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
+        div().flex().flex_col().gap(px(2.))
+            .child(div().flex().justify_between().text_size(px(10.)).text_color(dim)
+                .child("余额").child("0–100%"))
+            .child(self.balance_plot(model::balance_runs(&self.snapshot, m), forecast))
     }
-    fn balance_plot(&self, series: Vec<Vec<(f32, f32)>>) -> impl IntoElement {
+
+    fn balance_plot(
+        &self, series: Vec<Vec<(f32, f32)>>, forecast: Option<chart_parity::BalanceForecast>,
+    ) -> impl IntoElement {
         let tone = self.green();
+        let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
         canvas(
             |_, _, _| (),
             move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+                let point_for = |(x, y): (f32, f32)| point(
+                    bounds.origin.x + bounds.size.width * x,
+                    bounds.origin.y + bounds.size.height * (0.94 - 0.88 * y),
+                );
                 for run in &series {
-                    let mut points = run.iter().map(|&(x, y)| {
-                        point(
-                            bounds.origin.x + bounds.size.width * x,
-                            bounds.origin.y + bounds.size.height * (1. - y),
-                        )
-                    });
+                    let mut points = run.iter().copied().map(point_for);
                     let Some(first) = points.next() else { continue };
                     let mut path = PathBuilder::stroke(px(1.5));
                     path.move_to(first);
-                    for p in points {
-                        path.line_to(p)
-                    }
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, tone);
+                    for p in points { path.line_to(p); }
+                    if let Ok(path) = path.build() { window.paint_path(path, tone); }
+                }
+                if let Some(forecast) = &forecast {
+                    let a = point_for(forecast.from);
+                    let b = point_for(forecast.to);
+                    let dx = (b.x - a.x).as_f32();
+                    let dy = (b.y - a.y).as_f32();
+                    let length = dx.hypot(dy);
+                    if length.is_finite() && length > 0.01 {
+                        let along = |d: f32| point(a.x + px(dx * d / length), a.y + px(dy * d / length));
+                        let mut path = PathBuilder::stroke(px(1.2));
+                        let mut d = 0.0_f32;
+                        while d < length {
+                            path.move_to(along(d));
+                            path.line_to(along((d + 3.).min(length)));
+                            d += 6.;
+                        }
+                        if forecast.depleted {
+                            let r = px(2.5);
+                            path.move_to(point(b.x - r, b.y));
+                            path.line_to(point(b.x, b.y - r));
+                            path.line_to(point(b.x + r, b.y));
+                            path.line_to(point(b.x, b.y + r));
+                            path.line_to(point(b.x - r, b.y));
+                        }
+                        if let Ok(path) = path.build() { window.paint_path(path, guide); }
                     }
                 }
             },
         )
         .w_full()
-        .h(px(58.))
+        .h(px(49.))
     }
     fn rate_chart(&self, plot: Arc<RatePlot>) -> impl IntoElement {
         let scale = format!("消耗 · 0–{} % / h", plot.max);
-        let tone = self.green();
+        let tone = if self.light { rgb(0x2773bb) } else { rgb(0x78bfff) };
         let guide_color = if self.light {
             rgba(0xa06e2cbf)
         } else {
@@ -513,14 +611,215 @@ impl Deck {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .p(px(12.))
+            .px(px(14.))
+            .py(px(12.))
+            .flex_none()
             .rounded(px(12.))
             .border_1()
             .border_color(self.track())
             .bg(self.panel())
-            .child(div().text_size(px(15.)).child(title.to_owned()))
+            .shadow_md()
+            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
+    }
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>, smoke: bool) {
+        if let Some(handle) = self.settings_window
+            && handle.update(cx, |_, win, _| { let _ = windows_shell::restore(win); }).is_ok()
+        {
+            return;
+        }
+        if self.settings_pending { return; }
+        self.settings_window = None;
+        self.settings_pending = true;
+        let main = window.window_handle();
+        let pinned = self.shell.topmost;
+        let owner = cx.entity();
+        // Finish the main-window event before constructing or reading the settings view.
+        App::defer(cx, move |app| {
+            let deck = owner.downgrade();
+            let bounds = Bounds::centered(None, size(px(440.), px(365.)), app);
+            let opening = app.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(350.), px(285.))),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    window.set_window_title("Quota Deck 设置");
+                    // Keep settings above the pinned widget without changing its pin preference.
+                    if pinned { let _ = windows_shell::topmost(window, true); }
+                    cx.new(|_| SettingsPanel { deck, main })
+                },
+            );
+            app.spawn(async move |cx| {
+                let opened = opening.await;
+                let _ = cx.update(move |app| {
+                    if smoke {
+                        let handle = opened.expect("separate settings window");
+                        assert_ne!(AnyWindowHandle::from(handle).window_id(), main.window_id());
+                        handle.update(app, |_, settings, _| settings.remove_window()).unwrap();
+                        app.quit();
+                        return;
+                    }
+                    owner.update(app, |deck, cx| {
+                        deck.settings_pending = false;
+                        match opened {
+                            Ok(handle) => deck.settings_window = Some(handle),
+                            Err(_) => deck.issue = Some("无法打开设置窗口"),
+                        }
+                        cx.notify();
+                    });
+                });
+            }).detach();
+        });
+    }
+
+    fn setting_button(&self, id: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+        let hover = self.track();
+        div()
+            .id(id)
+            .flex_none()
+            .cursor_pointer()
+            .px(px(7.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if selected { self.green() } else { self.track() })
+            .text_color(if selected { self.green() } else { self.ink() })
+            .hover(move |style| style.bg(hover))
+            .child(label)
+    }
+    fn setting_row(&self, label: &'static str, values: Div) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(div().text_color(self.muted()).child(label))
+            .child(values.flex().flex_wrap().gap(px(4.)))
+    }
+    fn settings(&self, main: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
+        let theme = div().children(
+            [("theme-dark", "深色", false), ("theme-light", "浅色", true)]
+                .into_iter()
+                .map(|(id, label, light)| {
+                    self.setting_button(id, label, self.light == light)
+                        .on_click(cx.listener(move |s, _, settings, cx| {
+                            s.light = light;
+                            s.save_shell();
+                            settings.refresh();
+                            cx.notify();
+                        }))
+                }),
+        );
+        let opacity = div().children(
+            [("opacity-faint", "40%", CardOpacity::Faint), ("opacity-light", "60%", CardOpacity::Light),
+             ("opacity-medium", "82%", CardOpacity::Medium), ("opacity-high", "90%", CardOpacity::High),
+             ("opacity-solid", "100%", CardOpacity::Solid)]
+                .into_iter()
+                .map(|(id, label, opacity)| {
+                    self.setting_button(id, label, self.shell.card_opacity == opacity)
+                        .on_click(cx.listener(move |s, _, settings, cx| {
+                            s.shell.card_opacity = opacity;
+                            s.save_shell();
+                            settings.refresh();
+                            cx.notify();
+                        }))
+                }),
+        );
+        let charts = div().child(
+            self.setting_button("chart", if self.chart { "显示" } else { "隐藏" }, self.chart)
+                .on_click(cx.listener(|s, _, settings, cx| {
+                    s.chart = !s.chart;
+                    if s.chart { s.rebuild_forecast(cx); }
+                    s.save_shell();
+                    settings.refresh();
+                    cx.notify();
+                })),
+        );
+        let balance = div().child(
+            self.setting_button(
+                "balance-forecast",
+                if self.show_balance_forecast { "显示" } else { "隐藏" },
+                self.show_balance_forecast,
+            )
+            .on_click(cx.listener(|s, _, settings, cx| {
+                s.show_balance_forecast = !s.show_balance_forecast;
+                s.save_shell();
+                settings.refresh();
+                cx.notify();
+            })),
+        );
+        let desktop = div()
+            .child(
+                self.setting_button("pin", if self.shell.topmost { "已置顶" } else { "置顶" }, self.shell.topmost)
+                    .on_click(cx.listener(move |deck, _, settings, cx| {
+                        let next = !deck.shell.topmost;
+                        if main.update(cx, |_, window, _| windows_shell::topmost(window, next)).unwrap_or(false) {
+                            deck.shell.topmost = next;
+                            deck.save_shell();
+                        } else {
+                            deck.issue = Some("无法切换置顶");
+                        }
+                        settings.refresh();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.setting_button("hide", if self.tray.is_some() { "收起到托盘" } else { "退出" }, false)
+                    .on_click(cx.listener(move |deck, _, settings, cx| {
+                        if deck.tray.is_none() {
+                            cx.quit();
+                        } else if main.update(cx, |_, window, _| windows_shell::hide(window)).unwrap_or(false) {
+                            settings.remove_window();
+                        } else {
+                            deck.issue = Some("无法收起主挂件");
+                            cx.notify();
+                        }
+                    })),
+            );
+        let forecast = div().children(Mode::ALL.into_iter().map(|mode| {
+            self.setting_button(mode.key(), mode.label(), self.mode == mode)
+                .on_click(cx.listener(move |deck, _, settings, cx| {
+                    deck.change_mode(mode, cx);
+                    settings.refresh();
+                }))
+        }));
+        self.card("额度与外观")
+            .child(self.setting_row("主题", theme))
+            .child(self.setting_row("卡片不透明度", opacity))
+            .child(self.setting_row("图表", charts))
+            .child(self.setting_row("余额预测线", balance))
+            .child(self.setting_row("消耗预测", forecast))
+            .child(self.setting_row("窗口", desktop))
     }
 }
+struct SettingsPanel {
+    deck: WeakEntity<Deck>,
+    main: AnyWindowHandle,
+}
+impl Render for SettingsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let main = self.main;
+        let Some(deck) = self.deck.upgrade() else {
+            return div().child("Quota Deck 未运行");
+        };
+        let (card, bg, ink, accent) = deck.update(cx, |deck, cx| {
+            (deck.settings(main, cx),
+             if deck.light { rgb(0xeef2f7) } else { rgb(0x181b22) },
+             deck.ink(), deck.green())
+        });
+        div().id("quota-deck-settings").size_full().overflow_y_scroll()
+            .flex().flex_col().gap(px(12.)).p(px(16.)).bg(bg).text_color(ink)
+            .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD)
+                .child("Quota Deck"))
+            .child(div().flex().gap(px(4.)).children((0..3).map(|n| {
+                div().h(px(3.)).w(px(18. - 4. * n as f32)).rounded(px(2.)).bg(accent)
+            })))
+            .child(card)
+    }
+}
+
 impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.smoke {
@@ -529,6 +828,12 @@ impl Render for Deck {
             let meters: Vec<_> = model::meters(data).collect();
             assert_eq!(meters.len(), 2);
             assert_eq!(model::balance_runs(&self.snapshot, &meters[1]).len(), 2);
+            let at = now();
+            let end = meters[1].reset_at.unwrap();
+            let period = meters[1].period_ms.unwrap();
+            let days = chart_parity::day_segments(end, period, at);
+            assert!(days.len() >= 7 && days.iter().filter(|day| day.today).count() == 1);
+            assert!(chart_parity::balance_forecast(&self.snapshot, &meters[1], at).is_some());
             for mode in Mode::ALL {
                 let plots =
                     forecast::calculate(&self.snapshot, mode, now()).expect("forecast demo");
@@ -546,7 +851,7 @@ impl Render for Deck {
                 assert!(deck.tray.is_some(), "native notification-area icon");
                 assert!(windows_shell::hide(window));
                 assert!(windows_shell::restore(window));
-                cx.quit();
+                deck.open_settings(window, cx, true);
             });
         }
         let codex = &self.snapshot["providers"]["codex"];
@@ -555,14 +860,20 @@ impl Render for Deck {
         if let Some(s) = codex["error"].as_str() {
             cd = cd.child(s.to_owned());
         }
+        let at = now();
         for m in model::meters(&codex["data"]) {
-            cd = cd.child(self.meter(&m));
+            let days = match (m.reset_at, m.period_ms) {
+                (Some(end), Some(period)) if period == 7 * 24 * 3_600_000 =>
+                    chart_parity::day_segments(end, period, at),
+                _ => Vec::new(),
+            };
+            cd = cd.child(self.meter_heading(&m, !days.is_empty(), true));
             if self.chart
                 && self.snapshot["history"]
                     .as_array()
                     .is_some_and(|h| !h.is_empty())
             {
-                cd = cd.child(self.chart(&m));
+                cd = cd.child(self.chart(&m, at));
                 if let Some(plot) = self
                     .plots
                     .iter()
@@ -573,6 +884,7 @@ impl Render for Deck {
                     }
                 }
             }
+            cd = cd.child(self.meter_calendar(&m, days, at));
         }
         if let Some(n) = codex["data"]["credits"].as_f64() {
             cd = cd.child(format!("重置额度 {n}"));
@@ -621,7 +933,7 @@ impl Render for Deck {
                         {
                             let runs = model::balance_history(history, &m);
                             if !runs.is_empty() {
-                                card = card.child(self.balance_plot(runs));
+                                card = card.child(self.balance_plot(runs, None));
                             }
                         }
                     }
@@ -629,164 +941,81 @@ impl Render for Deck {
                 card
             })
             .collect();
-        let action = |id: &'static str, text: &'static str| {
-            div()
-                .id(id)
-                .p(px(5.))
-                .rounded(px(5.))
-                .bg(self.track())
-                .child(text)
+        let status = if self.busy {
+            "刷新中…".to_owned()
+        } else if self.live {
+            codex["dataAt"].as_u64().and_then(chart_parity::local_reset_label)
+                .and_then(|s| s.split_once(' ').map(|(_, time)| format!("更新 {time} · 每 5 分钟刷新")))
+                .unwrap_or_else(|| "每 5 分钟刷新".to_owned())
+        } else {
+            "Quota Deck · 演示".to_owned()
         };
-        let mode_choices = self.mode_panel.then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .p(px(5.))
-                .rounded(px(7.))
-                .bg(self.panel())
-                .children(Mode::ALL.map(|mode| {
-                    action(mode.key(), mode.label())
-                        .when(self.mode == mode, |el| el.text_color(self.green()))
-                        .on_click(cx.listener(move |s, _, _, cx| s.change_mode(mode, cx)))
-                }))
-        });
-        div()
+        let footer = div()
+            .flex_none()
+            .flex()
+            .w_full()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(9.))
+            .bg(self.footer_fill())
+            .text_size(px(11.))
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(4.))
+                    .text_color(self.muted())
+                    .child(status)
+                    .when(!self.shell.locked, |el| el.window_control_area(WindowControlArea::Drag)),
+            )
+            .child(
+                self.setting_button("lock", if self.shell.locked { "解锁" } else { "锁定" }, self.shell.locked)
+                    .on_click(cx.listener(|deck, _, window, cx| {
+                        let next = !deck.shell.locked;
+                        if windows_shell::set_resizable(window, !next) {
+                            deck.shell.locked = next;
+                            deck.save_shell();
+                        } else {
+                            deck.issue = Some("无法切换锁定");
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.setting_button("refresh", if self.live || self.busy { "刷新" } else { "连接" }, false)
+                    .on_click(cx.listener(Self::refresh)),
+            )
+            .child(
+                self.setting_button("settings", "设置", false)
+                    .on_click(cx.listener(|deck, _, window, cx| deck.open_settings(window, cx, false))),
+            );
+        let cards = div()
             .id("quota-deck-scroll")
-            .size_full()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .gap(px(14.))
+            .px(px(10.))
+            .py(px(7.))
+            .children(self.issue.map(|issue| {
+                div().px(px(8.)).py(px(4.)).rounded(px(6.)).bg(self.panel()).child(issue)
+            }));
+        let cards = cards.child(cd).child(gl).children(custom);
+        // No fill on the window-sized root or its scrolling stack. Individual
+        // cards and the status bar are the only background surfaces.
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .p(px(10.))
             .text_size(px(13.))
             .text_color(self.ink())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .p(px(5.))
-                    .rounded(px(7.))
-                    .bg(self.panel())
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(if self.live {
-                                "Quota Deck"
-                            } else {
-                                "Quota Deck · 演示"
-                            })
-                            .when(!self.shell.locked, |el| {
-                                el.window_control_area(WindowControlArea::Drag)
-                            }),
-                    )
-                    .child(
-                        action("theme", if self.light { "深色" } else { "浅色" }).on_click(
-                            cx.listener(|s, _, _, cx| {
-                                s.light = !s.light;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        action(
-                            "chart",
-                            if self.chart {
-                                "隐藏图表"
-                            } else {
-                                "显示图表"
-                            },
-                        )
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            s.chart = !s.chart;
-                            if s.chart {
-                                s.rebuild_forecast(cx);
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action(
-                            "refresh",
-                            if self.busy {
-                                "刷新中"
-                            } else if self.live {
-                                "刷新"
-                            } else {
-                                "连接"
-                            },
-                        )
-                        .on_click(cx.listener(Self::refresh)),
-                    )
-                    .child(
-                        action("forecast", "预测").on_click(cx.listener(|s, _, _, cx| {
-                            s.mode_panel = !s.mode_panel;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action(
-                            "pin",
-                            if self.shell.topmost {
-                                "取消置顶"
-                            } else {
-                                "置顶"
-                            },
-                        )
-                        .on_click(cx.listener(|deck, _, window, cx| {
-                            let next = !deck.shell.topmost;
-                            if windows_shell::topmost(window, next) {
-                                deck.shell.topmost = next;
-                                deck.save_shell();
-                            } else {
-                                deck.issue = Some("无法切换置顶");
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action(
-                            "lock",
-                            if self.shell.locked {
-                                "解锁"
-                            } else {
-                                "锁定"
-                            },
-                        )
-                        .on_click(cx.listener(|deck, _, window, cx| {
-                            let next = !deck.shell.locked;
-                            if windows_shell::set_resizable(window, !next) {
-                                deck.shell.locked = next;
-                                deck.save_shell();
-                            } else {
-                                deck.issue = Some("无法切换锁定");
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        action(
-                            "hide",
-                            if self.tray.is_some() {
-                                "隐藏"
-                            } else {
-                                "退出"
-                            },
-                        )
-                        .on_click(cx.listener(|deck, _, window, cx| {
-                            if deck.tray.is_none() || !windows_shell::hide(window) {
-                                cx.quit();
-                            }
-                        })),
-                    ),
-            )
-            .children(mode_choices)
-            .children(self.issue)
-            .child(cd)
-            .child(gl)
-            .children(custom)
+            .child(cards)
+            .child(footer)
     }
 }
 
@@ -819,26 +1048,29 @@ pub fn run() {
                             })
                             .unwrap_or_default()
                     };
+                    let shell = if smoke {
+                        windows_shell::Preferences::default()
+                    } else {
+                        windows_shell::Preferences::load()
+                    };
                     let mut view = Deck {
                         snapshot: Arc::new(model::demo(now())),
                         mode,
-                        mode_panel: false,
                         forecast_revision: 0,
                         plots: Vec::new(),
                         runtime: None,
-                        shell: if smoke {
-                            windows_shell::Preferences::default()
-                        } else {
-                            windows_shell::Preferences::load()
-                        },
+                        shell,
                         tray: None,
                         extras: Arc::new(ExtraService::default()),
                         suppliers: vec![],
                         extra_history: HashMap::new(),
                         live: false,
                         busy: false,
-                        light: false,
-                        chart: true,
+                        light: shell.light,
+                        chart: shell.chart,
+                        show_balance_forecast: shell.show_balance_forecast,
+                        settings_window: None,
+                        settings_pending: false,
                         smoke,
                         issue: None,
                     };

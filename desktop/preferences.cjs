@@ -2,6 +2,7 @@
 
 const PROVIDER_IDS = ['glm', 'codex']
 const CHART_HEIGHTS = { high: '高', medium: '中', low: '低', off: '关闭' }
+const DAILY_USAGE_MODES = { off: '关闭', percent: '开启（%）', rate: '开启（% / h）' }
 const CHART_KEYS = ['balanceChart', 'rateChart']
 const THEMES = { dark: '深色', light: '浅色', system: '跟随系统' }
 // 至少显示一家：全关时回退为全部显示。
@@ -60,6 +61,8 @@ function normalizePreferences(value, extraIds = []) {
     rateChart: 'off',
     showForecast: true,
     showRecommended: true,
+    showLastWeek: false,
+    dailyUsageMode: 'off',
     rateLogScale: false,
     predictRate: false,
     cardOpacity: 'medium',
@@ -75,9 +78,11 @@ function normalizePreferences(value, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek']) {
     if (typeof value[key] === 'boolean') preferences[key] = value[key]
   }
+  if (Object.hasOwn(DAILY_USAGE_MODES, value.dailyUsageMode)) preferences.dailyUsageMode = value.dailyUsageMode
+  else if (value.showDailyUsage === true) preferences.dailyUsageMode = 'percent'
   if (typeof value.showMcp === 'boolean') preferences.showMcp = value.showMcp
   if (typeof value.codexDaily === 'boolean') preferences.codexDaily = value.codexDaily
   if (typeof value.cardOpacity === 'string' && CARD_OPACITIES[value.cardOpacity])
@@ -109,9 +114,10 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek']) {
     if (typeof update[key] === 'boolean') next[key] = update[key]
   }
+  if (Object.hasOwn(DAILY_USAGE_MODES, update.dailyUsageMode)) next.dailyUsageMode = update.dailyUsageMode
   if (typeof update.showMcp === 'boolean') next.showMcp = update.showMcp
   if (typeof update.codexDaily === 'boolean') next.codexDaily = update.codexDaily
   if (typeof update.cardOpacity === 'string' && CARD_OPACITIES[update.cardOpacity])
@@ -132,4 +138,4 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   return next
 }
 
-module.exports = { CHART_HEIGHTS, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch, effectiveVisible }
+module.exports = { CHART_HEIGHTS, DAILY_USAGE_MODES, PROVIDER_IDS, THEMES, FONT_SIZES, CARD_OPACITIES, normalizePreferences, applyPreferencesPatch, effectiveVisible }

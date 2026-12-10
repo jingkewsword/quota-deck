@@ -1,57 +1,79 @@
 # Quota Deck
 
-透明置顶桌面挂件，显示 **GLM Coding Plan** 和 **OpenAI Codex** 的额度、重置倒计时和用量进度。当前界面为简体中文。
+![Quota Deck 桌面挂件：雪山湖景上显示 Codex 和 GLM 的额度卡片](assets/readme-banner.webp)
+
+[![最新版本](https://img.shields.io/github/v/release/Moyf/quota-deck)](https://github.com/Moyf/quota-deck/releases/latest)
+[![桌面打包](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml/badge.svg?branch=main)](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml)
+[![MIT 许可证](https://img.shields.io/github/license/Moyf/quota-deck)](LICENSE)
+
+透明置顶桌面挂件，显示 **OpenAI Codex** 的额度、重置倒计时和用量进度。也支持配置额外供应商，详见[添加自定义供应商](#添加自定义供应商)。当前界面为简体中文。
 
 ## 安装
 
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
 
 - Windows x64：运行 `.exe` 安装程序，然后在开始菜单打开 Quota Deck。安装程序未签名。
+- Windows x64 便携版：下载 `Quota-Deck-*-portable.zip`，解压后运行「Quota Deck」文件夹里的 exe，无需安装。
 - macOS：Apple Silicon 选 `arm64`，Intel 选 `x64`。打开 `.dmg`，将 Quota Deck 拖入「应用程序」。应用仅使用临时签名（ad hoc），未使用开发者证书或公证；首次启动可能被 Gatekeeper 拦截，确认下载来源后可在「系统设置 → 隐私与安全性」选择「仍要打开」。
 
-安装版可在额外供应商菜单中配置 GLM API Key，更新或重装无需将 `.env` 放入应用目录。普通构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml) 对应运行的 Artifacts 下载。
+开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml) 对应运行的 Artifacts 下载。
 
 ## 快速开始
 
+1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
+2. 如需同时显示 **GLM Coding Plan**，右键 →「额外供应商 → GLM Coding Plan → 配置 API」保存 Key。环境变量 `GLM_API_KEY` 优先；Linux 源码运行请使用环境变量。
+3. 右键调整主题、字号、卡片透明度和刷新间隔。右下角可锁定窗口或立即刷新。
+
+## 支持的功能
+
+- **额度一眼看清**：显示套餐、使用量、重置倒计时和时间进度。Codex 还显示重置券和到期提示。
+- **查看用量趋势**：Codex 周额度默认按天分隔，右键可选「显示上周用量」。余额趋势图和消耗速率图可独立开关；速率图可叠加每日消耗量或预测线。
+- **桌面置顶**：卡片可拖动排序、折叠或隐藏；支持浅色、深色和跟随系统。
+
+## 添加自定义供应商
+
+支持通过一次 **HTTPS GET** 返回 JSON、并使用固定认证请求头的额度接口，无需编写代码。
+
+1. 右键 →「额外供应商 → 打开配置文件」。在 `extra-providers.json` 的 `providers` 数组里加入下面的对象。
+2. 换成供应商的正式接口，按实际响应调整字段路径和单位；保存配置后点「立即刷新」。
+3. 在新供应商菜单选「配置 API」，或通过 `auth.env` 指定的环境变量提供 Key。**不要把 Key 写进 JSON。**
+
+例如接口返回 `{"usage":{"usedPercent":38,"resetInSeconds":7200}}`，可用以下配置。域名和数据均为示例，不要向示例域名发送凭据：
+
+```json
+{
+  "id": "demo-quota",
+  "name": "示例额度",
+  "auth": { "env": "DEMO_QUOTA_API_KEY", "header": "X-API-Key" },
+  "request": { "url": "https://quota.example.com/v1/usage" },
+  "slots": [
+    {
+      "id": "primary",
+      "label": "5h 窗口",
+      "used": { "path": ["usage", "usedPercent"], "unit": "percent" },
+      "reset": { "path": ["usage", "resetInSeconds"], "unit": "in-seconds" },
+      "period": { "value": 5, "unit": "hours" }
+    }
+  ]
+}
+```
+
+更多字段说明、图表设置及离线校验命令见[自定义供应商配置指南](examples/README.md)。
+
+## 数据与隐私
+
+详见[数据与隐私说明](docs/data-and-privacy.md)。
+
+## 开发
+
 需要 Node.js 22.12+ 和 pnpm。在仓库目录运行：
 
-```powershell
+```sh
 pnpm install --frozen-lockfile
 pnpm desktop:demo
 ```
 
-演示使用虚构数据，不读取账号认证、不联网。要使用真实额度：
-
-- **GLM**：运行 `pnpm desktop` 后，右键 → **额外供应商 → GLM Coding Plan → 配置 API**，粘贴并保存即可自动查询。Windows 和 macOS 留空保存只清除原 GLM 加密文件；曾为 JSON 示例单独保存的 Key 文件仍保留，不会自动用于内置 GLM。Linux 不支持弹窗保存。配置优先级：环境变量 `GLM_API_KEY` → 原 GLM 加密文件 → 项目 `.env`。不读取其他工具的认证。
-- **Codex**：先用 Codex CLI 完成 ChatGPT 登录。应用读取本机 `~/.codex/auth.json` 中已有的登录信息，不管理、刷新或写回登录文件；如果登录保存在系统凭据库里，当前版本无法读取。
-
-运行 `pnpm desktop`。右键 → **主题**可切换浅色、深色和跟随系统（默认深色），选择会自动保存。右键还可调整字号、不透明度、刷新间隔和显示哪些卡片。右下角可快速锁定窗口或触发刷新。Codex 的重置券一行显示最近一张券的到期提示和可用总数，悬浮可查看各券到期日；本周期内有券到期时，进度条上会出现菱形标记。**Codex 按天显示** 默认开启：周窗口按本地自然日切块（首尾两天不满 24h，块间画分隔线）并标出日期，今天所在的一块高亮；右键可关闭。额度请求由 Electron 主进程发出；Codex 自动跟随系统代理，GLM JSON 来源不使用系统代理。Windows 另提供绿色版压缩包（Release 页 `Quota-Deck-*-portable.zip`），解压出「Quota Deck」文件夹后直接运行其中的 exe，无需安装；本地打包命令 `pnpm pack:portable`。
-
-## 数据与隐私
-
-认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。菜单中隐藏 GLM 和 Codex 卡片只改变显示，不停止查询；其他额外来源可在配置文件中设置 `visible: false` 来隐藏并停止请求。
-
-布局和主题存放在 Electron 的用户数据目录 `quota-deck-community` 中。通过弹窗保存的 GLM Key 由系统加密，单独存放在同一用户数据目录，既不写入布局，也不回填到弹窗。系统加密不可用时不会降级为明文，请改用环境变量。`.env` 和构建产物不纳入 Git 或分发包；便携版也支持弹窗配置，或将 `.env` 放在 `resources/app/` 下。
-
-本地隔离测试可分别设置绝对路径 `QUOTA_DECK_USER_DATA_DIR`（应用数据）和 `QUOTA_DECK_HOME_DIR`（Codex 认证查找目录）。这两个设置不会阻止联网：配置凭据后，应用仍会访问对应服务。不要为隔离测试修改 Windows 的 `USERPROFILE`，这可能导致系统目录解析失败。
-
-Linux 源码运行时，由于无法确认异步加密是否使用安全密钥库，应用禁用 GLM Key 的本机加密读写，请改用 `GLM_API_KEY` 环境变量；已有加密文件不会删除或覆盖。
-
-成功刷新通常会向用户数据目录中的 `quota-history.jsonl` 追加一行。`timestampMs` 是该来源查询完成时的 Unix 毫秒时间戳（自 1970-01-01 00:00:00 UTC 起的毫秒数）；`provider` 和 `data` 分别记录来源与卡片使用的额度数据。手动刷新和自动刷新都会记录，即使用量与上次相同。Windows 下的文件位置为 `%APPDATA%\quota-deck-community\quota-history.jsonl`。
-
-Codex 历史按工作区和成员共同隔离：主进程使用系统加密保护的本机随机密钥生成不可逆的历史分组，历史文件只保存分组值，不保存成员 ID、工作区 ID 或凭据，分组值也不会发送给界面。身份声明取自 Codex 本地认证文件，仅用于防止正常切换时混用数据，不验证 JWT 签名，也不是对同一系统用户下其他进程的访问控制。切换成员或认证缺失时不会沿用上一成员的图表和旧快照；无法确认成员与工作区时仍可显示成功获取的当前额度，但不使用历史或失败时的旧快照，并在菜单中提示。旧版未分组或仅按工作区分组的历史无法安全归属，原文件保留，但不再用于图表或预测；新记录会逐渐积累。
-
-系统加密不可用、历史密钥无法读取或创建，或在 Linux 源码运行时，Codex 采样仅保存在内存，切换成员或退出后清除，并在菜单中提示。首次创建历史密钥需要用户数据目录支持同目录硬链接；不支持时不会覆盖已有文件，而是使用内存采样。历史文件仍会持续追加，28 天是预测的读取范围，不是磁盘保留期限；每次最多扫描文件末尾 64 MiB（另读取一个字节判断边界），跳过起点处的不完整记录，因此数据较大时可用历史可能不足 28 天。读取时对有效样本采用 32 MiB 的保守内存预算（不含解析和图表的临时开销），超出时丢弃较早写入的样本。
-
-右键 → **余额趋势图** 或 **消耗速率图**，可分别选择高、中、低、关闭。两张图位于 Codex 额度条上方，横轴覆盖该额度窗口的完整周期。余额纵轴为剩余额度（0–100%），速率纵轴为每小时消耗的百分点，鼠标悬停可查看采样时间和值。
-
-当采样时间属于其额度窗口（边界允许一秒误差），且相邻采样的间隔为正、未超过采样间隔的 1.5 倍并且余额没有上升时，后一个点有效。速率图显示消耗趋势（百分点/小时）。每个时刻用前后各 30 分钟的余额差计算小时速率，最新处使用已有数据和实际时间长度，边界按时间线性插值。再用 20 分钟居中时间加权平均平滑速率，连续有效采样满 30 分钟才有第一个速率值。「消耗」图在缺测和额度回升处断线，用灰色竖线标记缺口两侧的速率端点。余额图以绿色竖线标记首个采样，缺测前后余额持平或下降时，以灰线和灰色填充连接两端；灰色区间表示缺测，余额回升处留白。同一采样间隔的 1.5 倍以内检测到余额回升时，各高度均以与余额曲线等宽的绿色实线连接新旧余额，并以绿色菱形标记新余额；悬停可查看时间和变化。旧记录使用五分钟作为采样间隔，新记录随采样保存当时的设置。
-
-在 **消耗速率图 → 预测速率线** 中可将推荐水平线切换为按历史节律分配的曲线。它对最近 28 天的有效采样按本地时段统计消耗，提取 24、12、8 小时的傅里叶分量，再从剩余变化中每隔 6 小时检查一个 30–168 小时的实际时长候选周期。日内分量随本地夏令时调整，但旧记录未保存旅行时的时区，跨时区旅行后的历史按当前系统时区解释。前段有效观测须覆盖至少两个周期，后段至少一个周期；后段加权平方误差降低超过 10% 时才叠加表现最好的跨日分量。最后缩放曲线，使当前到重置时间的累计消耗等于剩余额度。有效采样覆盖不足 24 小时或历史消耗为零时按剩余时间均摊。此设置默认关闭。
-
-Codex 窗口优先使用接口提供的有效时长（最长 7 天）；时长无效时不推断周期，也不生成图表，旧响应缺少时长时沿用原有套餐和窗口位置的推断。旧记录中误标的窗口时长无法可靠还原，原文件会保留；与当前窗口时长不一致的记录不用于图表和预测，新采样会逐渐积累。
-
-## 开发
+演示使用虚构数据，不读取账号认证、不联网。使用真实额度则运行 `pnpm desktop`。
 
 | 命令 | 用途 |
 | --- | --- |
@@ -61,6 +83,22 @@ Codex 窗口优先使用接口提供的有效时长（最长 7 天）；时长�
 | `pnpm pack:desktop` | 构建 Windows 便携版，运行 `dist/desktop/Quota Deck.exe` |
 | `pnpm pack:installer` | 在原生 Windows 或 macOS 上构建当前架构的安装包，输出到 `dist/installers/` |
 
-想接入自己的额度来源？右键「额外供应商」可打开配置文件，编辑后刷新即可加载；内置 GLM 以相同的 JSON 映射和连接机制运行，可参考[额外供应商 JSON 配置和离线测试](examples/README.md)，也可以从虚构供应商示例开始编写内置适配器。
+## Star History
+
+<a href="https://www.star-history.com/?repos=Moyf%2Fquota-deck&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=Moyf/quota-deck&amp;type=date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=Moyf/quota-deck&amp;type=date">
+    <img alt="Quota Deck 的 GitHub Star 增长曲线" src="https://api.star-history.com/chart?repos=Moyf/quota-deck&amp;type=date">
+  </picture>
+</a>
+
+## 贡献者
+
+| 头像 | GitHub ID |
+| :---: | --- |
+| <img src="https://avatars.githubusercontent.com/u/4013062?v=4&amp;s=88" alt="" width="44" height="44"> | [@Moyf](https://github.com/Moyf) |
+| <img src="https://avatars.githubusercontent.com/u/84430289?v=4&amp;s=88" alt="" width="44" height="44"> | [@hanekit](https://github.com/hanekit) |
+| <img src="https://avatars.githubusercontent.com/u/322080715?v=4&amp;s=88" alt="" width="44" height="44"> | [@jingkewsword](https://github.com/jingkewsword) |
 
 [MIT License](LICENSE)

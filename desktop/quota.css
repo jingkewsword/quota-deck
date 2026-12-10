@@ -20,7 +20,7 @@
   --card-border-hover: rgb(255 255 255 / 0.26);
   --chip: rgb(255 255 255 / 0.09);
   --track: rgb(255 255 255 / 0.13);
-  --bar-expected-tint: rgb(255 255 255 / 0.55);
+  --bar-expected-tint: rgb(255 255 255 / 0.43);
   --bar-marker-outline: rgb(0 0 0 / 0.75);
   --shadow: rgb(0 0 0 / 0.45);
 }
@@ -39,7 +39,7 @@ body[data-theme='light'] {
   --card-border-hover: rgb(var(--ink-rgb) / 0.38);
   --chip: rgb(var(--ink-rgb) / 0.1);
   --track: rgb(var(--ink-rgb) / 0.14);
-  --bar-expected-tint: rgb(21 29 44 / 0.55);
+  --bar-expected-tint: rgb(21 29 44 / 0.46);
   --bar-marker-outline: rgb(255 255 255 / 0.85);
   --shadow: rgb(21 29 44 / 0.23);
 }
@@ -277,6 +277,8 @@ body.gesture-active #surface {
   background: var(--track);
   overflow: hidden;
 }
+.history-summary { color: var(--muted); }
+.window-last-week .bar { background: #36383b; }
 .bar-fill {
   height: 100%;
   border-radius: 4px;
@@ -377,6 +379,9 @@ body[data-theme='light'] .history-chart[data-kind='rate'] { color: #1564ad; }
 .chart-guide-hit { fill: none; stroke: transparent; stroke-width: 14; pointer-events: stroke; }
 .chart-forecast { fill: none; stroke: var(--green); stroke-opacity: 0.55; stroke-width: 1.4; stroke-dasharray: 4 3; }
 .chart-recommended { fill: none; stroke: #e5bd72; stroke-opacity: 0.45; stroke-width: 1.4; stroke-dasharray: 4 3; }
+.chart-daily-bar { fill: var(--green); fill-opacity: 0.19; }
+.chart-daily-edge { fill: none; stroke: var(--green); stroke-opacity: 0.78; stroke-width: 1.5; pointer-events: none; }
+.chart-empty { pointer-events: none; }
 .chart-zero { fill: none; stroke: rgb(var(--ink-rgb) / 0.35); stroke-width: 1; }
 .chart-gap-area { fill: rgb(var(--ink-rgb) / 0.09); }
 .chart-gap-line, .chart-gap-edge { fill: none; stroke: var(--faint); stroke-width: 1.6; }

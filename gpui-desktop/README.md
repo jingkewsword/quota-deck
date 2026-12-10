@@ -31,3 +31,8 @@ cargo run --locked -- --smoke-test
 「预测」里选择关闭、简单（默认，沿用原来略起伏的虚线）、均分或复杂。用同一份旧版计算源生成消耗图的折线，已有余额图和历史文件不变。历史不足或没有有效模式时退回均摊。显示线在运行中按分钟重算，不保存预测结果，不请求网络。仅取一个本地设置键 `rateForecastMode`（若 GPUI 未保存设置，先尝试沿用原版已有设置）；不写原版配置。
 
 `forecast/{format,history}.js` 锁定自 [Web 四档分支的 81426a9](https://github.com/jingkewsword/quota-deck/commit/81426a9653c136611c9646ec3ebd986c635acedf)，移除 Node 文件读取后只跑原计算。内嵌 QuickJS 无 Node、WebView 或网络/文件绑定，运行有时间和内存上限，绘图使用 GPUI。共享 Rust 后端只在传给显示层的现有采样中保留已验证的计划标签及 5 小时封顶标记；JSONL 的写入不变。
+
+### Desktop display and settings
+
+The Codex weekly strip follows local calendar days (including short first/last days), emphasizes today, and shows both the reset countdown and the local reset timestamp. The green balance guide follows the original last-24-hour projection when there is sufficient recent history; this is separate from the consumption view. The status strip opens a separate settings window for appearance, chart visibility, the balance guide, and window controls. The individual cards have adjustable opacity; the desktop outside the cards remains transparent.
+In this branch, the same settings window also contains the four consumption forecast modes.

@@ -120,7 +120,7 @@ async function buildInstaller() {
 async function buildPortable() {
   const runtime = path.dirname(require('electron'))
   await fs.cp(runtime, destination, { recursive: true })
-  // 只替换生成的应用入口图标，保留原始 Electron 可执行文件。
+  // 使用带应用图标的入口；打包目录不需要再保留一份 Electron 可执行文件。
   const { NtExecutable, NtExecutableResource, Data, Resource } = await import('resedit')
   const exe = NtExecutable.from(await fs.readFile(path.join(runtime, 'electron.exe')), { ignoreCert: true })
   const resources = NtExecutableResource.from(exe)
@@ -132,6 +132,7 @@ async function buildPortable() {
   resources.outputResource(exe)
   const executable = path.join(destination, 'Quota Deck.exe')
   await fs.writeFile(executable, Buffer.from(exe.generate()))
+  await fs.unlink(path.join(destination, 'electron.exe'))
   console.log(`Portable desktop: ${executable}`)
 }
 

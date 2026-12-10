@@ -286,23 +286,32 @@ function consumptionProfile(samples, win) {
   return profile
 }
 
-function buildSeries(samples, win, predictRate = false) {
-  const end = win.resetAt
-  const start = end - win.periodMs
+function buildSeries(samples, win, predictRate = false, lastWeek = false) {
+  // Missing boundaries must not be coerced to epoch zero in the historical view.
+  if (lastWeek && (!Number.isFinite(win.resetAt) || !(win.resetAt > 0) ||
+      !Number.isFinite(win.periodMs) || !(win.periodMs > 0))) {
+    return { id: win.id, start: null, end: null, lastWeek, balance: [], gaps: [], resets: [],
+      rate: [], forecastRate: null, rateProfile: null }
+  }
+  const end = lastWeek ? win.resetAt - win.periodMs : win.resetAt
+  const start = end - (lastWeek ? WEEK_MS : win.periodMs)
   const balance = []
   let previous
   const gaps = []
   const resets = []
-  const points = samples.filter(p => p.id === win.id && p.periodMs === win.periodMs && p.t >= start && p.t <= end &&
+  const points = samples.filter(p => p.id === win.id && p.periodMs === win.periodMs && p.t >= start && (lastWeek ? p.t < end : p.t <= end) &&
     inSampleWindow(p.t, p.resetAt, p.periodMs))
     .sort((a, b) => a.t - b.t)
   for (const p of points) {
     const dt = previous ? p.t - previous.t : 0
     // 同一周期返回的重置时刻可能相差一秒。按横轴范围选点，按相邻采样判定有效性。
-    const valid = dt > 0 && dt <= 1.5 * p.interval && p.x <= previous.x
+    // A previous-week chart spans multiple real quota windows (e.g. five-hour quotas).
+    // A lower balance at the first observation in a new window is not an observed delta.
+    const sameWindow = previous && Math.abs(p.resetAt - previous.resetAt) <= WINDOW_TOLERANCE_MS
+    const valid = sameWindow && dt > 0 && dt <= 1.5 * p.interval && p.x <= previous.x
     if (!valid) {
       balance.push([])
-      if (previous && dt > 1.5 * p.interval && p.x <= previous.x) {
+      if (sameWindow && dt > 1.5 * p.interval && p.x <= previous.x) {
         gaps.push([[previous.t, previous.x], [p.t, p.x]])
       } else if (dt > 0 && dt <= 1.5 * p.interval && p.x > previous.x) {
         resets.push({ t: p.t, from: previous.x, to: p.x })
@@ -322,7 +331,7 @@ function buildSeries(samples, win, predictRate = false) {
     if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
   }
-  return { id: win.id, start, end, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
+  return { id: win.id, start, end, lastWeek, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
     rateProfile: predictRate ? consumptionProfile(samples, win) : null }
 }
 
