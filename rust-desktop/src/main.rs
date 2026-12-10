@@ -9,14 +9,14 @@ mod shell;
 #[cfg(feature = "desktop")]
 mod desktop {
     use quota_deck_rust::{
-        credentials, credit_details, custom_source, history_key, legacy_layout, parse_codex,
+        credentials, credit_details, custom_source, history_member, legacy_layout, parse_codex,
         parse_glm,
     };
     use reqwest::{Client, RequestBuilder};
     use serde_json::{json, Value};
     use std::{
-        fs::{File, OpenOptions},
-        io::{Read, Write},
+        fs::File,
+        io::Read,
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
         time::{Duration, SystemTime, UNIX_EPOCH},
@@ -27,8 +27,6 @@ mod desktop {
     const CODEX: &str = "https://chatgpt.com/backend-api/wham/usage";
     const CREDIT: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
     const GLM: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
-    const HISTORY_LIMIT: usize = 4 * 1024 * 1024;
-    const HISTORY_AGE: u64 = 28 * 24 * 60 * 60 * 1000;
     struct AppState {
         busy: AtomicBool,
         client: Client,
@@ -42,7 +40,7 @@ mod desktop {
     struct Auth {
         token: String,
         workspace: String,
-        scope: Option<String>,
+        member: Option<String>,
     }
     fn clock() -> u64 {
         SystemTime::now()
@@ -87,7 +85,7 @@ mod desktop {
         Ok(Auth {
             token: token.into(),
             workspace: workspace.into(),
-            scope: history_key(tokens, workspace),
+            member: history_member(tokens, workspace),
         })
     }
     async fn fetch(req: RequestBuilder) -> Result<Value, &'static str> {
@@ -305,86 +303,6 @@ mod desktop {
             .and_then(|v| parse_glm(&v)),
         )
     }
-    fn store_history(path: &Path, datum: &Value, interval: u64) -> std::io::Result<Vec<Value>> {
-        let now = clock();
-        let cutoff = now.saturating_sub(HISTORY_AGE);
-        let record = json!({"provider":"codex","timestampMs":now,"sampleIntervalMs":interval,"data":{"windows":datum["windows"]}});
-        let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-        std::fs::create_dir_all(dir)?;
-        let bytes = match read_bounded(path, HISTORY_LIMIT) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        let mut records: Vec<Value> = bytes
-            .split(|b| *b == b'\n')
-            .filter(|b| b.len() <= 1024)
-            .filter_map(|line| {
-                let v: Value = serde_json::from_slice(line).ok()?;
-                let t = v["timestampMs"].as_u64()?;
-                (t >= cutoff && t <= now).then_some(v)
-            })
-            .collect();
-        // Keep bounded on-disk history, including after manual refresh bursts.
-        // Never overwrite the Electron profile, even for the same logged-in account.
-        if records.last().is_none_or(|v| {
-            v["timestampMs"]
-                .as_u64()
-                .is_some_and(|t| now.saturating_sub(t) >= 30_000)
-        }) {
-            let line = format!("{record}\n");
-            if bytes.len() + line.len() <= HISTORY_LIMIT {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?
-                    .write_all(line.as_bytes())?;
-            } else {
-                let fork = path.with_extension(format!("tmp-{}-{now}", std::process::id()));
-                let result = (|| -> std::io::Result<()> {
-                    let mut f = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&fork)?;
-                    for v in records
-                        .iter()
-                        .skip(records.len().saturating_sub(3200))
-                        .chain(std::iter::once(&record))
-                    {
-                        writeln!(f, "{v}")?;
-                    }
-                    f.sync_all()?;
-                    drop(f);
-                    std::fs::rename(&fork, path)
-                })();
-                if result.is_err() {
-                    let _ = std::fs::remove_file(&fork);
-                }
-                result?;
-            }
-            records.push(record);
-        }
-        // Charts are computed using upstream JS. Send only chart fields, never the account key.
-        Ok(records
-            .into_iter()
-            .filter_map(|r| {
-                let windows: Vec<_> = r["data"]["windows"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|w| {
-                        Some(
-                            json!({"id":w["id"].as_str()?,"usedPercent":w["usedPercent"].as_f64()?,
-                    "resetAt":w["resetAt"].as_u64()?,"periodMs":w["periodMs"].as_u64()?}),
-                        )
-                    })
-                    .collect();
-                Some(
-                    json!({"provider":"codex","timestampMs":r["timestampMs"].as_u64()?,
-                "sampleIntervalMs":r["sampleIntervalMs"].as_u64()?,"data":{"windows":windows}}),
-                )
-            })
-            .collect())
-    }
     async fn codex(
         client: &Client,
         app: &tauri::AppHandle,
@@ -409,6 +327,8 @@ mod desktop {
             Ok(d) => d,
             Err(e) => return (sample(Err(e)), vec![], None),
         };
+        #[cfg(windows)]
+        let fetched_at = clock();
         if data["credits"].as_f64().is_some_and(|v| v > 0.) {
             if let Ok(c) = fetch(request(CREDIT).timeout(Duration::from_secs(3))).await {
                 if let Some(d) = credit_details(&c) {
@@ -417,23 +337,37 @@ mod desktop {
             }
         }
         let valid = auth().ok().is_some_and(|b| {
-            b.workspace == a.workspace && b.token == a.token && b.scope == a.scope
+            b.workspace == a.workspace && b.token == a.token && b.member == a.member
         });
         if !valid {
             return (sample(Err("Codex 登录已变更，请重新刷新")), vec![], None);
         }
-        let history = a.scope.as_ref().and_then(|k| {
-            app.path()
-                .app_local_data_dir()
-                .ok()
-                .map(|dir| dir.join("codex-history-v1").join(format!("{k}.jsonl")))
-        });
+        #[cfg(not(windows))]
+        let history: Result<Vec<Value>, &'static str> = {
+            let _ = (app, interval);
+            Err("此平台暂不支持接管原版额度历史")
+        };
+        #[cfg(windows)]
+        let history = (|| {
+            let member = a.member.as_deref().ok_or("未确认账户归属，不记录历史")?;
+            quota_deck_rust::history::record(
+                &electron_dir(app)?,
+                &a.workspace,
+                member,
+                &data,
+                fetched_at,
+                interval,
+                || {
+                    auth().ok().is_some_and(|b| {
+                        b.workspace == a.workspace && b.token == a.token && b.member == a.member
+                    })
+                },
+            )
+            .map_err(|_| "无法安全读写原版额度历史；额度刷新正常")
+        })();
         match history {
-            None => (sample(Ok(data)), vec![], Some("未确认账户归属，不记录历史")),
-            Some(path) => match store_history(&path, &data, interval) {
-                Ok(rows) => (sample(Ok(data)), rows, None),
-                Err(_) => (sample(Ok(data)), vec![], Some("历史暂不可用；额度刷新正常")),
-            },
+            Ok(rows) => (sample(Ok(data)), rows, None),
+            Err(note) => (sample(Ok(data)), vec![], Some(note)),
         }
     }
     #[tauri::command]
@@ -456,7 +390,7 @@ mod desktop {
         if let Ok(a) = login {
             if codex["data"].is_object()
                 && !auth().ok().is_some_and(|b| {
-                    b.workspace == a.workspace && b.token == a.token && b.scope == a.scope
+                    b.workspace == a.workspace && b.token == a.token && b.member == a.member
                 })
             {
                 return Ok(
