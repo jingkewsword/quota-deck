@@ -13,6 +13,7 @@ use tray_icon::{
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, SetLastError},
+    Graphics::Dwm::{DWMWA_BORDER_COLOR, DwmSetWindowAttribute},
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
         SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
@@ -83,6 +84,18 @@ fn hwnd(window: &Window) -> Option<HWND> {
     };
     Some(h.hwnd.get() as HWND)
 }
+pub(crate) fn hide_frame_border(window: &Window) {
+    let Some(h) = hwnd(window) else { return };
+    // Win11 color sentinel removes the DWM border without removing the
+    // invisible WS_THICKFRAME resize hit area. Older systems ignore it.
+    const DWMWA_COLOR_NONE: u32 = 0xffff_fffe;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            h, DWMWA_BORDER_COLOR as u32, (&DWMWA_COLOR_NONE as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
 pub(crate) fn topmost(window: &Window, on: bool) -> bool {
     let Some(h) = hwnd(window) else {
         return false;
@@ -122,7 +135,7 @@ pub(crate) fn set_resizable(window: &Window, resizable: bool) -> bool {
         if SetWindowLongPtrW(h, GWL_STYLE, new) == 0 && GetLastError() != 0 {
             return false;
         }
-        SetWindowPos(
+        let applied = SetWindowPos(
             h,
             std::ptr::null_mut(),
             0,
@@ -135,7 +148,9 @@ pub(crate) fn set_resizable(window: &Window, resizable: bool) -> bool {
                 | SWP_NOOWNERZORDER
                 | SWP_NOZORDER
                 | SWP_FRAMECHANGED,
-        ) != 0
+        ) != 0;
+        hide_frame_border(window);
+        applied
     }
 }
 pub(crate) fn hide(window: &Window) -> bool {
@@ -158,17 +173,47 @@ pub(crate) fn restore(window: &Window) -> bool {
     unsafe { IsWindowVisible(h) != 0 }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CardOpacity {
+    Faint,
+    Light,
+    #[default]
+    Medium,
+    High,
+    Solid,
+}
+impl CardOpacity {
+    pub(crate) fn alpha(self) -> u8 {
+        match self {
+            Self::Faint => 102,
+            Self::Light => 153,
+            Self::Medium => 209,
+            Self::High => 230,
+            Self::Solid => 255,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
     pub(crate) topmost: bool,
     pub(crate) locked: bool,
+    pub(crate) light: bool,
+    pub(crate) chart: bool,
+    pub(crate) show_balance_forecast: bool,
+    pub(crate) card_opacity: CardOpacity,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             topmost: true,
             locked: false,
+            light: false,
+            chart: true,
+            show_balance_forecast: true,
+            card_opacity: CardOpacity::default(),
         }
     }
 }

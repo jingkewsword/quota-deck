@@ -25,3 +25,7 @@ cargo run --locked -- --smoke-test
 这个分支的 PR 以 `feat/rust-rewrite` 为目标，差异仅包含新界面和它的构建验证。查询、认证、数据契约及历史写入先改下层 Rust PR；GPUI 合入下层分支的更新后，重新跑模型测试、Windows 编译和无凭据启动。GPUI 不维护第二套存储或接口。
 
 下层合入后，把上层 PR 改到下层的合并目标，再核对 Files changed 仍只有 GPUI 文件。若下层使用 squash，先让上层基于下层的实际合并结果重对齐。
+
+### Desktop display and settings
+
+The Codex weekly strip follows local calendar days (including short first/last days), emphasizes today, and shows both the reset countdown and the local reset timestamp. The green balance guide follows the original last-24-hour projection when there is sufficient recent history; this is separate from the consumption view. The status strip opens a separate settings window for appearance, chart visibility, the balance guide, and window controls. The individual cards have adjustable opacity; the desktop outside the cards remains transparent.
