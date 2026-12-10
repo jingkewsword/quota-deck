@@ -222,11 +222,57 @@
     })
   }
 
+  // Daily is a budget schedule, not a claim about predicted usage. Only
+  // future local-day peaks before the reset receive equal shares.
+  function dailyScheduleRates({hour, width}, now, end, remaining) {
+    const dayStart = new Date(now)
+    dayStart.setHours(0, 0, 0, 0)
+    const shapes = []
+    for (let date = dayStart; date.getTime() < end;) {
+      const next = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1)
+      const center = new Date(date)
+      center.setHours(hour, 0, 0, 0)
+      const peak = center.getTime()
+      const left = Math.max(date.getTime(), peak - width * HOUR_MS)
+      const right = Math.min(next.getTime(), end, peak + width * HOUR_MS)
+      const from = Math.max(now, left)
+      // Never slide a missed peak towards now or the reset to spend the budget.
+      if (peak >= now && peak < right && center.getHours() === hour &&
+          end - peak >= 30 * 60000 && right - from >= 45 * 60000) {
+        const times = [from]
+        for (let t = from + 900000; t < right; t += 900000) times.push(t)
+        if (peak !== from && !times.includes(peak)) times.push(peak)
+        times.push(right)
+        times.sort((a, b) => a - b)
+        const points = times.map(t => {
+          const span = t < peak ? peak - left : right - peak
+          const offset = Math.abs(t - peak)
+          return [t, (1 + Math.cos(Math.PI * offset / span)) / 2]
+        })
+        const area = points.reduce((sum, [t, rate], i) => i
+          ? sum + (points[i - 1][1] + rate) * (t - points[i - 1][0]) / (2 * HOUR_MS) : sum, 0)
+        shapes.push({points, area})
+      }
+      date = next
+    }
+    if (!shapes.length) return []
+    const result = [[now, 0]]
+    const share = remaining / shapes.length
+    for (const {points, area} of shapes) {
+      if (points[0][1] > 0) result.push([points[0][0], 0])
+      for (const [t, rate] of points) result.push([t, rate * share / area])
+    }
+    if (result.at(-1)[0] < end) result.push([end, 0])
+    // Collapse identical consecutive points, including a zero at the first shoulder.
+    return result.filter(([t, rate], i) => !i || t !== result[i - 1][0] || rate !== result[i - 1][1])
+  }
+
   // 曲线按折线绘制，用同一组端点的梯形积分精确分配剩余额度。
   function predictedRates(profile, now, end, remaining) {
     if (!(end > now) || !Number.isFinite(remaining) || remaining < 0) return []
     const flat = remaining * 3600000 / (end - now)
     if (!profile || !remaining) return [[now, flat], [end, flat]]
+    if (profile.dailySchedule) return dailyScheduleRates(profile, now, end, remaining)
     if (profile.calendar) return calendarRates(profile, now, end, remaining) ?? [[now, flat], [end, flat]]
     const segments = Math.ceil((end - now) / 900000)
     const points = []

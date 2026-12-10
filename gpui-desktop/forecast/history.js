@@ -305,7 +305,18 @@ function calendarProfile(samples, win, { mode, planType }) {
   const days = [...byDay.values()].filter(d => d.hours >= (mode === 'daily' ? 4 : 8))
   const peaks = peakTemplate(days, mode === 'complex')
   if (!peaks.length) return null
-  if (mode === 'daily') return { calendar: true, peaks, width: PEAK_WIDTH }
+  if (mode === 'daily') {
+    const hour = peaks[0].hour
+    const recurring = days.filter(d => d.used > 0 && d.parts.reduce((sum, part) =>
+      sum + (circularDistance(part.local, hour) <= 2 ? part.used : 0), 0) >= d.used * 0.25)
+    const activeCount = days.filter(d => d.used > 0).length
+    if (recurring.length < Math.max(3, Math.ceil(activeCount * 0.6))) return null
+    const offsets = recurring.flatMap(d => d.parts.filter(p => circularDistance(p.local, hour) <= 2)
+      .map(p => [circularDistance(p.local, hour), p.used / d.used]))
+    const mass = offsets.reduce((sum, [, weight]) => sum + weight, 0)
+    const spread = offsets.reduce((sum, [offset, weight]) => sum + offset * weight, 0) / mass
+    return { dailySchedule: true, hour: Math.round(hour) % 24, width: spread >= 0.75 ? 3.5 : PEAK_WIDTH }
+  }
   const regular = days.filter(d => d.hours >= 14)
   const weekdays = regular.filter(d => !isWeekend(d.id))
   const weekends = regular.filter(d => isWeekend(d.id))

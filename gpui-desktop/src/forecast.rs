@@ -107,6 +107,37 @@ mod tests {
     }
 
     #[test]
+    fn daily_schedule_uses_one_future_peak_per_eligible_local_day() {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>(include_str!("../forecast/format.js")).unwrap();
+            let passed = ctx.eval::<bool, _>(r#"
+                (() => {
+                    const at = (day, hour, minute = 0) =>
+                        new Date(2027, 0, day, hour, minute).getTime();
+                    const schedule = { dailySchedule: true, hour: 17, width: 2.5 };
+                    const rates = (from, to) => QuotaFormat.predictedRates(schedule, from, to, 30);
+                    const area = rows => rows.reduce((sum, [t, y], i) => i
+                        ? sum + (rows[i - 1][1] + y) * (t - rows[i - 1][0]) / 7200000 : sum, 0);
+                    const peaks = rows => rows.filter(([, y], i) =>
+                        i > 0 && i < rows.length - 1 && y > rows[i - 1][1] && y > rows[i + 1][1])
+                        .map(([t]) => t);
+                    const before = rates(at(12, 15), at(15, 10));
+                    const after = rates(at(12, 20), at(15, 10));
+                    return String(peaks(before)) === String([at(12, 17), at(13, 17), at(14, 17)]) &&
+                        String(peaks(after)) === String([at(13, 17), at(14, 17)]) &&
+                        Math.abs(area(after) - 30) < 1e-9 &&
+                        Math.abs(area(after.filter(([t]) => t < at(14, 0))) - 15) < 1e-9 &&
+                        rates(at(12, 20), at(13, 10)).length === 0 &&
+                        rates(at(12, 15), at(12, 17, 5)).length === 0;
+                })()
+            "#).unwrap();
+            assert!(passed);
+        });
+    }
+
+    #[test]
     fn daily_peaks_track_local_time_and_preserve_remaining_mass() {
         use serde_json::json;
         const H: u64 = 3_600_000;
