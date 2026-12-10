@@ -9,15 +9,16 @@ mod shell;
 #[cfg(feature = "desktop")]
 mod desktop {
     use quota_deck_rust::{
-        credentials, custom_source, legacy_layout,
-        providers::{self, env_glm, fetch_with_encoding_policy, read_bounded, sample},
+        credentials,
+        extra_service::ExtraService,
+        legacy_layout,
+        providers::{self, env_glm, read_bounded},
     };
     use reqwest::Client;
     use serde_json::{json, Value};
     use std::{
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
-        time::Duration,
     };
     use tauri::Manager;
     struct AppState {
@@ -42,6 +43,7 @@ mod desktop {
     }
     #[tauri::command]
     fn save_glm_key(key: String) -> Result<(), &'static str> {
+        let key = zeroize::Zeroizing::new(key);
         if !credentials::valid(key.trim()) {
             return Err("API Key 为空或格式无效");
         }
@@ -69,110 +71,86 @@ mod desktop {
             .map_err(|_| "找不到可读的旧版显示设置")?;
         legacy_layout::for_display(&bytes).ok_or("旧版显示设置格式无效")
     }
-    fn extra_config(app: &tauri::AppHandle) -> Result<Value, &'static str> {
-        let bytes = read_bounded(&electron_dir(app)?.join("extra-providers.json"), 128 * 1024)
-            .map_err(|_| "找不到可读的原版 extra-providers.json")?;
-        serde_json::from_slice(&bytes).map_err(|_| "供应商 JSON 格式有误")
-    }
     #[tauri::command]
-    fn list_electron_sources(app: tauri::AppHandle) -> Result<Vec<Value>, &'static str> {
-        Ok(custom_source::visible(&extra_config(&app)?)?
-            .iter()
-            .map(|s| s.meta())
-            .collect())
-    }
-    #[tauri::command]
-    async fn query_electron_source(
+    fn list_electron_sources(
         app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+    ) -> Result<Vec<Value>, &'static str> {
+        service.list(&electron_dir(&app)?)
+    }
+    #[tauri::command]
+    async fn inspect_extra_source(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+    ) -> Result<Value, &'static str> {
+        service.inspect(&electron_dir(&app)?, &id).await
+    }
+    #[tauri::command]
+    async fn authorize_extra_source(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
         id: String,
         revision: String,
+        binding: String,
         key: String,
+    ) -> Result<(), &'static str> {
+        service
+            .authorize(&electron_dir(&app)?, &id, &revision, &binding, key)
+            .await
+    }
+    #[tauri::command]
+    async fn clear_extra_source(
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+    ) -> Result<(), &'static str> {
+        service.revoke(&id).await
+    }
+    #[tauri::command]
+    async fn refresh_extra_source(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
     ) -> Result<Value, &'static str> {
-        use std::net::{IpAddr, SocketAddr};
-        let key = key.trim();
-        if !credentials::valid(key) {
-            return Err("API Key 为空或格式无效");
-        }
-        let config = extra_config(&app)?;
-        let sources = custom_source::visible(&config)?;
-        let source = sources
-            .iter()
-            .find(|s| s.id == id && s.revision == revision)
-            .ok_or("供应商配置已变更，请重新读取并核对地址")?;
-        let url = reqwest::Url::parse(source.url).map_err(|_| "供应商地址无效")?;
-        let host = url
-            .host_str()
-            .filter(|h| h.contains('.') && h.parse::<IpAddr>().is_err())
-            .ok_or("供应商只支持 HTTPS 域名")?;
-        if url.scheme() != "https"
-            || url.port().is_some()
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
+        service.refresh(&electron_dir(&app)?, &id, &revision).await
+    }
+    #[tauri::command]
+    fn open_extra_website(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<(), &'static str> {
+        let url = service.website(&electron_dir(&app)?, &id, &revision)?;
+        #[cfg(windows)]
         {
-            return Err("供应商地址无效");
+            use windows_sys::Win32::UI::{
+                Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+            };
+            let verb: Vec<_> = "open".encode_utf16().chain([0]).collect();
+            let target: Vec<_> = url.encode_utf16().chain([0]).collect();
+            // SAFETY: only the parsed, validated HTTPS URL, no extra parameters.
+            let code = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if code as isize <= 32 {
+                return Err("无法用系统浏览器打开网站");
+            }
+            Ok(())
         }
-        let dns = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::lookup_host((host, 443)),
-        )
-        .await
-        .map_err(|_| "供应商 DNS 超时")?
-        .map_err(|_| "供应商 DNS 查询失败")?;
-        let ips: Vec<_> = dns
-            .filter_map(|a| match a.ip() {
-                IpAddr::V4(ip) => Some(ip),
-                _ => None,
-            })
-            .take(65)
-            .collect();
-        if ips.is_empty() || ips.len() > 64 || ips.iter().any(|ip| !custom_source::public_ipv4(*ip))
+        #[cfg(not(windows))]
         {
-            return Err("此预览仅允许解析到公网 IPv4 的供应商");
+            let _ = url;
+            Err("暂不支持此平台的网站打开操作")
         }
-        let current = extra_config(&app)?;
-        if !custom_source::visible(&current)?
-            .iter()
-            .any(|s| s.id == id && s.revision == revision)
-        {
-            return Err("供应商配置已变更，请重新读取并核对地址");
-        }
-        // No redirect or system proxy; resolve once, pin the checked IP, and
-        // preserve the original host for TLS and certificate verification.
-        let client = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .https_only(true)
-            .no_proxy()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve(host, SocketAddr::from((ips[0], 443)))
-            .build()
-            .map_err(|_| "供应商连接不可用")?;
-        let mut auth = reqwest::header::HeaderValue::from_str(&format!("{}{key}", source.prefix))
-            .map_err(|_| "API Key 格式无效")?;
-        auth.set_sensitive(true);
-        let raw = fetch_with_encoding_policy(
-            client
-                .get(url)
-                .header(source.header, auth)
-                .header("Accept", "application/json")
-                .header("Accept-Encoding", "identity"),
-            true,
-        )
-        .await?;
-        let normalized = source.map(&raw, providers::clock())?;
-        let current = extra_config(&app)?;
-        if !custom_source::visible(&current)?
-            .iter()
-            .any(|s| s.id == id && s.revision == revision)
-        {
-            return Err("查询期间配置已变更，结果已丢弃");
-        }
-        Ok(json!({"source":source.meta(),"provider":sample(Ok(normalized))}))
     }
     #[tauri::command]
     async fn refresh(
@@ -206,6 +184,7 @@ mod desktop {
                 super::shell::setup(app);
                 Ok(())
             })
+            .manage(ExtraService::default())
             .manage(AppState {
                 busy: AtomicBool::new(false),
                 client,
@@ -218,7 +197,11 @@ mod desktop {
                 clear_glm_key,
                 read_electron_display,
                 list_electron_sources,
-                query_electron_source
+                inspect_extra_source,
+                authorize_extra_source,
+                clear_extra_source,
+                open_extra_website,
+                refresh_extra_source
             ])
             .run(tauri::generate_context!())
             .expect("start Quota Deck Rust");
