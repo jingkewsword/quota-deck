@@ -76,6 +76,95 @@ mod format {
         }))
     }
 
+    // Accept the fixed GLM parser's display shape only; do not write raw provider
+    // responses, credential material, error values, or arbitrary response strings.
+    pub fn glm_record(provider: &Value, interval: u64) -> Option<Value> {
+        if !provider["error"].is_null() || !(1..=3_600_000).contains(&interval) {
+            return None;
+        }
+        let timestamp = provider["dataAt"].as_u64().filter(|t| *t > 0)?;
+        let data = provider["data"].as_object()?;
+        let level = data
+            .get("level")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let level = [
+            "lite",
+            "pro",
+            "max",
+            "plus",
+            "basic",
+            "standard",
+            "enterprise",
+            "free",
+        ]
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(level))
+        .unwrap_or_default();
+        let token_window = data.get("tokenWindow").filter(|w| w.is_object()).map(|w| {
+            json!({
+                "usedPercent": w["usedPercent"].as_f64().filter(|v| (0.0..=100.0).contains(v)),
+                "resetAt": w["resetAt"].as_u64(),
+                "periodMs": 5 * 3_600_000
+            })
+        });
+        let other: Vec<_> = data
+            .get("others")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(|w| {
+                if !w.is_object() {
+                    return None;
+                }
+                let (ty, label) = match w["type"].as_str() {
+                    Some("TIME_LIMIT") => ("TIME_LIMIT", "MCP 余额"),
+                    Some("MCP_LIMIT") => ("MCP_LIMIT", "MCP 调用配额"),
+                    _ => ("", "其他配额"),
+                };
+                Some(json!({
+                    "type":ty, "label":label, "total":w["total"].as_f64(),
+                    "current":w["current"].as_f64(), "remaining":w["remaining"].as_f64()
+                }))
+            })
+            .collect();
+        Some(json!({
+            "timestampMs":timestamp, "sampleIntervalMs":interval, "provider":"glm",
+            "data":{"level":level,"tokenWindow":token_window,"others":other}
+        }))
+    }
+
+    pub fn append_glm(
+        file: &mut File,
+        record: &Value,
+        still_current: impl FnOnce() -> bool,
+    ) -> io::Result<()> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut encoded = Vec::new();
+        if meta.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut b = [0];
+            file.read_exact(&mut b)?;
+            if b[0] != b'\n' {
+                encoded.push(b'\n');
+            }
+        }
+        serde_json::to_writer(&mut encoded, record)?;
+        encoded.push(b'\n');
+        if encoded.len() > MAX_LINE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if !still_current() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        file.write_all(&encoded)?;
+        file.sync_data()
+    }
+
     // One bounded scan of the existing file; never compact, truncate, or rewrite
     // mixed-account history. Preserve other providers and anonymous rows on disk.
     fn scan(
@@ -190,6 +279,72 @@ mod format {
         }
 
         #[test]
+        fn glm_success_record_matches_original_and_excludes_secrets_or_failed_samples() {
+            let provider = json!({
+                "dataAt":NOW, "error":null,
+                "data":{"level":"pro","tokenWindow":{"usedPercent":42,"resetAt":NOW+60_000},
+                        "others":[{"type":"TIME_LIMIT","label":"API_KEY_NOT_DATA","total":500,
+                                   "current":75,"remaining":425}],
+                        "apiKey":"DO_NOT_PERSIST"}
+            });
+            let record = glm_record(&provider, 60_000).unwrap();
+            assert_eq!(
+                record,
+                json!({"timestampMs":NOW,"sampleIntervalMs":60_000,"provider":"glm",
+                "data":{"level":"pro","tokenWindow":{"usedPercent":42.0,"resetAt":NOW+60_000,
+                        "periodMs":18_000_000},"others":[{"type":"TIME_LIMIT","label":"MCP 余额",
+                        "total":500.0,"current":75.0,"remaining":425.0}]}})
+            );
+            assert_eq!(chart_row(&record, "expected", NOW), None);
+            let mut stale = provider;
+            stale["error"] = json!("failed");
+            assert!(glm_record(&stale, 60_000).is_none());
+            assert!(glm_record(&json!({"error":"failed"}), 60_000).is_none());
+            stale["error"] = Value::Null;
+            stale["data"]["level"] = json!("API_KEY_NOT_DATA");
+            stale["data"]["others"][0]["type"] = json!("API_KEY_NOT_DATA");
+            let encoded = glm_record(&stale, 60_000).unwrap().to_string();
+            assert!(!encoded.contains("API_KEY_NOT_DATA"));
+            assert!(!encoded.contains("DO_NOT_PERSIST"));
+        }
+
+        #[test]
+        fn glm_append_preserves_mixed_history_and_rejects_changed_credential() {
+            let path = std::env::temp_dir().join(format!("qd-glm-format-{}", std::process::id()));
+            let mut file = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            let prefix = format!(
+                "{}\n{{partial",
+                json!({"provider":"codex",
+                "historyScope":"old-account","data":data()})
+            );
+            file.write_all(prefix.as_bytes()).unwrap();
+            let record = glm_record(
+                &json!({"dataAt":NOW,"data":{
+                "level":"lite","tokenWindow":null,"others":[]
+            },"error":null}),
+                60_000,
+            )
+            .unwrap();
+            assert!(append_glm(&mut file, &record, || false).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), prefix);
+            append_glm(&mut file, &record, || true).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.starts_with(&(prefix + "\n")));
+            assert_eq!(
+                serde_json::from_str::<Value>(text.lines().last().unwrap()).unwrap(),
+                record
+            );
+            assert_eq!(text.lines().count(), 3);
+            drop(file);
+            fs::remove_file(path).unwrap();
+        }
+
+        #[test]
         fn hmac_matches_node() {
             assert_eq!(
                 scope(&[0x42; 32], "工作区", "user-1"),
@@ -247,5 +402,7 @@ mod format {
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::record_glm;
 #[cfg(windows)]
 pub use windows::{read_only, record};

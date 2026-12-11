@@ -169,12 +169,12 @@ fn glm_credential() -> Result<zeroize::Zeroizing<String>, &'static str> {
         .ok_or("请在设置中配置 GLM API Key，或设置 GLM_API_KEY")
 }
 
-async fn glm(client: &Client) -> Value {
+async fn glm(client: &Client) -> (Value, Option<zeroize::Zeroizing<String>>) {
     let key = match glm_credential() {
         Ok(key) => key,
-        Err(e) => return sample(Err(e)),
+        Err(e) => return (sample(Err(e)), None),
     };
-    sample(
+    let result = sample(
         fetch(
             client
                 .get(GLM)
@@ -183,7 +183,9 @@ async fn glm(client: &Client) -> Value {
         )
         .await
         .and_then(|v| parse_glm(&v)),
-    )
+    );
+    let credential = result["error"].is_null().then_some(key);
+    (result, credential)
 }
 async fn codex(
     client: &Client,
@@ -257,8 +259,26 @@ pub async fn refresh(
 ) -> Value {
     let interval = interval_minutes.clamp(1, 60) * 60_000;
     let login = auth();
-    let ((codex, rows, note), glm) =
+    let ((codex, rows, note), (glm, glm_key)) =
         tokio::join!(codex(client, profile, interval, &login), glm(client));
+    // Both reads have finished, so the two writers in this refresh cannot
+    // contend for the same append lock. Do not write after a GLM key change.
+    #[cfg(windows)]
+    let note = if let (Ok(profile), Some(key)) = (profile, glm_key) {
+        if crate::history::record_glm(profile, &glm, interval, || {
+            glm_credential().is_ok_and(|current| current.as_str() == key.as_str())
+        })
+        .is_err()
+        {
+            note.or(Some("无法写入 GLM 额度历史；额度刷新正常"))
+        } else {
+            note
+        }
+    } else {
+        note
+    };
+    #[cfg(not(windows))]
+    drop(glm_key);
     // The GLM request can outlast Codex. Never return or cache an answer
     // for credentials that changed while this refresh was running.
     let (codex, rows, note) = recover_codex(login.as_ref().ok(), profile.ok(), codex, rows, note);

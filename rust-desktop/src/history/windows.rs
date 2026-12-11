@@ -240,9 +240,77 @@ pub fn record(
     format::append(&mut file, &scope, data, now, interval, same_account)
 }
 
+pub fn record_glm(
+    profile: &Path,
+    provider: &Value,
+    interval: u64,
+    still_current: impl Fn() -> bool,
+) -> io::Result<()> {
+    let Some(record) = format::glm_record(provider, interval) else {
+        return Ok(());
+    };
+    if !still_current() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    fs::create_dir_all(profile)?;
+    // Same append exclusion as the Codex path. A fresh GLM-only session must
+    // not make the original scope-key bootstrap reject this profile later.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .share_mode(1)
+        .open(profile.join("quota-history.jsonl"))?;
+    if file.metadata()?.len() == 0 {
+        history_key(profile)?;
+    }
+    format::append_glm(&mut file, &record, still_current)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glm_only_startup_still_allows_later_codex_history() {
+        let profile = std::env::temp_dir().join(format!(
+            "qd-history-glm-first-{}",
+            format::hex(&random::<8>().unwrap())
+        ));
+        let now = 1_800_000_000_000_u64;
+        record_glm(
+            &profile,
+            &json!({"dataAt":now,"error":null,"data":{
+                "level":"pro","tokenWindow":{"usedPercent":40,"resetAt":now+60_000},
+                "others":[]
+            }}),
+            60_000,
+            || true,
+        )
+        .unwrap();
+        let original = fs::read_to_string(profile.join("quota-history.jsonl")).unwrap();
+        let first: Value = serde_json::from_str(original.trim_end()).unwrap();
+        assert_eq!(first["provider"], "glm");
+        assert!(first.get("historyScope").is_none());
+        let r = record(
+            &profile,
+            "test-workspace",
+            "test-member",
+            &json!({"windows":[{
+                "id":"primary_window","usedPercent":20,"periodMs":18_000_000,"resetAt":now+60_000
+            }]}),
+            now,
+            60_000,
+            || true,
+        )
+        .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["provider"], "codex");
+        assert!(fs::read_to_string(profile.join("quota-history.jsonl"))
+            .unwrap()
+            .starts_with(&original));
+        fs::remove_dir_all(profile).unwrap();
+    }
 
     #[test]
     fn no_new_key_when_existing_nonempty_history_lost_its_key() {
