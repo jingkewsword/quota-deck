@@ -7,17 +7,20 @@ cd gpui-desktop
 cargo test --locked
 cargo run --locked
 cargo run --locked -- --smoke-test
+cargo run --locked -- --fixture-test
 ```
 
-使用已锁定的 GPUI Kit + Zed GPUI 渲染器。运行不需要 Electron、Node.js 或 WebView2。默认显示合成数据，不访问凭据、不联网、不写历史；明确点击「连接」后手动刷新 Codex 和 GLM，使用与 Rust＋WebView 版共享的 Rust 服务（同一认证、端点、凭据目标、账号/工作区检查和 JSONL 写入），请先退出其他版本。未设置目录覆盖时沿用原版 Windows 漫游应用数据目录。
+调试构建的 `--fixture-test` 用合成数据保持窗口打开，供手动交互验收；不查询或写入真实历史，也不保存界面偏好。发布构建不启用该模式。测试需要在副显示器打开时可加 `--test-secondary-display`。
 
-已接通透明无框窗口、Codex 双窗口、GLM 额度及 MCP、余额进度、重置提示、图表开关、明暗切换和带断档的原生余额折线。Windows 可切换置顶和锁定，关闭或点「隐藏」进入托盘；托盘单击恢复，菜单可刷新、退出。置顶与锁定设置单独保存。此切片只绘制实测折线，不把预测或速率简化另算后冒充原版。原生测试尝试实际切换置顶、创建托盘图标和隐藏/恢复窗口；用户真机的托盘点击、透明边缘、拖动、缩放和视觉布局仍需人工验收。
+使用已锁定的 GPUI Kit + Zed GPUI 渲染器，运行不需要 Electron、Node.js 或 WebView2。正常启动即使用与 Rust＋WebView 版共享的 Rust 服务查询真实额度和已归属的历史；缺少凭据或查询失败时显示相应状态。合成数据仅用于 `--smoke-test`。请先退出其他版本，避免同时采样；未设置目录覆盖时沿用原版 Windows 漫游应用数据目录。
+
+当前代码已接入无框窗口、Codex 和 GLM 卡片、已授权的额外供应商、余额历史与条件式预测、实测速率与推荐线、卡片折叠、主挂件快捷菜单和独立设置窗。两张图及其参考线分别控制，四档预测由上层 #3 增加。Windows 可切换置顶和锁定，关闭或点「隐藏」进入托盘。本机已确认关闭主挂件的 DWM 非客户区绘制后，卡片外的矩形底盘消失；拖动、菜单、新图表和布局仍需真实 Windows 桌面对照验收，当前功能尚不足以替代 Electron 版。
 
 达到替换条件之前还需：
 
 - 用同一份合成输入比对原版和 GPUI，逐项保留余额曲线、速率、重置/推荐线、预测、悬浮提示及断档语义，在 GPUI 共用计算结果而不是另立规则。
 - 验证八向缩放、混合 DPI、位置和主题持久化，以及置顶／托盘的真机交互。
-- 已复用 #1 的授权清单、定期刷新和供应商余额图（仅内存采样）。先在 #1 参考界面配置 Key 和授权，并退出 #1，再打开 GPUI 点击「连接」；GPUI 不读取旧 Electron 凭据，也不读 .env。到期明细、GPUI 内的凭据配置、供应商消耗图及完整视图仍未移植。
+- 已复用 #1 的授权清单、定期刷新和供应商图表（额外供应商仅内存采样）。先在 #1 参考界面配置 Key 和授权，并退出 #1，再启动 GPUI；GPUI 不读取旧 Electron 凭据，也不读 .env。GPUI 内的凭据配置和完整供应商视图仍未移植；券到期明细已接入显示，尚需同原版验收。
 - 比较原生 Windows 构建的分发体积、工作集和闲置 CPU，不能用 WebView 版尺寸代替。
 
 ## 堆叠开发
@@ -26,6 +29,4 @@ cargo run --locked -- --smoke-test
 
 下层合入后，把上层 PR 改到下层的合并目标，再核对 Files changed 仍只有 GPUI 文件。若下层使用 squash，先让上层基于下层的实际合并结果重对齐。
 
-### Desktop display and settings
-
-The Codex weekly strip follows local calendar days (including short first/last days), emphasizes today, and shows both the reset countdown and the local reset timestamp. The green balance guide follows the original last-24-hour projection when there is sufficient recent history; this is separate from the consumption view. The status strip opens a separate settings window for appearance, chart visibility, the balance guide, and window controls. The individual cards have adjustable opacity; the desktop outside the cards remains transparent.
+具体功能清单、历史审计快照和验收步骤见 [GPUI 原版功能对照与验收](../docs/quota-deck-gpui-parity.md)。
