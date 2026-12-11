@@ -50,7 +50,7 @@ pub struct BalanceForecast {
 pub fn balance_start_projection(run: &[(f32, f32)]) -> Option<(f32, f32)> {
     let &(x0, y0) = run.first()?;
     if !(0. ..1.).contains(&y0) || !(0. ..=1.).contains(&x0) { return None; }
-    let &(x1, y1) = run.iter().skip(1).find(|&&(x, _)| x > x0)?;
+    let &(x1, y1) = run.iter().skip(1).find(|&&(x, y)| x > x0 && y < y0)?;
     let decline = (y0 - y1) / (x1 - x0);
     if !decline.is_finite() || decline <= 0. { return None; }
     let projected_x = (x0 - (1. - y0) / decline).max(0.);

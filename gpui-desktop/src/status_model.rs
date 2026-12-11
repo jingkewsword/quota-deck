@@ -32,6 +32,10 @@ fn expiry_values(expiries: &Value) -> impl Iterator<Item = u64> + '_ {
     })
 }
 
+pub fn credit_expiring_soon(expiries: &Value, now: u64) -> bool {
+    expiry_values(expiries).any(|time| time > now && time.saturating_sub(now) <= DAY)
+}
+
 pub fn credit_expiry_label(expiries: &Value, now: u64) -> String {
     let next = expiry_values(expiries).min();
     let Some(next) = next else { return "下次重置时间未知".into() };

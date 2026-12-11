@@ -17,6 +17,8 @@ pub fn balance_plot(
     is_balance: bool,
     daily_bars: Vec<(f32, f32, f32)>,
     daily_percentage: bool,
+    estimated_start: Option<(f32, f32)>,
+    backfill: bool,
 ) -> impl IntoElement {
     let area = tone.alpha(0.17);
     canvas(
@@ -45,12 +47,12 @@ pub fn balance_plot(
                 edge.line_to(point(x1, top)); edge.line_to(point(x1, bottom));
                 if let Ok(path) = edge.build() { window.paint_path(path, rgba(0x43d28ac7)); }
             }
-            for fraction in [0.0_f32, 0.5, 1.0] {
+            for fraction in [0.0_f32, 0.5] {
                 let y = bounds.top() + bounds.size.height * fraction;
                 let mut grid = PathBuilder::stroke(px(1.));
                 grid.move_to(point(bounds.left(), y));
                 grid.line_to(point(bounds.right(), y));
-                if let Ok(path) = grid.build() { window.paint_path(path, axis.alpha(0.45)); }
+                if let Ok(path) = grid.build() { window.paint_path(path, axis.alpha(0.09)); }
             }
             zero.move_to(point_for((0., 0.)));
             zero.line_to(point_for((1., 0.)));
@@ -60,6 +62,12 @@ pub fn balance_plot(
                 let to = point_for(break_.to);
                 match break_.kind {
                     BreakKind::Gap => {
+                        let mut fill = PathBuilder::fill();
+                        fill.move_to(from); fill.line_to(to);
+                        fill.line_to(point(to.x, point_for((0., 0.)).y));
+                        fill.line_to(point(from.x, point_for((0., 0.)).y));
+                        fill.close();
+                        if let Ok(path) = fill.build() { window.paint_path(path, axis.alpha(0.09)); }
                         paint_dashed(window, from, to, axis);
                     }
                     BreakKind::Reset => {
@@ -98,14 +106,33 @@ pub fn balance_plot(
             }
             if is_balance {
                 if let Some(first) = series.first().and_then(|run| run.first()) {
-                    let estimated = series.first().and_then(|run| crate::chart_parity::balance_start_projection(run));
+                    let mut projection_samples = Vec::new();
+                    for (i, run) in series.iter().enumerate() {
+                        if i > 0 {
+                            let previous = series[i - 1].last();
+                            let next = run.first();
+                            let linked_gap = previous.zip(next).is_some_and(|(a, b)| breaks.iter().any(|gap|
+                                matches!(gap.kind, BreakKind::Gap) && gap.from == *a && gap.to == *b));
+                            if !linked_gap { break; }
+                        }
+                        projection_samples.extend(run.iter().copied());
+                    }
+                    let estimated = backfill.then(|| crate::chart_parity::balance_start_projection(&projection_samples).or(estimated_start)).flatten();
                     let origin = estimated.unwrap_or(*first);
                     let a = point_for((origin.0, 0.));
                     let b = point_for(origin);
                     let mut start = PathBuilder::stroke(px(1.6));
                     start.move_to(a); start.line_to(b);
                     if let Ok(path) = start.build() { window.paint_path(path, tone); }
-                    if estimated.is_some() { paint_dashed(window, b, point_for(*first), tone.alpha(0.65)); }
+                    if estimated.is_some() {
+                        let end = point_for(*first);
+                        let zero = point_for((0., 0.)).y;
+                        let mut fill = PathBuilder::fill();
+                        fill.move_to(b); fill.line_to(end); fill.line_to(point(end.x, zero));
+                        fill.line_to(point(b.x, zero)); fill.close();
+                        if let Ok(path) = fill.build() { window.paint_path(path, axis.alpha(0.09)); }
+                        paint_dashed(window, b, end, axis);
+                    }
                 }
             } else {
                 for pair in series.windows(2) {
@@ -161,8 +188,8 @@ fn paint_dashed(window: &mut Window, from: Point<Pixels>, to: Point<Pixels>, col
     let mut distance = 0.;
     while distance < length {
         path.move_to(point_at(distance));
-        path.line_to(point_at((distance + 3.).min(length)));
-        distance += 6.;
+        path.line_to(point_at((distance + 2.).min(length)));
+        distance += 3.5;
     }
     if let Ok(path) = path.build() { window.paint_path(path, color); }
 }

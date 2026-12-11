@@ -20,6 +20,36 @@ pub struct BalanceChart {
     pub breaks: Vec<PlotBreak>,
 }
 
+/// A display-only starting estimate; historical cycles supply a slope, never samples.
+pub fn inferred_start(snapshot: &Value, meter: &Meter, first: (f32, f32)) -> Option<(f32, f32)> {
+    if first.1 >= 1. || first.0 < 0. { return None; }
+    if first.0 <= 0.1 { return Some((0., 1.)); }
+    let (end, period, id) = (meter.reset_at?, meter.period_ms?, meter.id.as_deref()?);
+    let start = end.checked_sub(period)?;
+    let first_time = start + (first.0 as f64 * period as f64) as u64;
+    let Some(rows) = snapshot["history"].as_array() else { return Some((0., 1.)) };
+    let mut samples: Vec<_> = rows.iter().filter_map(|row| {
+        if row["provider"] != "codex" { return None; }
+        let time = row["timestampMs"].as_u64()?;
+        let window = row["data"]["windows"].as_array()?.iter().find(|w|
+            w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
+        let reset = window["resetAt"].as_u64()?;
+        if time < reset.saturating_sub(period.saturating_add(1_000)) || time > reset.saturating_add(1_000) { return None; }
+        let used = window["usedPercent"].as_f64().filter(|n| (0. ..=100.).contains(n))?;
+        let interval = row["sampleIntervalMs"].as_u64().unwrap_or(300_000);
+        Some((time, used, reset, interval))
+    }).collect();
+    samples.sort_by_key(|s| s.0);
+    let slope = samples.windows(2).filter_map(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        let dt = b.0.checked_sub(a.0)?;
+        if dt == 0 || dt > b.3.saturating_add(b.3 / 2) || a.2.abs_diff(b.2) > 1_000 || b.1 <= a.1 { return None; }
+        Some((a.0.abs_diff(first_time).min(b.0.abs_diff(first_time)), (b.1 - a.1) / 100. * period as f64 / dt as f64))
+    }).min_by_key(|(distance, _)| *distance).map(|(_, slope)| slope).unwrap_or(0.);
+    if !slope.is_finite() || slope <= 0. { return Some((0., 1.)); }
+    Some((((first.0 as f64 - (1. - first.1 as f64) / slope).max(0.)) as f32, 1.))
+}
+
 pub fn meters(data: &Value) -> impl Iterator<Item = Meter> + '_ {
     data["windows"]
         .as_array()
@@ -119,6 +149,14 @@ pub fn demo(now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn starting_estimate_falls_back_to_period_start_when_slope_is_missing() {
+        let meter = Meter { label: "5h".into(), remaining: 53., reset_at: Some(18_000_000),
+            id: Some("primary".into()), period_ms: Some(18_000_000) };
+        assert_eq!(inferred_start(&json!({"history": []}), &meter, (0.5, 0.53)), Some((0., 1.)));
+        assert_eq!(inferred_start(&json!({"history": []}), &meter, (0., 0.53)), Some((0., 1.)));
+        assert_eq!(inferred_start(&json!({"history": []}), &meter, (0.5, 1.)), None);
+    }
     #[test]
     fn supplier_charts_use_only_the_rows_supplied_for_that_provider() {
         let reset = 1_800_000_000_000u64;

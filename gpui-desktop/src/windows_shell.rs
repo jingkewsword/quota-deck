@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, POINT, SetLastError},
@@ -21,7 +21,7 @@ use windows_sys::Win32::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
         SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
         SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
-        WS_THICKFRAME, GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN,
+        WS_THICKFRAME, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN,
     },
 };
 
@@ -29,6 +29,53 @@ pub(crate) enum TrayAction {
     Open,
     Refresh,
     Quit,
+    Command(String),
+}
+
+pub(crate) fn update_tray_menu(tray: &TrayIcon, prefs: &Preferences) {
+    let menu = Menu::new();
+    let refresh = MenuItem::with_id("qd.refresh", "立即刷新", true, None);
+    let interval = Submenu::new("刷新间隔", true);
+    for minutes in [1, 5, 10, 30] {
+        let _ = interval.append(&CheckMenuItem::with_id(format!("qd.interval.{minutes}"), format!("{minutes} 分钟"), true, prefs.refresh_minutes == minutes, None));
+    }
+    let providers = Submenu::new("显示供应商", true);
+    for (id, title) in [("codex", "OpenAI Codex"), ("glm", "GLM Coding Plan")] {
+        let shown = !prefs.hidden.contains(id);
+        let other = if id == "codex" { "glm" } else { "codex" };
+        let _ = providers.append(&CheckMenuItem::with_id(format!("qd.provider.{id}"), title,
+            !shown || !prefs.hidden.contains(other), shown, None));
+    }
+    let charts = Submenu::new("余额趋势图", true);
+    let rates = Submenu::new("消耗速率图", true);
+    for (key, label, height) in [("off", "关闭", None), ("low", "低", Some(ChartHeight::Low)),
+        ("medium", "中", Some(ChartHeight::Medium)), ("high", "高", Some(ChartHeight::High))] {
+        let _ = charts.append(&CheckMenuItem::with_id(format!("qd.balance.{key}"), label, true,
+            height.map_or(!prefs.chart, |v| prefs.chart && prefs.balance_height == v), None));
+        let _ = rates.append(&CheckMenuItem::with_id(format!("qd.rate.{key}"), label, true,
+            height.map_or(!prefs.rate_chart, |v| prefs.rate_chart && prefs.rate_height == v), None));
+    }
+    let _ = charts.append(&PredefinedMenuItem::separator());
+    let _ = charts.append(&CheckMenuItem::with_id("qd.forecast", "显示余额预测线", true, prefs.show_balance_forecast, None));
+    let _ = charts.append(&CheckMenuItem::with_id("qd.backfill", "回溯到 100%", true, prefs.balance_backfill, None));
+    let _ = rates.append(&PredefinedMenuItem::separator());
+    let _ = rates.append(&CheckMenuItem::with_id("qd.guide", "显示推荐速率线", true, prefs.show_recommended, None));
+    let _ = rates.append(&CheckMenuItem::with_id("qd.log", "对数坐标", true, prefs.rate_log_scale, None));
+    let daily = Submenu::new("每日消耗量", true);
+    for (key, label, mode) in [("off", "关闭", DailyUsageMode::Off), ("percent", "开启（%）", DailyUsageMode::Percent), ("rate", "开启（% / h）", DailyUsageMode::Rate)] {
+        let _ = daily.append(&CheckMenuItem::with_id(format!("qd.daily.{key}"), label, true, prefs.daily_usage_mode == mode, None));
+    }
+    let _ = rates.append(&daily);
+    let window = Submenu::new("窗口", true);
+    let _ = window.append(&CheckMenuItem::with_id("qd.pin", "始终置顶", true, prefs.topmost, None));
+    let _ = window.append(&CheckMenuItem::with_id("qd.lock", "锁定位置和大小", true, prefs.locked, None));
+    let _ = window.append(&CheckMenuItem::with_id("qd.footer", "状态栏悬浮显示", true, prefs.footer_floating, None));
+    let _ = menu.append_items(&[&MenuItem::with_id("qd.show", "显示面板", true, None), &refresh, &interval,
+        &PredefinedMenuItem::separator(), &providers,
+        &CheckMenuItem::with_id("qd.dates", "Codex 按天显示", true, prefs.codex_daily, None),
+        &charts, &rates, &window, &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("qd.settings", "设置…", true, None), &MenuItem::with_id("qd.quit", "退出", true, None)]);
+    tray.set_menu(Some(Box::new(menu)));
 }
 
 pub(crate) fn create_tray() -> Result<(TrayIcon, UnboundedReceiver<TrayAction>), &'static str> {
@@ -53,6 +100,7 @@ pub(crate) fn create_tray() -> Result<(TrayIcon, UnboundedReceiver<TrayAction>),
             "qd.show" => TrayAction::Open,
             "qd.refresh" => TrayAction::Refresh,
             "qd.quit" => TrayAction::Quit,
+            other if other.starts_with("qd.") => TrayAction::Command(other.to_owned()),
             _ => return,
         };
         let _ = menu_tx.send(action);
@@ -126,6 +174,16 @@ pub(crate) fn hide_frame_border(window: &Window) {
                 std::mem::size_of::<u32>() as u32,
             );
         }
+    }
+}
+
+pub(crate) fn hide_from_taskbar(window: &Window) {
+    let Some(h) = hwnd(window) else { return };
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
+        SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
@@ -280,11 +338,13 @@ pub(crate) struct Preferences {
     pub(crate) light: bool,
     pub(crate) chart: bool,
     pub(crate) show_balance_forecast: bool,
+    pub(crate) balance_backfill: bool,
     pub(crate) card_opacity: CardOpacity,
     pub(crate) codex_daily: bool,
     pub(crate) rate_chart: bool,
     pub(crate) show_recommended: bool,
     pub(crate) rate_log_scale: bool,
+    pub(crate) footer_floating: bool,
     pub(crate) daily_usage_mode: DailyUsageMode,
     pub(crate) balance_height: ChartHeight,
     pub(crate) rate_height: ChartHeight,
@@ -302,11 +362,13 @@ impl Default for Preferences {
             light: false,
             chart: true,
             show_balance_forecast: true,
+            balance_backfill: true,
             card_opacity: CardOpacity::default(),
             codex_daily: true,
             rate_chart: true,
             show_recommended: true,
             rate_log_scale: false,
+            footer_floating: true,
             daily_usage_mode: DailyUsageMode::Off,
             balance_height: ChartHeight::Medium,
             rate_height: ChartHeight::Medium,
