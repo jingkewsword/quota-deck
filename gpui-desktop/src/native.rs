@@ -1330,7 +1330,10 @@ impl Render for Deck {
             let content_height = bounds.size.height.as_f32();
             window.on_next_frame(move |window, cx| {
                 let footer = footer_height.get();
-                let desired = content_height + footer + 40.; // root, stack padding and gap
+                // The floating scroll container reserves 70 px below its viewport;
+                // include that reservation as well as its vertical padding so the
+                // last card is not clipped after expanding from a short window.
+                let desired = content_height + (footer + 44.).max(84.);
                 let max_height = window.display(cx).map(|display| display.visible_bounds().size.height.as_f32() * 0.75)
                     .unwrap_or(720.);
                 let min_height = (footer + 100.).min(max_height);

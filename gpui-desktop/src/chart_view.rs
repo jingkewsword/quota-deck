@@ -131,7 +131,12 @@ pub fn balance_plot(
                         if let Ok(path) = initial_balance.build() { window.paint_path(path, area); }
                     }
                     let mut start = PathBuilder::stroke(px(1.6));
-                    start.move_to(a); start.line_to(b);
+                    if estimated.is_some() {
+                        start.move_to(point_for((0., 0.)));
+                        start.line_to(point_for((0., 1.)));
+                    } else {
+                        start.move_to(a); start.line_to(b);
+                    }
                     if let Ok(path) = start.build() { window.paint_path(path, tone); }
                     if estimated.is_some() {
                         let end = point_for(*first);
