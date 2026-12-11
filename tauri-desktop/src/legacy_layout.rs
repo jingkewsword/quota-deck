@@ -1,0 +1,107 @@
+use serde_json::{json, Map, Value};
+
+/// Read-only compatibility with the display choices in Electron layout.json.
+/// Do not copy its bounds (DIP vs physical), identities, or unknown fields.
+pub fn for_display(bytes: &[u8]) -> Option<Value> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    let input = value["preferences"].as_object()?;
+    let mut prefs = Map::new();
+    for (key, options) in [
+        ("theme", &["dark", "light", "system"][..]),
+        ("fontSize", &["small", "medium", "large"]),
+        (
+            "cardOpacity",
+            &["faint", "light", "medium", "high", "solid"],
+        ),
+        ("balanceChart", &["off", "low", "medium", "high"]),
+        ("rateChart", &["off", "low", "medium", "high"]),
+    ] {
+        if let Some(v) = input
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| options.contains(v))
+        {
+            prefs.insert(key.into(), json!(v));
+        }
+    }
+    for key in [
+        "showMcp",
+        "codexDaily",
+        "showForecast",
+        "showRecommended",
+        "predictRate",
+        "rateLogScale",
+    ] {
+        if let Some(v) = input.get(key).and_then(Value::as_bool) {
+            prefs.insert(key.into(), json!(v));
+        }
+    }
+    fn supports(id: &str) -> bool {
+        matches!(id, "codex" | "glm")
+    }
+    for key in ["visible", "order"] {
+        if let Some(ids) = input.get(key).and_then(Value::as_array) {
+            let mut out = Vec::new();
+            for id in ids
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| supports(id))
+            {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            if !out.is_empty() {
+                prefs.insert(key.into(), json!(out));
+            }
+        }
+    }
+    let collapsed: Map<String, Value> = ["codex", "glm"]
+        .into_iter()
+        .filter_map(|id| {
+            input
+                .get("collapsed")?
+                .get(id)?
+                .as_bool()
+                .map(|b| (id.to_owned(), json!(b)))
+        })
+        .collect();
+    if !collapsed.is_empty() {
+        prefs.insert("collapsed".into(), json!(collapsed));
+    }
+    let mut out = json!({"preferences": prefs});
+    for key in ["alwaysOnTop", "locked"] {
+        if let Some(v) = value[key].as_bool() {
+            out[key] = json!(v);
+        }
+    }
+    if let Some(n) = value["intervalMinutes"]
+        .as_u64()
+        .filter(|n| [1, 2, 5, 10, 15, 30, 60].contains(n))
+    {
+        out["intervalMinutes"] = json!(n);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_only_allowlisted_display_values() {
+        let source = br#"{"bounds":{"x":1},"apiKey":"DO NOT RETURN","intervalMinutes":10,"locked":true,
+        "preferences":{"visible":["untrusted","codex","codex"],"order":["codex","glm"],"theme":"dark",
+        "fontSize":"private string","rateChart":"high","collapsed":{"codex":true,"unknown":true},
+        "showForecast":false,"history":"never"}}"#;
+        assert_eq!(
+            for_display(source).unwrap(),
+            json!({
+                "preferences":{"visible":["codex"],"order":["codex","glm"],"theme":"dark",
+                    "rateChart":"high","collapsed":{"codex":true},"showForecast":false},
+                "intervalMinutes":10, "locked":true
+            })
+        );
+        assert!(for_display(b"{").is_none());
+        assert!(for_display(br#"{"preferences":null}"#).is_none());
+    }
+}

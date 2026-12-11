@@ -8,3 +8,7 @@ dist/
 *.key
 
 /rust-core/target/
+
+/tauri-desktop/dist/
+/tauri-desktop/target/
+/tauri-desktop/gen/
