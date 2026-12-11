@@ -30,3 +30,16 @@ cargo run --locked -- --fixture-test
 下层合入后，把上层 PR 改到下层的合并目标，再核对 Files changed 仍只有 GPUI 文件。若下层使用 squash，先让上层基于下层的实际合并结果重对齐。
 
 具体功能清单、历史审计快照和验收步骤见 [GPUI 原版功能对照与验收](../docs/quota-deck-gpui-parity.md)。
+
+## 单文件体积实验
+
+Windows x64 上，对提交 `1a77967` 的静态 VC 运行库 release 做了一次本机对照：常规 `opt-level = "s"` 为 20,932,608 字节；临时启用 Thin LTO 和单代码生成单元后为 19,058,176 字节。优化版的隔离合成数据启动检查通过，尚未完成真实数据、不同设备或性能对比；不能以启动通过代替界面验收。该实验未修改默认发布配置：
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+$env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+cargo build --locked --release
+```
+
+这些环境变量只应在用于构建的独立 shell 进程中设置。更换编译配置会重新编译依赖并增加缓存；Windows 图形和系统 DLL 仍由操作系统提供。
