@@ -134,6 +134,7 @@ pub fn balance_plot(
                     if estimated.is_some() {
                         start.move_to(point_for((0., 0.)));
                         start.line_to(point_for((0., 1.)));
+                        if origin.0 > 0. { start.line_to(b); }
                     } else {
                         start.move_to(a); start.line_to(b);
                     }
