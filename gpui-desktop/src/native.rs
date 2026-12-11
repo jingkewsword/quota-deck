@@ -5,7 +5,7 @@ use crate::{
     model::{self, Meter},
     rate_model,
     status_model,
-    windows_shell::{self, CardOpacity, ChartHeight, TrayAction},
+    windows_shell::{self, CardOpacity, ChartHeight, DailyUsageMode, TrayAction},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use gpui_kit::base::ElementExt as _;
@@ -25,7 +25,7 @@ actions!(quota_deck, [LockWidget]);
 
 #[derive(Clone)]
 enum QuickAction {
-    Refresh, Interval(u64), Provider(String), Balance, RateGuide,
+    Refresh, Interval(u64), Provider(String), Balance, RateGuide, RateLog, DailyUsage(DailyUsageMode),
     BalanceSize(Option<ChartHeight>), RateSize(Option<ChartHeight>), Dates, Settings, Pin, Lock, Hide, Quit,
     
 }
@@ -34,7 +34,7 @@ const LOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const UNLOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.9-1M12 15v2"/></svg>"#;
 const REFRESH_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6v4h-4M4 18v-4h4M4.9 9a7.5 7.5 0 0 1 12.4-2.2L20 10M4 14l2.7 3.2A7.5 7.5 0 0 0 19.1 15"/></svg>"#;
 const CREDIT_MARKER_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="currentColor" stroke="#111215" stroke-width="1.5" stroke-linejoin="round" d="M6 1.4 10.6 6 6 10.6 1.4 6Z"/></svg>"##;
-const SETTINGS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-1.9 3.29-.08-.02a1.65 1.65 0 0 0-1.74.62l-.05.07h-3.8l-.03-.08a1.65 1.65 0 0 0-1.52-1.03 1.65 1.65 0 0 0-1.52 1.03l-.03.08h-3.8l-.05-.07a1.65 1.65 0 0 0-1.74-.62l-.08.02-1.9-3.29.06-.06A1.65 1.65 0 0 0 1.9 15l-.08-.03v-3.8l.08-.03a1.65 1.65 0 0 0 1.03-1.52c0-.44-.17-.86-.47-1.17L2.4 8.4l1.9-3.29.08.02a1.65 1.65 0 0 0 1.74-.62l.05-.07h3.8l.03.08a1.65 1.65 0 0 0 3.04 0l.03-.08h3.8l.05.07a1.65 1.65 0 0 0 1.74.62l.08-.02 1.9 3.29-.06.06a1.65 1.65 0 0 0 .33 1.82l.08.03v3.8Z"/></svg>"#;
+const SETTINGS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8.3a3.7 3.7 0 1 0 0 7.4 3.7 3.7 0 0 0 0-7.4Z"/><path d="m10 2 .4 1.9a8.5 8.5 0 0 1 3.2 0L14 2h2l.7 2.1a8.5 8.5 0 0 1 2.3 1.3l2-.7 1 1.7-1.5 1.5a8.5 8.5 0 0 1 .8 3.1l1.7 1v2l-1.9.4a8.5 8.5 0 0 1-1.2 2.8l.6 1.9-1.7 1-1.5-1.4a8.5 8.5 0 0 1-3 .8L14 22h-2l-.4-1.9a8.5 8.5 0 0 1-2.8-1.2l-1.9.6-1-1.7 1.4-1.5a8.5 8.5 0 0 1-.8-3L4 12v-2l1.9-.4a8.5 8.5 0 0 1 1.2-2.8l-.6-1.9 1.7-1 1.5 1.4a8.5 8.5 0 0 1 2.3-1.4Z"/></svg>"#;
 
 fn menu_item(deck: Entity<Deck>, action: QuickAction, label: String, checked: bool, enabled: bool) -> PopupMenuItem {
     PopupMenuItem::new(label).checked(checked).disabled(!enabled).on_click(move |_, window, cx| {
@@ -406,6 +406,10 @@ impl Deck {
                     .w(px(1.)).h_full().bg(self.panel()));
             }
         }
+        if m.reset_at.zip(m.period_ms).is_some_and(|(end, period)| period > 0 && at >= end.saturating_sub(period) && at <= end) {
+            bar = bar.child(div().absolute().left(relative(elapsed)).ml(px(-1.))
+                .top(px(0.)).w(px(2.)).h_full().bg(ink));
+        }
         // Measure each date in the actual font and available axis width. Draw
         // today's label first so a short boundary day cannot crowd it out.
         let labels = canvas(move |bounds: Bounds<Pixels>, window: &mut Window, _| {
@@ -469,7 +473,7 @@ impl Deck {
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child("余额").child("0–100%"))
             .child(div().relative().child(self.plot_with_hover("balance", m, data.runs, data.breaks, forecast,
-                self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels()))
+                self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels(), false, Vec::new(), false))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
                     .text_size(px(10.)).text_color(dim).child("暂无连续有效采样"))))
     }
@@ -478,17 +482,26 @@ impl Deck {
         &self, series: Vec<Vec<(f32, f32)>>, forecast: Option<chart_parity::BalanceForecast>,
     ) -> impl IntoElement {
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
-        chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()))
+        chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false)
     }
     fn plot_with_hover(
         &self, kind: &'static str, meter: &Meter, series: Vec<Vec<(f32, f32)>>,
         breaks: Vec<model::PlotBreak>, forecast: Option<chart_parity::BalanceForecast>,
-        tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32,
+        tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32, logarithmic: bool,
+        daily_bars: Vec<(f32, f32, f32)>, daily_percentage: bool,
     ) -> impl IntoElement {
         let id = format!("{kind}-plot-{}", meter.id.as_deref().unwrap_or("window"));
         let start = meter.reset_at.zip(meter.period_ms).and_then(|(end, period)| end.checked_sub(period));
         let period = meter.period_ms;
         let shared = Rc::new(series);
+        let now_marker = start.zip(period).and_then(|(start, period)| {
+            let at = now();
+            let (sample_x, sample_y) = *shared.last()?.last()?;
+            let sampled_at = start.saturating_add((sample_x as f64 * period as f64) as u64);
+            let fresh = at >= sampled_at && at - sampled_at <= self.shell.refresh_minutes * 90_000;
+            (fresh && at >= start && at <= start.saturating_add(period))
+                .then_some((((at - start) as f64 / period as f64) as f32, sample_y))
+        });
         let has_data = !shared.is_empty();
         let hover_series = shared.clone();
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
@@ -508,16 +521,33 @@ impl Deck {
                 }).unwrap_or_else(|| "该位置没有连续采样".into());
                 Tooltip::new(text).build(window, cx)
             }))
-            .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height)))
+            .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
+                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage))
     }
     fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
-        let series = match rows {
+        let mut series = match rows {
             Some(rows) => rate_model::chart_rows(rows, meter, at, self.shell.show_recommended, false),
             None => rate_model::chart(&self.snapshot, meter, at, self.shell.show_recommended),
         };
+        let daily = if rows.is_none() && self.shell.daily_usage_mode != DailyUsageMode::Off {
+            self.snapshot["history"].as_array().map(|rows| rate_model::daily_usage(rows, meter, at)).unwrap_or_default()
+        } else { Vec::new() };
+        if self.shell.daily_usage_mode == DailyUsageMode::Rate {
+            if let Some(series) = &mut series {
+                let next_max = daily.iter().fold(series.max_per_hour, |max, day| max.max(day.rate.ceil()));
+                let ratio = (series.max_per_hour / next_max) as f32;
+                for run in &mut series.runs { for point in run { point.1 *= ratio; } }
+                if let Some((_, y)) = &mut series.recommendation { *y *= ratio; }
+                series.max_per_hour = next_max;
+            }
+        }
         let maximum = series.as_ref().map_or(1., |s| s.max_per_hour);
+        let daily_percentage = self.shell.daily_usage_mode == DailyUsageMode::Percent;
+        let ceiling = if daily_percentage { daily.iter().fold(100.0_f64, |max, day| max.max(day.used.ceil())) } else { maximum };
+        let bars = daily.into_iter().map(|day| (day.start, day.observed_end,
+            (if daily_percentage { day.used } else { day.rate } / ceiling).clamp(0., 1.) as f32)).collect();
         let (runs, guide) = match series {
             Some(series) => {
                 let guide = series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
@@ -532,7 +562,7 @@ impl Deck {
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child("消耗").child(format!("0–{maximum:.0}% / h")))
             .child(div().relative().child(self.plot_with_hover("rate", meter, runs, Vec::new(), guide,
-                blue, dim.alpha(0.35), rgba(0xe5bd7273), maximum, "% / h", self.shell.rate_height.pixels()))
+                blue, dim.alpha(0.35), rgba(0xe5bd7273), maximum, "% / h", self.shell.rate_height.pixels(), self.shell.rate_log_scale, bars, daily_percentage))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
                     .text_size(px(10.)).text_color(dim).child("需连续有效采样满 30 分钟"))))
     }
@@ -614,6 +644,8 @@ impl Deck {
             QuickAction::Provider(id) => windows_shell::toggle(&mut self.shell.hidden, &id),
             QuickAction::Balance => self.show_balance_forecast = !self.show_balance_forecast,
             QuickAction::RateGuide => self.shell.show_recommended = !self.shell.show_recommended,
+            QuickAction::RateLog => self.shell.rate_log_scale = !self.shell.rate_log_scale,
+            QuickAction::DailyUsage(mode) => self.shell.daily_usage_mode = mode,
             QuickAction::BalanceSize(height) => {
                 self.chart = height.is_some();
                 if let Some(height) = height { self.shell.balance_height = height; }
@@ -1144,6 +1176,8 @@ impl Render for Deck {
         let rate_height = self.shell.rate_height;
         let rate_chart = self.shell.rate_chart;
         let rate_guide = self.shell.show_recommended;
+        let rate_log = self.shell.rate_log_scale;
+        let daily_usage = self.shell.daily_usage_mode;
         let pinned = self.shell.topmost;
         let locked = self.shell.locked;
         let busy = self.busy;
@@ -1153,6 +1187,7 @@ impl Render for Deck {
         // cards and the status bar are the only background surfaces.
         div()
             .id("quota-widget")
+            .group("widget-resize")
             .key_context("QuotaDeck")
             .track_focus(&self.focus)
             .size_full()
@@ -1163,6 +1198,14 @@ impl Render for Deck {
             .text_size(px(15.))
             .text_color(self.ink())
             .relative()
+            .when(!locked, |root| root.border_1().border_dashed().border_color(gpui_kit::transparent_black())
+                .hover(|style| style.border_color(rgba(0xffffff32)))
+                .children([(true, true), (true, false), (false, true), (false, false)].into_iter().map(|(top, left)| {
+                    div().absolute().size(px(8.)).bg(rgba(0xffffff65)).invisible()
+                        .group_hover("widget-resize", |style| style.visible())
+                        .when(top, |el| el.top(px(0.))).when(!top, |el| el.bottom(px(0.)))
+                        .when(left, |el| el.left(px(0.))).when(!left, |el| el.right(px(0.)))
+                })))
             .child(cards)
             .child(footer)
             .on_mouse_down(MouseButton::Left, cx.listener(|deck, event: &MouseDownEvent, _, _| {
@@ -1227,13 +1270,21 @@ impl Render for Deck {
                     })
                     .submenu("消耗速率图", window, cx, {
                         let deck = menu_deck.clone();
-                        move |mut menu, _, _| {
+                        move |mut menu, window, cx| {
                             for (label, height) in [("关闭", None), ("低", Some(ChartHeight::Low)),
                                 ("中", Some(ChartHeight::Medium)), ("高", Some(ChartHeight::High))] {
                                 let checked = if let Some(h) = height { rate_chart && rate_height == h } else { !rate_chart };
                                 menu = menu.item(menu_item(deck.clone(), QuickAction::RateSize(height), label.into(), checked, true));
                             }
+                            let daily_deck = deck.clone();
                             menu.separator().item(menu_item(deck.clone(), QuickAction::RateGuide, "显示推荐速率线".into(), rate_guide, true))
+                                .submenu("每日消耗量", window, cx, move |mut menu, _, _| {
+                                    for (label, mode) in [("关闭", DailyUsageMode::Off), ("开启（%）", DailyUsageMode::Percent), ("开启（% / h）", DailyUsageMode::Rate)] {
+                                        menu = menu.item(menu_item(daily_deck.clone(), QuickAction::DailyUsage(mode), label.into(), daily_usage == mode, true));
+                                    }
+                                    menu
+                                })
+                                .item(menu_item(deck.clone(), QuickAction::RateLog, "对数坐标".into(), rate_log, true))
                         }
                     })
                     .submenu("窗口", window, cx, {

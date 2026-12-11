@@ -262,6 +262,10 @@ impl CardOpacity {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ChartHeight { Low, Medium, High }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DailyUsageMode { #[default] Off, Percent, Rate }
+
 impl ChartHeight {
     pub(crate) fn pixels(self) -> f32 {
         match self { Self::Low => 28., Self::Medium => 52., Self::High => 84. }
@@ -280,6 +284,8 @@ pub(crate) struct Preferences {
     pub(crate) codex_daily: bool,
     pub(crate) rate_chart: bool,
     pub(crate) show_recommended: bool,
+    pub(crate) rate_log_scale: bool,
+    pub(crate) daily_usage_mode: DailyUsageMode,
     pub(crate) balance_height: ChartHeight,
     pub(crate) rate_height: ChartHeight,
     pub(crate) refresh_minutes: u64,
@@ -300,6 +306,8 @@ impl Default for Preferences {
             codex_daily: true,
             rate_chart: true,
             show_recommended: true,
+            rate_log_scale: false,
+            daily_usage_mode: DailyUsageMode::Off,
             balance_height: ChartHeight::Medium,
             rate_height: ChartHeight::Medium,
             refresh_minutes: 5,

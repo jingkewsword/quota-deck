@@ -45,6 +45,34 @@ pub struct BalanceForecast {
     pub depleted: bool,
 }
 
+/// Display-only extrapolation of the first observed decline, bounded by the
+/// current quota window. No estimate is made from a flat or rising segment.
+pub fn balance_start_projection(run: &[(f32, f32)]) -> Option<(f32, f32)> {
+    let &(x0, y0) = run.first()?;
+    if !(0. ..1.).contains(&y0) || !(0. ..=1.).contains(&x0) { return None; }
+    let &(x1, y1) = run.iter().skip(1).find(|&&(x, _)| x > x0)?;
+    let decline = (y0 - y1) / (x1 - x0);
+    if !decline.is_finite() || decline <= 0. { return None; }
+    let projected_x = (x0 - (1. - y0) / decline).max(0.);
+    (projected_x < x0).then_some((projected_x, 1.))
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::balance_start_projection;
+
+    #[test]
+    fn start_projection_is_bounded_and_requires_a_decline() {
+        let (x, y) = balance_start_projection(&[(0.5, 0.8), (0.6, 0.7)]).unwrap();
+        assert!((x - 0.3).abs() < 0.0001 && (y - 1.).abs() < 0.0001);
+        let (x, y) = balance_start_projection(&[(0.1, 0.7), (0.2, 0.6)]).unwrap();
+        assert_eq!(x, 0.);
+        assert_eq!(y, 1.);
+        assert!(balance_start_projection(&[(0.1, 0.7), (0.2, 0.7)]).is_none());
+        assert!(balance_start_projection(&[(0.1, 0.7)]).is_none());
+    }
+}
+
 #[cfg(windows)]
 fn local_time(epoch_ms: u64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
     use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};

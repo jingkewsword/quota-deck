@@ -12,6 +12,41 @@ pub struct RateChart {
     pub recommendation: Option<(f32, f32)>,
 }
 
+pub struct DailyUsage {
+    pub start: f32,
+    pub observed_end: f32,
+    pub used: f64,
+    pub rate: f64,
+}
+
+/// Allocate only observed, continuous consumption to local calendar days.
+pub fn daily_usage(rows: &[Value], meter: &Meter, now: u64) -> Vec<DailyUsage> {
+    let (Some(end), Some(period)) = (meter.reset_at, meter.period_ms) else { return Vec::new() };
+    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else { return Vec::new() };
+    let days = crate::chart_parity::day_segments(end, period, now);
+    let runs = crate::history_model::runs(rows, meter, true);
+    days.into_iter().filter_map(|day| {
+        let day_start = start + (day.start as f64 * period as f64) as u64;
+        let day_end = start + (day.end as f64 * period as f64) as u64;
+        let mut used = 0.;
+        let mut observed = 0u64;
+        let mut observed_end = day_start;
+        for run in &runs {
+            for pair in run.windows(2) {
+                let from = pair[0].time.max(day_start);
+                let to = pair[1].time.min(day_end);
+                if to <= from || pair[1].time <= pair[0].time { continue; }
+                used += (pair[0].remaining - pair[1].remaining) * (to - from) as f64 / (pair[1].time - pair[0].time) as f64;
+                observed += to - from;
+                observed_end = observed_end.max(to);
+            }
+        }
+        (observed > 0).then(|| DailyUsage { start: day.start,
+            observed_end: ((observed_end - start) as f64 / period as f64) as f32,
+            used, rate: used * HOUR as f64 / observed as f64 })
+    }).collect()
+}
+
 fn interpolate(points: &[(u64, f64)], time: u64) -> f64 {
     let index = points.partition_point(|p| p.0 < time).clamp(1, points.len() - 1);
     let (t0, v0) = points[index - 1];

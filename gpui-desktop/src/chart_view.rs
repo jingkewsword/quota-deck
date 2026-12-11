@@ -12,16 +12,39 @@ pub fn balance_plot(
     axis: Rgba,
     guide: Rgba,
     height: Pixels,
+    logarithmic_max: Option<f64>,
+    now_marker: Option<(f32, f32)>,
+    is_balance: bool,
+    daily_bars: Vec<(f32, f32, f32)>,
+    daily_percentage: bool,
 ) -> impl IntoElement {
     let area = tone.alpha(0.17);
     canvas(
         |_, _, _| (),
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
-            let point_for = |(x, y): (f32, f32)| point(
+            let point_for = |(x, y): (f32, f32)| {
+                let y = logarithmic_max.map_or(y, |max| ((y as f64 * max).max(0.).ln_1p() / max.ln_1p()) as f32);
+                point(
                 bounds.origin.x + bounds.size.width * x,
                 bounds.origin.y + bounds.size.height * (0.94 - 0.88 * y),
-            );
+            )};
             let mut zero = PathBuilder::stroke(px(1.));
+            for &(left, right, height) in &daily_bars {
+                let top = if daily_percentage {
+                    bounds.origin.y + bounds.size.height * (0.94 - 0.88 * height)
+                } else { point_for((left, height)).y };
+                let bottom = point_for((left, 0.)).y;
+                let x0 = point_for((left, 0.)).x;
+                let x1 = point_for((right, 0.)).x;
+                let mut fill = PathBuilder::fill();
+                fill.move_to(point(x0, bottom)); fill.line_to(point(x0, top));
+                fill.line_to(point(x1, top)); fill.line_to(point(x1, bottom)); fill.close();
+                if let Ok(path) = fill.build() { window.paint_path(path, rgba(0x43d28a30)); }
+                let mut edge = PathBuilder::stroke(px(1.2));
+                edge.move_to(point(x0, bottom)); edge.line_to(point(x0, top));
+                edge.line_to(point(x1, top)); edge.line_to(point(x1, bottom));
+                if let Ok(path) = edge.build() { window.paint_path(path, rgba(0x43d28ac7)); }
+            }
             for fraction in [0.0_f32, 0.5, 1.0] {
                 let y = bounds.top() + bounds.size.height * fraction;
                 let mut grid = PathBuilder::stroke(px(1.));
@@ -37,15 +60,7 @@ pub fn balance_plot(
                 let to = point_for(break_.to);
                 match break_.kind {
                     BreakKind::Gap => {
-                        let mut fill = PathBuilder::fill();
-                        fill.move_to(from); fill.line_to(to);
-                        fill.line_to(point(to.x, point_for((0., 0.)).y));
-                        fill.line_to(point(from.x, point_for((0., 0.)).y));
-                        fill.close();
-                        if let Ok(path) = fill.build() { window.paint_path(path, axis.alpha(0.09)); }
-                        let mut line = PathBuilder::stroke(px(1.6));
-                        line.move_to(from); line.line_to(to);
-                        if let Ok(path) = line.build() { window.paint_path(path, axis); }
+                        paint_dashed(window, from, to, axis);
                     }
                     BreakKind::Reset => {
                         let mut line = PathBuilder::stroke(px(1.6));
@@ -81,6 +96,31 @@ pub fn balance_plot(
                 else { for p in points { path.line_to(p); } }
                 if let Ok(path) = path.build() { window.paint_path(path, tone); }
             }
+            if is_balance {
+                if let Some(first) = series.first().and_then(|run| run.first()) {
+                    let estimated = series.first().and_then(|run| crate::chart_parity::balance_start_projection(run));
+                    let origin = estimated.unwrap_or(*first);
+                    let a = point_for((origin.0, 0.));
+                    let b = point_for(origin);
+                    let mut start = PathBuilder::stroke(px(1.6));
+                    start.move_to(a); start.line_to(b);
+                    if let Ok(path) = start.build() { window.paint_path(path, tone); }
+                    if estimated.is_some() { paint_dashed(window, b, point_for(*first), tone.alpha(0.65)); }
+                }
+            } else {
+                for pair in series.windows(2) {
+                    for sample in [pair[0].last(), pair[1].first()].into_iter().flatten() {
+                        let mut edge = PathBuilder::stroke(px(1.6));
+                        edge.move_to(point_for((sample.0, 0.))); edge.line_to(point_for(*sample));
+                        if let Ok(path) = edge.build() { window.paint_path(path, axis); }
+                    }
+                }
+            }
+            if let Some((x, y)) = now_marker {
+                let mut marker = PathBuilder::stroke(px(1.));
+                marker.move_to(point_for((x, 0.))); marker.line_to(point_for((x, y)));
+                if let Ok(path) = marker.build() { window.paint_path(path, rgba(0xffffff75)); }
+            }
             if let Some(forecast) = &forecast {
                 let a = point_for(forecast.from);
                 let b = point_for(forecast.to);
@@ -109,4 +149,20 @@ pub fn balance_plot(
             }
         },
     ).w_full().h(height)
+}
+
+fn paint_dashed(window: &mut Window, from: Point<Pixels>, to: Point<Pixels>, color: Rgba) {
+    let dx = (to.x - from.x).as_f32();
+    let dy = (to.y - from.y).as_f32();
+    let length = dx.hypot(dy);
+    if !length.is_finite() || length <= 0.01 { return; }
+    let point_at = |d: f32| point(from.x + px(dx * d / length), from.y + px(dy * d / length));
+    let mut path = PathBuilder::stroke(px(1.4));
+    let mut distance = 0.;
+    while distance < length {
+        path.move_to(point_at(distance));
+        path.line_to(point_at((distance + 3.).min(length)));
+        distance += 6.;
+    }
+    if let Ok(path) = path.build() { window.paint_path(path, color); }
 }
