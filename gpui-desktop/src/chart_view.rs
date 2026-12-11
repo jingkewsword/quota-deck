@@ -144,9 +144,12 @@ pub fn balance_plot(
                 }
             }
             if let Some((x, y)) = now_marker {
+                let mut outline = PathBuilder::stroke(px(3.));
+                outline.move_to(point_for((x, 0.))); outline.line_to(point_for((x, y)));
+                if let Ok(path) = outline.build() { window.paint_path(path, rgba(0x15191faa)); }
                 let mut marker = PathBuilder::stroke(px(1.));
                 marker.move_to(point_for((x, 0.))); marker.line_to(point_for((x, y)));
-                if let Ok(path) = marker.build() { window.paint_path(path, rgba(0xffffff75)); }
+                if let Ok(path) = marker.build() { window.paint_path(path, rgba(0xffffffbb)); }
             }
             if let Some(forecast) = &forecast {
                 let a = point_for(forecast.from);

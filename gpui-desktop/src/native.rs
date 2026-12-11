@@ -33,7 +33,7 @@ enum QuickAction {
 const LOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4M12 15v2"/></svg>"#;
 const UNLOCK_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.9-1M12 15v2"/></svg>"#;
 const REFRESH_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6v4h-4M4 18v-4h4M4.9 9a7.5 7.5 0 0 1 12.4-2.2L20 10M4 14l2.7 3.2A7.5 7.5 0 0 0 19.1 15"/></svg>"#;
-const CREDIT_MARKER_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="currentColor" stroke="#111215" stroke-width="1.5" stroke-linejoin="round" d="M6 1.4 10.6 6 6 10.6 1.4 6Z"/></svg>"##;
+const CREDIT_MARKER_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path fill="#f5f6f7" stroke="#15191f" stroke-width="2" stroke-linejoin="round" d="M6 1.8 10.2 6 6 10.2 1.8 6Z"/></svg>"##;
 const SETTINGS_ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z"/><path d="M19.4 13.5a7.8 7.8 0 0 0 0-3l2-1.5-2-3.5-2.4 1a8 8 0 0 0-2.6-1.5L14 2.5h-4L9.6 5A8 8 0 0 0 7 6.5l-2.4-1-2 3.5 2 1.5a7.8 7.8 0 0 0 0 3l-2 1.5 2 3.5 2.4-1a8 8 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a8 8 0 0 0 2.6-1.5l2.4 1 2-3.5Z"/></svg>"#;
 
 fn menu_item(deck: Entity<Deck>, action: QuickAction, label: String, checked: bool, enabled: bool) -> PopupMenuItem {
@@ -472,8 +472,9 @@ impl Deck {
             }
         }
         if m.reset_at.zip(m.period_ms).is_some_and(|(end, period)| period > 0 && at >= end.saturating_sub(period) && at <= end) {
-            bar = bar.child(div().absolute().left(relative(elapsed)).ml(px(-1.))
-                .top(px(0.)).w(px(2.)).h_full().bg(ink));
+            bar = bar.child(div().absolute().left(relative(elapsed)).ml(px(-2.))
+                .top(px(0.)).w(px(4.)).h_full().bg(rgba(0x15191fdd))
+                .child(div().ml(px(1.)).w(px(2.)).h_full().bg(rgb(0xf5f6f7))));
         }
         // Measure each date in the actual font and available axis width. Draw
         // today's label first so a short boundary day cannot crowd it out.
