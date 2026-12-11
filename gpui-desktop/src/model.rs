@@ -9,6 +9,17 @@ pub struct Meter {
     pub period_ms: Option<u64>,
 }
 
+pub struct PlotBreak {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub kind: crate::history_model::BreakKind,
+}
+
+pub struct BalanceChart {
+    pub runs: Vec<Vec<(f32, f32)>>,
+    pub breaks: Vec<PlotBreak>,
+}
+
 pub fn meters(data: &Value) -> impl Iterator<Item = Meter> + '_ {
     data["windows"]
         .as_array()
@@ -26,51 +37,46 @@ pub fn meters(data: &Value) -> impl Iterator<Item = Meter> + '_ {
 }
 
 pub fn balance_runs(snapshot: &Value, meter: &Meter) -> Vec<Vec<(f32, f32)>> {
+    balance_chart(snapshot, meter).runs
+}
+
+pub fn balance_chart(snapshot: &Value, meter: &Meter) -> BalanceChart {
     let rows = snapshot["history"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    balance_history(rows, meter)
+    let (Some(end), Some(period)) = (meter.reset_at, meter.period_ms) else {
+        return BalanceChart { runs: Vec::new(), breaks: Vec::new() };
+    };
+    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else {
+        return BalanceChart { runs: Vec::new(), breaks: Vec::new() };
+    };
+    let history = crate::history_model::series(rows, meter, true);
+    let point = |sample: crate::history_model::Sample| (
+        ((sample.time - start) as f64 / period as f64) as f32,
+        (sample.remaining / 100.) as f32,
+    );
+    BalanceChart {
+        runs: history.runs.into_iter().map(|run| run.into_iter().map(point).collect()).collect(),
+        breaks: history.breaks.into_iter().map(|gap| PlotBreak {
+            from: point(gap.from), to: point(gap.to), kind: gap.kind,
+        }).collect(),
+    }
 }
 
 pub fn balance_history(rows: &[Value], meter: &Meter) -> Vec<Vec<(f32, f32)>> {
-    let (Some(end), Some(id), Some(period)) =
-        (meter.reset_at, meter.id.as_deref(), meter.period_ms)
-    else {
-        return Vec::new();
-    };
-    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else {
-        return Vec::new();
-    };
-    let mut points: Vec<_> = rows
-        .iter()
-        .filter_map(|r| {
-            let t = r["timestampMs"]
-                .as_u64()
-                .filter(|t| (start..=end).contains(t))?;
-            let w = r["data"]["windows"]
-                .as_array()?
-                .iter()
-                .find(|w| w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
-            let remaining = 100. - w["usedPercent"].as_f64()?;
-            let interval = r["sampleIntervalMs"].as_u64().unwrap_or(300_000);
-            Some((t, remaining, interval))
-        })
-        .collect();
-    points.sort_by_key(|point| point.0);
-    let mut runs = Vec::<Vec<_>>::new();
-    let mut previous: Option<(u64, f64)> = None;
-    for (t, remaining, interval) in points {
-        if previous.is_none_or(|(p, r)| t == p || t - p > interval + interval / 2 || remaining > r)
-        {
-            runs.push(Vec::new());
-        }
-        runs.last_mut()
-            .expect("initialized run")
-            .push(((t - start) as f32 / period as f32, remaining as f32 / 100.));
-        previous = Some((t, remaining));
-    }
-    runs
+    normalized_balance(rows, meter, false)
+}
+
+fn normalized_balance(rows: &[Value], meter: &Meter, codex_only: bool) -> Vec<Vec<(f32, f32)>> {
+    let (Some(end), Some(period)) = (meter.reset_at, meter.period_ms) else { return Vec::new() };
+    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else { return Vec::new() };
+    crate::history_model::runs(rows, meter, codex_only).into_iter().map(|run| {
+        run.into_iter().map(|sample| (
+            ((sample.time - start) as f64 / period as f64) as f32,
+            (sample.remaining / 100.) as f32,
+        )).collect()
+    }).collect()
 }
 
 // The normal entry point never fills the widget or history with a fixture.

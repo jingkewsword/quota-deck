@@ -4,8 +4,32 @@ use serde_json::Value;
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
 const WEEK: u64 = 7 * DAY;
-const MAX_AGE: u64 = 450_000; // 1.5 × the GPUI Codex refresh interval.
 type Date = (u16, u16, u16);
+
+/// Select non-overlapping measured labels, reserving today's label first.
+pub fn select_day_labels(candidates: &[(bool, f32, f32)]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..candidates.len()).collect();
+    order.sort_by_key(|&i| !candidates[i].0);
+    let mut selected = Vec::new();
+    for i in order {
+        let (_, start, width) = candidates[i];
+        if selected.iter().any(|&j| {
+            let (_, other, other_width) = candidates[j];
+            start < other + other_width + 2. && other < start + width + 2.
+        }) { continue; }
+        selected.push(i);
+    }
+    selected
+}
+
+/// Do not select a point across a sampling gap; tolerance covers a single pixel edge.
+pub fn nearest_in_runs(runs: &[Vec<(f32, f32)>], x: f32, tolerance: f32) -> Option<(f32, f32)> {
+    runs.iter().filter(|run| {
+        run.first().zip(run.last()).is_some_and(|(first, last)|
+            x >= first.0 - tolerance && x <= last.0 + tolerance)
+    }).flat_map(|run| run.iter().copied()).min_by(|a, b|
+        (a.0 - x).abs().total_cmp(&(b.0 - x).abs()))
+}
 
 pub struct DaySegment {
     pub label: String,
@@ -55,11 +79,51 @@ pub fn local_reset_label(reset_at: u64) -> Option<String> {
 }
 
 #[cfg(windows)]
+pub fn local_date_label(at: u64) -> Option<String> {
+    let t = local_time(at)?;
+    Some(format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay))
+}
+
+#[cfg(windows)]
 pub fn day_segments(reset_at: u64, period_ms: u64, now: u64) -> Vec<DaySegment> {
     day_segments_with(reset_at, period_ms, now, |ts| {
         let t = local_time(ts)?;
         Some((t.wYear, t.wMonth, t.wDay))
     }).unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn hour_segments(reset_at: u64, period_ms: u64, now: u64) -> Vec<DaySegment> {
+    let Some(start) = reset_at.checked_sub(period_ms) else { return Vec::new() };
+    if period_ms == 0 || period_ms > 5 * HOUR { return Vec::new(); }
+    let mut cursor = start;
+    let mut result = Vec::new();
+    while cursor < reset_at && result.len() < 8 {
+        let Some(local) = local_time(cursor) else { return Vec::new() };
+        let key = (local.wYear, local.wMonth, local.wDay, local.wHour);
+        let mut lo = cursor;
+        let mut hi = cursor.saturating_add(HOUR).min(reset_at);
+        if hi < reset_at && local_time(hi).is_some_and(|t| (t.wYear, t.wMonth, t.wDay, t.wHour) == key) {
+            hi = hi.saturating_add(HOUR).min(reset_at);
+        }
+        if hi < reset_at || local_time(hi.saturating_sub(1)).is_some_and(|t|
+            (t.wYear, t.wMonth, t.wDay, t.wHour) != key) {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if local_time(mid).is_some_and(|t| (t.wYear, t.wMonth, t.wDay, t.wHour) == key) { lo = mid; }
+                else { hi = mid; }
+            }
+        }
+        result.push(DaySegment {
+            label: format!("{:02}:{:02}", local.wHour, local.wMinute),
+            start: ((cursor - start) as f64 / period_ms as f64) as f32,
+            end: ((hi - start) as f64 / period_ms as f64) as f32,
+            today: cursor <= now && now < hi,
+        });
+        if hi <= cursor { return Vec::new(); }
+        cursor = hi;
+    }
+    if cursor == reset_at { result } else { Vec::new() }
 }
 
 fn day_segments_with(
@@ -98,7 +162,7 @@ fn day_segments_with(
     (cursor == reset_at).then_some(out)
 }
 
-pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64) -> Option<BalanceForecast> {
+pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64, refresh_minutes: u64) -> Option<BalanceForecast> {
     let end = meter.reset_at?;
     let period = meter.period_ms?;
     if !(DAY..=WEEK).contains(&period) { return None; }
@@ -114,10 +178,11 @@ pub fn balance_forecast(snapshot: &Value, meter: &Meter, now: u64) -> Option<Bal
         let used = w["usedPercent"].as_f64().filter(|v| (0.0..=100.0).contains(v))?;
         Some((t, 100.0 - used))
     }).collect();
-    forecast_points(points, now, start, end)
+    let interval = refresh_minutes.clamp(1, 30).saturating_mul(60_000);
+    forecast_points(points, now, start, end, interval.saturating_add(interval / 2))
 }
 
-fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64) -> Option<BalanceForecast> {
+fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64, max_age: u64) -> Option<BalanceForecast> {
     if !(start..end).contains(&now) || end - start < DAY { return None; }
     points.sort_by_key(|p| p.0); // stable: the last row at a duplicate timestamp wins
     let mut run = Vec::<(u64, f64)>::new();
@@ -127,7 +192,7 @@ fn forecast_points(mut points: Vec<(u64, f64)>, now: u64, start: u64, end: u64) 
         run.push(p);
     }
     let (t, balance) = *run.last()?;
-    if now.checked_sub(t)? > MAX_AGE { return None; }
+    if now.checked_sub(t)? > max_age { return None; }
     let cutoff = t.checked_sub(DAY)?;
     if cutoff < run.first()?.0 { return None; }
     let i = run.partition_point(|p| p.0 < cutoff);
@@ -153,6 +218,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn day_labels_do_not_overlap_and_today_has_priority() {
+        let labels = [(false, 0., 30.), (true, 20., 30.), (false, 70., 30.)];
+        assert_eq!(select_day_labels(&labels), vec![1, 2]);
+    }
+
+    #[test]
     fn first_last_and_dst_day_have_proportional_widths() {
         let dates = |t| Some((2026, 3, if t < 24 * HOUR { 7 } else if t < 47 * HOUR { 8 } else { 9 }));
         let seg = day_segments_with(55 * HOUR, 43 * HOUR, 35 * HOUR, dates).unwrap();
@@ -169,7 +240,7 @@ mod tests {
     fn forecast_interpolates_over_gaps_and_stops_at_depletion() {
         let now = 3 * DAY;
         let guide = forecast_points(vec![(now - 25 * HOUR, 60.0), (now - 23 * HOUR, 55.0),
-            (now, 5.0)], now, 0, 5 * DAY).unwrap();
+            (now, 5.0)], now, 0, 5 * DAY, 450_000).unwrap();
         assert!(guide.depleted);
         assert_eq!(guide.from.1, 0.05);
         assert_eq!(guide.to.1, 0.0);
@@ -180,9 +251,9 @@ mod tests {
     fn forecast_suppressed_after_balance_increase_or_when_stale() {
         let now = 3 * DAY;
         assert!(forecast_points(vec![(now - DAY, 50.0), (now - HOUR, 40.0), (now, 60.0)],
-            now, 0, 5 * DAY).is_none());
-        assert!(forecast_points(vec![(now - 2 * DAY, 50.0), (now - MAX_AGE - 1, 40.0)],
-            now, 0, 5 * DAY).is_none());
+            now, 0, 5 * DAY, 450_000).is_none());
+        assert!(forecast_points(vec![(now - 2 * DAY, 50.0), (now - 450_001, 40.0)],
+            now, 0, 5 * DAY, 450_000).is_none());
     }
 
     #[test]
@@ -190,8 +261,8 @@ mod tests {
         let now = 1_800_000_000_000;
         let snapshot = crate::model::demo(now);
         let meters: Vec<_> = crate::model::meters(&snapshot["providers"]["codex"]["data"]).collect();
-        let weekly = balance_forecast(&snapshot, &meters[1], now).unwrap();
+        let weekly = balance_forecast(&snapshot, &meters[1], now, 5).unwrap();
         assert!((weekly.from.1 - 0.44).abs() < 1e-6 && weekly.to.1 < weekly.from.1);
-        assert!(balance_forecast(&snapshot, &meters[0], now).is_none());
+        assert!(balance_forecast(&snapshot, &meters[0], now, 5).is_none());
     }
 }

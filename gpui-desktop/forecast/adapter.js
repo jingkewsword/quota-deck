@@ -23,6 +23,6 @@ globalThis.computeForecast = (raw, mode, now) => {
     const max = Math.max(1, ...guide.map(p => Math.ceil(p[1])),
       series.rate.reduce((m, run) => run.reduce((n, p) => Math.max(n, Math.ceil(p[1])), m), 1));
     const normalized = run => run.map(([t, y]) => [(t - series.start) / win.periodMs, y / max]);
-    return [{ id: win.id, max, total, rates: series.rate.map(normalized), guide: normalized(guide) }];
+    return [{ id: win.id, reset_at: win.resetAt, max, total, rates: series.rate.map(normalized), guide: normalized(guide) }];
   });
 };

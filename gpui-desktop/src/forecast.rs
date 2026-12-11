@@ -41,6 +41,8 @@ impl Mode {
 pub struct RatePlot {
     pub id: String,
     pub max: f64,
+    pub reset_at: u64,
+    #[cfg(test)]
     pub rates: Vec<Vec<[f32; 2]>>,
     pub guide: Vec<[f32; 2]>,
     #[cfg(test)]

@@ -13,14 +13,15 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, SetLastError},
-    Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE, DwmSetWindowAttribute},
+    Foundation::{GetLastError, HWND, POINT, SetLastError},
+    Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMNCRP_DISABLED, DwmSetWindowAttribute},
     System::LibraryLoader::{GetModuleHandleA, GetProcAddress},
+    UI::Input::KeyboardAndMouse::ReleaseCapture,
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
         SW_HIDE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
         SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
-        WS_THICKFRAME,
+        WS_THICKFRAME, GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN,
     },
 };
 
@@ -86,6 +87,16 @@ fn hwnd(window: &Window) -> Option<HWND> {
     };
     Some(h.hwnd.get() as HWND)
 }
+pub(crate) fn begin_window_drag(window: &Window) -> bool {
+    let Some(h) = hwnd(window) else { return false };
+    unsafe {
+        let mut point = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut point) == 0 { return false; }
+        let packed = ((point.x as u16 as u32) | ((point.y as u16 as u32) << 16)) as isize;
+        ReleaseCapture();
+        PostMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION as usize, packed) != 0
+    }
+}
 pub(crate) fn hide_frame_border(window: &Window) {
     let Some(h) = hwnd(window) else { return };
     // Win11 color sentinel removes the DWM border without removing the
@@ -99,6 +110,13 @@ pub(crate) fn hide_frame_border(window: &Window) {
         // GPUI already gives this window a premultiplied DirectComposition
         // surface. Suppress separate native background effects, not its alpha.
         if GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP != 0 {
+            // DirectComposition supplies the transparent widget surface. DWM's
+            // non-client frame would otherwise add a rectangular desktop shell.
+            let policy = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                h, DWMWA_NCRENDERING_POLICY as u32, (&policy as *const i32).cast(),
+                std::mem::size_of_val(&policy) as u32,
+            );
             disable_legacy_widget_accent(h);
             const DWMSBT_NONE: u32 = 1;
             let _ = DwmSetWindowAttribute(
@@ -240,6 +258,16 @@ impl CardOpacity {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ChartHeight { Low, Medium, High }
+
+impl ChartHeight {
+    pub(crate) fn pixels(self) -> f32 {
+        match self { Self::Low => 28., Self::Medium => 52., Self::High => 84. }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
@@ -251,6 +279,11 @@ pub(crate) struct Preferences {
     pub(crate) card_opacity: CardOpacity,
     pub(crate) codex_daily: bool,
     pub(crate) rate_chart: bool,
+    pub(crate) show_recommended: bool,
+    pub(crate) balance_height: ChartHeight,
+    pub(crate) rate_height: ChartHeight,
+    pub(crate) refresh_minutes: u64,
+    pub(crate) order: Vec<String>,
     pub(crate) collapsed: BTreeSet<String>,
     pub(crate) hidden: BTreeSet<String>,
     pub(crate) expanded_details: BTreeSet<String>,
@@ -266,6 +299,11 @@ impl Default for Preferences {
             card_opacity: CardOpacity::default(),
             codex_daily: true,
             rate_chart: true,
+            show_recommended: true,
+            balance_height: ChartHeight::Medium,
+            rate_height: ChartHeight::Medium,
+            refresh_minutes: 5,
+            order: Vec::new(),
             collapsed: BTreeSet::new(),
             hidden: BTreeSet::new(),
             expanded_details: BTreeSet::new(),
@@ -279,7 +317,7 @@ fn preferences_file() -> Option<PathBuf> {
 }
 impl Preferences {
     pub(crate) fn load() -> Self {
-        (|| {
+        let mut preferences: Self = (|| {
             let file = std::fs::File::open(preferences_file()?).ok()?;
             let mut bytes = Vec::new();
             file.take(65537).read_to_end(&mut bytes).ok()?;
@@ -288,7 +326,14 @@ impl Preferences {
             }
             serde_json::from_slice(&bytes).ok()
         })()
-        .unwrap_or_default()
+        .unwrap_or_default();
+        if ![1, 5, 10, 30].contains(&preferences.refresh_minutes) {
+            preferences.refresh_minutes = 5;
+        }
+        let mut seen = BTreeSet::new();
+        preferences.order.retain(|id| !id.is_empty() && id.len() <= 128 && seen.insert(id.clone()));
+        preferences.order.truncate(100);
+        preferences
     }
     pub(crate) fn save(&self) -> std::io::Result<()> {
         let file = preferences_file().ok_or(std::io::ErrorKind::InvalidInput)?;
