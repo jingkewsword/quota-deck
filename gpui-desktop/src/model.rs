@@ -41,21 +41,14 @@ pub fn balance_runs(snapshot: &Value, meter: &Meter) -> Vec<Vec<(f32, f32)>> {
 }
 
 pub fn balance_chart(snapshot: &Value, meter: &Meter) -> BalanceChart {
-    let rows = snapshot["history"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let (Some(end), Some(period)) = (meter.reset_at, meter.period_ms) else {
-        return BalanceChart { runs: Vec::new(), breaks: Vec::new() };
-    };
-    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else {
-        return BalanceChart { runs: Vec::new(), breaks: Vec::new() };
-    };
-    let history = crate::history_model::series(rows, meter, true);
-    let point = |sample: crate::history_model::Sample| (
-        ((sample.time - start) as f64 / period as f64) as f32,
-        (sample.remaining / 100.) as f32,
-    );
+    balance_chart_in(snapshot, meter, crate::history_model::Span::for_meter(meter, false))
+}
+
+pub fn balance_chart_in(snapshot: &Value, meter: &Meter, span: Option<crate::history_model::Span>) -> BalanceChart {
+    let Some(span) = span else { return BalanceChart { runs: Vec::new(), breaks: Vec::new() } };
+    let rows = snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let history = crate::history_model::series_in(rows, meter, true, span);
+    let point = |sample: crate::history_model::Sample| (span.x(sample.time), (sample.remaining / 100.) as f32);
     BalanceChart {
         runs: history.runs.into_iter().map(|run| run.into_iter().map(point).collect()).collect(),
         breaks: history.breaks.into_iter().map(|gap| PlotBreak {

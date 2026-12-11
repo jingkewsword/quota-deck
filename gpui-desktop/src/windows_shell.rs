@@ -271,6 +271,8 @@ impl ChartHeight {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
+    pub(crate) daily_usage_mode: crate::rate_model::DailyUsageMode,
+    pub(crate) show_last_week: bool,
     pub(crate) topmost: bool,
     pub(crate) locked: bool,
     pub(crate) light: bool,
@@ -292,6 +294,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             topmost: true,
+            daily_usage_mode: crate::rate_model::DailyUsageMode::Off,
+            show_last_week: false,
             locked: false,
             light: false,
             chart: true,

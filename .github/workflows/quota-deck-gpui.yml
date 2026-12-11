@@ -1,7 +1,7 @@
 name: Quota Deck GPUI
 on:
   push:
-    branches: ['feat/gpui-rewrite']
+    branches: ['feat/gpui-rewrite', 'feat/gpui-usage-history']
     paths: ['gpui-desktop/**', 'rust-desktop/**', '.github/workflows/quota-deck-gpui.yml']
 
 permissions:

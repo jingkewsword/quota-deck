@@ -13,6 +13,26 @@ pub fn balance_plot(
     guide: Rgba,
     height: Pixels,
 ) -> impl IntoElement {
+    decorated_plot(series, breaks, forecast, tone, axis, guide, height, ChartDecor::default())
+}
+
+#[derive(Default)]
+pub struct ChartDecor {
+    pub bars: Vec<(f32, f32, f32)>,
+    pub history_boundaries: Vec<f32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decorated_plot(
+    series: Rc<Vec<Vec<(f32, f32)>>>,
+    breaks: Vec<PlotBreak>,
+    forecast: Option<BalanceForecast>,
+    tone: Rgba,
+    axis: Rgba,
+    guide: Rgba,
+    height: Pixels,
+    decor: ChartDecor,
+) -> impl IntoElement {
     let area = tone.alpha(0.17);
     canvas(
         |_, _, _| (),
@@ -32,6 +52,23 @@ pub fn balance_plot(
             zero.move_to(point_for((0., 0.)));
             zero.line_to(point_for((1., 0.)));
             if let Ok(path) = zero.build() { window.paint_path(path, axis); }
+            for &x in &decor.history_boundaries {
+                if x <= 0. { continue; }
+                let mut line = PathBuilder::stroke(px(1.));
+                line.move_to(point_for((x, 0.)));
+                line.line_to(point_for((x, 1.)));
+                if let Ok(path) = line.build() { window.paint_path(path, rgba(0x565b6590)); }
+            }
+            for &(from, to, value) in &decor.bars {
+                if value <= 0. || to <= from { continue; }
+                let mut fill = PathBuilder::fill();
+                fill.move_to(point_for((from, 0.)));
+                fill.line_to(point_for((from, value)));
+                fill.line_to(point_for((to, value)));
+                fill.line_to(point_for((to, 0.)));
+                fill.close();
+                if let Ok(path) = fill.build() { window.paint_path(path, rgba(0x82ca9d59)); }
+            }
             for break_ in &breaks {
                 let from = point_for(break_.from);
                 let to = point_for(break_.to);

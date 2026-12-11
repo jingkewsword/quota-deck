@@ -17,20 +17,49 @@ pub struct Break { pub from: Sample, pub to: Sample, pub kind: BreakKind }
 #[derive(Default)]
 pub struct History { pub runs: Vec<Vec<Sample>>, pub breaks: Vec<Break> }
 
+pub const WEEK: u64 = 168 * 3_600_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+    pub previous: bool,
+}
+
+impl Span {
+    pub fn for_meter(meter: &Meter, previous: bool) -> Option<Self> {
+        let reset = meter.reset_at?;
+        let period = meter.period_ms.filter(|period| *period > 0)?;
+        let current_start = reset.checked_sub(period)?;
+        if previous {
+            Some(Self { start: current_start.checked_sub(WEEK)?, end: current_start, previous })
+        } else {
+            Some(Self { start: current_start, end: reset, previous })
+        }
+    }
+
+    pub fn duration(self) -> u64 { self.end - self.start }
+    pub fn x(self, time: u64) -> f32 { ((time - self.start) as f64 / self.duration() as f64) as f32 }
+}
+
 pub fn series(rows: &[Value], meter: &Meter, codex_only: bool) -> History {
-    let (Some(end), Some(id), Some(period)) = (meter.reset_at, meter.id.as_deref(), meter.period_ms) else {
+    let Some(span) = Span::for_meter(meter, false) else { return History::default() };
+    series_in(rows, meter, codex_only, span)
+}
+
+pub fn series_in(rows: &[Value], meter: &Meter, codex_only: bool, span: Span) -> History {
+    let (Some(reset_at), Some(id), Some(period)) = (meter.reset_at, meter.id.as_deref(), meter.period_ms) else {
         return History::default();
     };
-    let Some(start) = end.checked_sub(period).filter(|_| period > 0) else { return History::default() };
-    if codex_only && period > 7 * 24 * 3_600_000 { return History::default(); }
+    if codex_only && period > WEEK { return History::default(); }
     let mut samples: Vec<_> = rows.iter().filter_map(|row| {
         if codex_only && row["provider"] != "codex" { return None; }
-        let time = row["timestampMs"].as_u64().filter(|t| (start..=end).contains(t))?;
+        let time = row["timestampMs"].as_u64().filter(|t| *t >= span.start && if span.previous { *t < span.end } else { *t <= span.end })?;
         let sample = row["data"]["windows"].as_array()?.iter().find(|w|
             w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
         let reset = match sample["resetAt"].as_u64() {
             Some(reset) => reset,
-            None if !codex_only => end,
+            None if !codex_only => reset_at,
             None => return None,
         };
         if time < reset.saturating_sub(period.saturating_add(1_000)) || time > reset.saturating_add(1_000) {

@@ -36,6 +36,8 @@ pub struct DaySegment {
     pub start: f32,
     pub end: f32,
     pub today: bool,
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,6 +121,8 @@ pub fn hour_segments(reset_at: u64, period_ms: u64, now: u64) -> Vec<DaySegment>
             start: ((cursor - start) as f64 / period_ms as f64) as f32,
             end: ((hi - start) as f64 / period_ms as f64) as f32,
             today: cursor <= now && now < hi,
+            start_ms: cursor,
+            end_ms: hi,
         });
         if hi <= cursor { return Vec::new(); }
         cursor = hi;
@@ -126,7 +130,7 @@ pub fn hour_segments(reset_at: u64, period_ms: u64, now: u64) -> Vec<DaySegment>
     if cursor == reset_at { result } else { Vec::new() }
 }
 
-fn day_segments_with(
+pub(crate) fn day_segments_with(
     reset_at: u64,
     period_ms: u64,
     now: u64,
@@ -156,7 +160,7 @@ fn day_segments_with(
         }
         let (_, month, day) = date;
         out.push(DaySegment { label: format!("{month:02}-{day:02}"), start: x(cursor), end: x(end),
-            today: cursor <= now && now < end });
+            today: cursor <= now && now < end, start_ms: cursor, end_ms: end });
         cursor = end;
     }
     (cursor == reset_at).then_some(out)

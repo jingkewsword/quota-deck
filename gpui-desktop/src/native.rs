@@ -1,9 +1,10 @@
 use crate::{
     chart_parity,
-    chart_view,
+    chart_view::{self, ChartDecor},
+    history_model::{self, Span},
     interaction_model::WindowGesture,
     model::{self, Meter},
-    rate_model,
+    rate_model::{self, DailyUsageMode},
     status_model,
     windows_shell::{self, CardOpacity, ChartHeight, TrayAction},
 };
@@ -26,6 +27,7 @@ actions!(quota_deck, [LockWidget]);
 #[derive(Clone)]
 enum QuickAction {
     Refresh, Interval(u64), Provider(String), Balance, RateGuide,
+    DailyUsage(DailyUsageMode), LastWeek,
     BalanceSize(Option<ChartHeight>), RateSize(Option<ChartHeight>), Dates, Settings, Pin, Lock, Hide, Quit,
     
 }
@@ -143,6 +145,12 @@ fn profile() -> Result<PathBuf, &'static str> {
         None => p,
     })
 }
+fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
+    span.filter(|span| span.previous).map(|span|
+        chart_parity::day_segments(span.end, span.duration(), now).into_iter().map(|day| day.start).collect()
+    ).unwrap_or_default()
+}
+
 impl Deck {
     fn reorder_providers(&mut self, dragged: &str, target: &str, known: &[String]) {
         if dragged == target { return; }
@@ -457,21 +465,23 @@ impl Deck {
         timeline
     }
 
-    fn chart(&self, m: &Meter, at: u64) -> impl IntoElement {
-        let forecast = self.show_balance_forecast
+    fn chart(&self, m: &Meter, at: u64, previous: bool) -> impl IntoElement {
+        let span = Span::for_meter(m, previous);
+        let forecast = (self.show_balance_forecast && !previous)
             .then(|| chart_parity::balance_forecast(&self.snapshot, m, at, self.shell.refresh_minutes))
             .flatten();
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
-        let data = model::balance_chart(&self.snapshot, m);
+        let data = model::balance_chart_in(&self.snapshot, m, span);
         let empty = data.runs.is_empty();
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child("余额").child("0–100%"))
-            .child(div().relative().child(self.plot_with_hover("balance", m, data.runs, data.breaks, forecast,
-                self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels()))
+            .child(div().relative().child(self.plot_with_hover("balance", m, span, data.runs, data.breaks, forecast,
+                self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels(),
+                ChartDecor { history_boundaries: history_boundaries(span, at), ..ChartDecor::default() }, vec![]))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
-                    .text_size(px(10.)).text_color(dim).child("暂无连续有效采样"))))
+                    .text_size(px(10.)).text_color(dim).child(if previous { "上周暂无记录" } else { "暂无连续有效采样" }))))
     }
 
     fn balance_plot(
@@ -481,15 +491,14 @@ impl Deck {
         chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()))
     }
     fn plot_with_hover(
-        &self, kind: &'static str, meter: &Meter, series: Vec<Vec<(f32, f32)>>,
+        &self, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
         breaks: Vec<model::PlotBreak>, forecast: Option<chart_parity::BalanceForecast>,
         tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32,
+        decor: ChartDecor, daily_labels: Vec<(f32, f32, f32, String)>,
     ) -> impl IntoElement {
         let id = format!("{kind}-plot-{}", meter.id.as_deref().unwrap_or("window"));
-        let start = meter.reset_at.zip(meter.period_ms).and_then(|(end, period)| end.checked_sub(period));
-        let period = meter.period_ms;
         let shared = Rc::new(series);
-        let has_data = !shared.is_empty();
+        let has_data = !shared.is_empty() || !daily_labels.is_empty();
         let hover_series = shared.clone();
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
         let measured = bounds.clone();
@@ -501,40 +510,95 @@ impl Deck {
                     let width = rect.size.width.as_f32();
                     if width <= 0. { return None; }
                     let x = (window.mouse_position().x - rect.left()).as_f32() / width;
-                    let (sample_x, sample_y) = chart_parity::nearest_in_runs(&hover_series, x, 2. / width)?;
-                    let time = start?.saturating_add((sample_x as f64 * period? as f64) as u64);
+                    let height = rect.size.height.as_f32();
+                    if height <= 0. { return None; }
+                    let pointer_y = (window.mouse_position().y - rect.top()).as_f32() / height;
+                    let nearest = chart_parity::nearest_in_runs(&hover_series, x, 2. / width);
+                    if nearest.is_none_or(|(_, y)| (pointer_y - (0.94 - 0.88 * y)).abs() * height > 3.) {
+                        if let Some((_, _, _, label)) = daily_labels.iter().find(|(from, to, value, _)|
+                            (*from..*to).contains(&x) && (0.94 - 0.88 * *value..=0.94).contains(&pointer_y))
+                        {
+                            return Some(label.clone());
+                        }
+                    }
+                    let (sample_x, sample_y) = nearest?;
+                    let span = span?;
+                    let time = span.start.saturating_add((sample_x as f64 * span.duration() as f64) as u64);
                     let label = chart_parity::local_reset_label(time)?;
                     Some(format!("{label} · {:.2}{unit}", sample_y as f64 * value_scale))
                 }).unwrap_or_else(|| "该位置没有连续采样".into());
                 Tooltip::new(text).build(window, cx)
             }))
-            .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height)))
+            .child(chart_view::decorated_plot(shared, breaks, forecast, tone, axis, guide, px(height), decor))
     }
-    fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>) -> impl IntoElement {
+    fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>, previous: bool) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
-        let series = match rows {
-            Some(rows) => rate_model::chart_rows(rows, meter, at, self.shell.show_recommended, false),
-            None => rate_model::chart(&self.snapshot, meter, at, self.shell.show_recommended),
-        };
-        let maximum = series.as_ref().map_or(1., |s| s.max_per_hour);
-        let (runs, guide) = match series {
-            Some(series) => {
-                let guide = series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
-                    from: (x, y), to: (1., y), depleted: false,
-                });
-                (series.runs, guide)
+        let codex = rows.is_none();
+        let rows = rows.or_else(|| self.snapshot["history"].as_array().map(Vec::as_slice)).unwrap_or_default();
+        let span = Span::for_meter(meter, previous);
+        let mode = if codex { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
+        let mut days = Vec::new();
+        let series = span.map(|span| {
+            let history = history_model::series_in(rows, meter, codex, span);
+            let mut series = rate_model::chart_runs(&history.runs, span, at, self.shell.show_recommended);
+            if mode != DailyUsageMode::Off {
+                days = rate_model::daily_usage(&history.runs, span,
+                    &chart_parity::day_segments(span.end, span.duration(), at));
+                if mode == DailyUsageMode::Rate { series.include_daily_rates(&days); }
             }
+            series
+        });
+        let maximum = series.as_ref().map_or(1., |s| s.max_per_hour);
+        let percent = mode == DailyUsageMode::Percent;
+        let ceiling = if percent { days.iter().fold(100.0_f64, |max, day| max.max(day.used.ceil())) } else { maximum };
+        let labels: Vec<_> = days.iter().map(|day| {
+            let rate = if percent { String::new() } else { format!(" · {:.2} % / h", day.rate) };
+            let value = ((if percent { day.used } else { day.rate }) / ceiling).clamp(0., 1.) as f32;
+            (day.start, day.observed_end, value, format!("{} 已记录消耗 {:.2}%{}", day.date, day.used, rate))
+        }).collect();
+        let bars = labels.iter().map(|(start, end, value, _)| (*start, *end, *value)).collect();
+        let (runs, guide) = match series {
+            Some(series) => (series.runs, series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
+                from: (x, y), to: (1., y), depleted: false,
+            })),
             None => (Vec::new(), None),
         };
         let empty = runs.is_empty();
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
-                .child("消耗").child(format!("0–{maximum:.0}% / h")))
-            .child(div().relative().child(self.plot_with_hover("rate", meter, runs, Vec::new(), guide,
-                blue, dim.alpha(0.35), rgba(0xe5bd7273), maximum, "% / h", self.shell.rate_height.pixels()))
+                .child(if percent { "消耗 · 日累计（%）" } else { "消耗" })
+                .child(format!("0–{maximum:.0}% / h")))
+            .child(div().relative().child(self.plot_with_hover("rate", meter, span, runs, Vec::new(), guide,
+                blue, dim.alpha(0.35), rgba(0xe5bd7273), maximum, "% / h", self.shell.rate_height.pixels(),
+                ChartDecor { bars, history_boundaries: history_boundaries(span, at) }, labels))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
                     .text_size(px(10.)).text_color(dim).child("需连续有效采样满 30 分钟"))))
+    }
+
+    fn previous_window(&self, meter: &Meter, at: u64) -> impl IntoElement {
+        let dim = self.muted();
+        let span = Span::for_meter(meter, true);
+        let mut block = div().flex().flex_col().gap(px(2.))
+            .child(div().text_size(px(12.)).child(format!("{} · 上周", meter.label)));
+        let Some(span) = span else {
+            return block.child(div().text_size(px(10.)).text_color(dim).child("缺少当前窗口时间，无法定位上周"));
+        };
+        if self.chart { block = block.child(self.chart(meter, at, true)); }
+        if self.shell.rate_chart { block = block.child(self.rate_chart(meter, at, None, true)); }
+        if !self.chart && !self.shell.rate_chart {
+            let rows = self.snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let history = history_model::series_in(rows, meter, true, span);
+            let days = rate_model::daily_usage(&history.runs, span, &chart_parity::day_segments(span.end, span.duration(), at));
+            let label = if days.is_empty() { "上周暂无连续有效采样".into() } else {
+                format!("已记录消耗 {:.2}%", days.iter().map(|day| day.used).sum::<f64>())
+            };
+            block = block.child(div().text_size(px(10.)).text_color(dim).child(label));
+        }
+        let start = chart_parity::local_reset_label(span.start).unwrap_or_default();
+        let end = chart_parity::local_reset_label(span.end).unwrap_or_default();
+        block.child(div().flex().justify_between().bg(rgba(0x565b6555)).px(px(3.)).text_size(px(10.))
+            .text_color(dim).child(start).child(end))
     }
     fn card(&self, title: &str) -> Div {
         self.card_frame().child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
@@ -614,6 +678,8 @@ impl Deck {
             QuickAction::Provider(id) => windows_shell::toggle(&mut self.shell.hidden, &id),
             QuickAction::Balance => self.show_balance_forecast = !self.show_balance_forecast,
             QuickAction::RateGuide => self.shell.show_recommended = !self.shell.show_recommended,
+            QuickAction::DailyUsage(mode) => self.shell.daily_usage_mode = mode,
+            QuickAction::LastWeek => self.shell.show_last_week = !self.shell.show_last_week,
             QuickAction::BalanceSize(height) => {
                 self.chart = height.is_some();
                 if let Some(height) = height { self.shell.balance_height = height; }
@@ -801,6 +867,18 @@ impl Deck {
                 cx.notify();
             })),
         );
+        let daily_mode = div().children(DailyUsageMode::ALL.into_iter().enumerate().map(|(index, (mode, label))| {
+            self.setting_button(SharedString::from(format!("daily-use-{index}")), label, self.shell.daily_usage_mode == mode)
+                .on_click(cx.listener(move |deck, _, settings, cx| {
+                    deck.shell.daily_usage_mode = mode;
+                    deck.save_shell(); settings.refresh(); cx.notify();
+                }))
+        }));
+        let last_week = div().child(self.setting_button("previous-week", "显示上周用量", self.shell.show_last_week)
+            .on_click(cx.listener(|deck, _, settings, cx| {
+                deck.shell.show_last_week = !deck.shell.show_last_week;
+                deck.save_shell(); settings.refresh(); cx.notify();
+            })));
         let consumption = div().children(sizes.into_iter().enumerate().map(|(index, (label, height))| {
             let selected = height.map_or(!self.shell.rate_chart, |h| self.shell.rate_chart && self.shell.rate_height == h);
             self.setting_button(SharedString::from(format!("rate-size-{index}")), label, selected)
@@ -852,6 +930,8 @@ impl Deck {
             .child(self.setting_row("余额预测线", balance))
             .child(self.setting_row("消耗速率", consumption))
             .child(self.setting_row("消耗推荐线", rate_guide))
+            .child(self.setting_row("Codex 每日消耗量", daily_mode))
+            .child(self.setting_row("Codex 历史视图", last_week))
             .child(self.setting_row("窗口", desktop))
     }
 }
@@ -923,6 +1003,10 @@ impl Render for Deck {
             }
             let at = now();
             for m in model::meters(&codex["data"]) {
+                if self.shell.show_last_week {
+                    cd = cd.child(self.previous_window(&m, at));
+                    continue;
+                }
                 let days = match (m.reset_at, m.period_ms) {
                     (Some(end), Some(period)) if period == 5 * 3_600_000 =>
                         chart_parity::hour_segments(end, period, at),
@@ -932,10 +1016,10 @@ impl Render for Deck {
                 };
                 cd = cd.child(self.meter_heading(&m, !days.is_empty()));
                 if self.chart {
-                    cd = cd.child(self.chart(&m, at));
+                    cd = cd.child(self.chart(&m, at, false));
                 }
                 if self.shell.rate_chart {
-                    cd = cd.child(self.rate_chart(&m, at, None));
+                    cd = cd.child(self.rate_chart(&m, at, None, false));
                 }
                 cd = cd.child(self.meter_calendar(&m, days, at, &codex["data"]["creditExpiries"]));
             }
@@ -1015,7 +1099,7 @@ impl Render for Deck {
                     }
                     if self.shell.rate_chart && item.meta["display"]["rate"] == true {
                         if let Some(history) = item.meta["id"].as_str().and_then(|id| self.extra_history.get(id)) {
-                            card = card.child(self.rate_chart(&m, now(), Some(history)));
+                            card = card.child(self.rate_chart(&m, now(), Some(history), false));
                         }
                     }
                 }
@@ -1138,6 +1222,8 @@ impl Render for Deck {
         let hidden = self.shell.hidden.clone();
         let visible = menu_providers.iter().filter(|(id, _)| !hidden.contains(id)).count();
         let daily = self.shell.codex_daily;
+        let usage_mode = self.shell.daily_usage_mode;
+        let show_last_week = self.shell.show_last_week;
         let chart = self.chart;
         let balance = self.show_balance_forecast;
         let balance_height = self.shell.balance_height;
@@ -1213,6 +1299,7 @@ impl Render for Deck {
                     .submenu("Codex", window, cx, {
                         let deck = menu_deck.clone();
                         move |menu, _, _| menu.item(menu_item(deck.clone(), QuickAction::Dates, "按天显示".into(), daily, true))
+                            .item(menu_item(deck.clone(), QuickAction::LastWeek, "显示上周用量".into(), show_last_week, true))
                     })
                     .submenu("余额趋势图", window, cx, {
                         let deck = menu_deck.clone();
@@ -1234,6 +1321,15 @@ impl Render for Deck {
                                 menu = menu.item(menu_item(deck.clone(), QuickAction::RateSize(height), label.into(), checked, true));
                             }
                             menu.separator().item(menu_item(deck.clone(), QuickAction::RateGuide, "显示推荐速率线".into(), rate_guide, true))
+                        }
+                    })
+                    .submenu("每日消耗量（Codex）", window, cx, {
+                        let deck = deck.clone();
+                        move |mut menu, _, _| {
+                            for (mode, label) in DailyUsageMode::ALL {
+                                menu = menu.item(menu_item(deck.clone(), QuickAction::DailyUsage(mode), label.into(), usage_mode == mode, true));
+                            }
+                            menu
                         }
                     })
                     .submenu("窗口", window, cx, {
