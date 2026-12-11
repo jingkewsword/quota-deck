@@ -154,9 +154,13 @@ fn aead(key: &[u8]) -> io::Result<LessSafeKey> {
 }
 
 fn history_key(profile: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
+    history_key_with_mode(profile, true)
+}
+
+fn history_key_with_mode(profile: &Path, writable: bool) -> io::Result<Zeroizing<[u8; 32]>> {
     let encrypted = profile.join("history-scope.enc");
     let history = profile.join("quota-history.jsonl");
-    let may_initialize = match fs::metadata(&history) {
+    let may_initialize = writable && match fs::metadata(&history) {
         Ok(meta) => meta.is_file() && meta.len() == 0,
         Err(e) if e.kind() == io::ErrorKind::NotFound => true,
         Err(e) => return Err(e),
@@ -201,6 +205,17 @@ fn history_key(profile: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
         out[i] = nibble(pair[0])? * 16 + nibble(pair[1])?;
     }
     Ok(out)
+}
+
+pub fn read_only(
+    profile: &Path,
+    workspace: &str,
+    member: &str,
+    now: u64,
+) -> io::Result<Vec<Value>> {
+    let scope = format::scope(&*history_key_with_mode(profile, false)?, workspace, member);
+    let mut file = File::open(profile.join("quota-history.jsonl"))?;
+    format::read_only(&mut file, &scope, now)
 }
 
 pub fn record(
@@ -250,6 +265,8 @@ mod tests {
             format::hex(&random::<8>().unwrap())
         ));
         fs::create_dir(&profile).unwrap();
+        assert!(read_only(&profile, "workspace", "member", 1).is_err());
+        assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
         let key = history_key(&profile).unwrap();
         let path = profile.join("history-scope.enc");
         let state = fs::read(profile.join("Local State")).unwrap();

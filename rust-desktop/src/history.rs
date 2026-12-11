@@ -78,14 +78,11 @@ mod format {
 
     // One bounded scan of the existing file; never compact, truncate, or rewrite
     // mixed-account history. Preserve other providers and anonymous rows on disk.
-    pub fn append(
+    fn scan(
         file: &mut File,
         scope: &str,
-        data: &Value,
         now: u64,
-        interval: u64,
-        same_account: impl FnOnce() -> bool,
-    ) -> io::Result<Vec<Value>> {
+    ) -> io::Result<(VecDeque<Value>, Option<u64>, bool)> {
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -131,6 +128,25 @@ mod format {
             }
             skip = false;
         }
+        Ok((rows, newest, incomplete_tail))
+    }
+
+    pub fn read_only(file: &mut File, scope: &str, now: u64) -> io::Result<Vec<Value>> {
+        let (rows, _, _) = scan(file, scope, now)?;
+        let mut rows: Vec<_> = rows.into();
+        rows.sort_by_key(|r| r["timestampMs"].as_u64());
+        Ok(rows)
+    }
+
+    pub fn append(
+        file: &mut File,
+        scope: &str,
+        data: &Value,
+        now: u64,
+        interval: u64,
+        same_account: impl FnOnce() -> bool,
+    ) -> io::Result<Vec<Value>> {
+        let (mut rows, newest, incomplete_tail) = scan(file, scope, now)?;
         if !same_account() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -201,6 +217,11 @@ mod format {
             file.write_all(prefix.as_bytes()).unwrap();
             assert!(append(&mut file, "expected", &data(), NOW, 60_000, || false).is_err());
             assert_eq!(fs::read(&path).unwrap(), prefix.as_bytes());
+            let mut readonly = File::open(&path).unwrap();
+            assert_eq!(read_only(&mut readonly, "expected", NOW).unwrap().len(), 1);
+            assert!(read_only(&mut readonly, "unknown", NOW).unwrap().is_empty());
+            assert_eq!(fs::read(&path).unwrap(), prefix.as_bytes());
+            drop(readonly);
             let rows = append(&mut file, "expected", &data(), NOW, 60_000, || true).unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0]["sampleIntervalMs"], 300_000);
@@ -227,4 +248,4 @@ mod format {
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::record;
+pub use windows::{read_only, record};

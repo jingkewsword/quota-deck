@@ -17,7 +17,7 @@
     preferences: normalizePreferences(saved.preferences), providers:window.QdDemo.demoQuota(),
     fetchedAt: Date.now(), nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
   }
-  let timer, pendingMove = false, samples = []
+  let timer, pendingMove = false, samples = [], historyWindows = []
   const extraResults = new Map(), extraSamples = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let extraMutation = false
@@ -132,7 +132,11 @@
   function chart() {
     const p = state.preferences
     state.charts = p.balanceChart === 'off' && p.rateChart === 'off' ? [] :
-      (state.providers.codex?.data?.windows ?? []).map(w => buildSeries(samples,w,p.predictRate && p.showRecommended && p.rateChart !== 'off')).filter(Boolean)
+      (state.providers.codex?.data?.windows ?? historyWindows).map(w => {
+        const current = state.providers.codex
+        const series = buildSeries(samples,w,!current?.error && p.predictRate && p.showRecommended && p.rateChart !== 'off')
+        return current?.error ? {...series,forecastRate:null} : series
+      }).filter(Boolean)
     state.extraCharts=Object.fromEntries(state.extraProviders.map(s=>{
       const show=s.display || {}
       const windows=state.providers[s.id]?.data?.windows || []
@@ -173,7 +177,9 @@
           const n=typeof d === 'string' ? Date.parse(d) : d
           return Number.isFinite(n) && n>0 && n<=8.64e15 ? n : null
         })
-        samples = data ? r.history.flatMap(samplesFrom) : []
+        const rows = Array.isArray(r.history) ? r.history : []
+        samples = rows.flatMap(samplesFrom)
+        historyWindows = data ? [] : (rows.at(-1)?.data?.windows ?? [])
         state.historyNotice = r.historyNotice
         chart()
         emit()
@@ -186,6 +192,7 @@
       state.fetchedAt = null
       state.historyNotice = null
       samples = []
+      historyWindows = []
     } finally {
       state.refreshing=false
       chart()

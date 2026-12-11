@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 use std::{
     fs::File,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const ORIGIN: &str = "https://chatgpt.com";
@@ -25,6 +26,46 @@ struct Auth {
     workspace: String,
     member: Option<String>,
 }
+#[derive(PartialEq, Eq)]
+struct Scope {
+    profile: PathBuf,
+    workspace: String,
+    member: String,
+}
+
+struct CachedCodex {
+    scope: Scope,
+    provider: Value,
+}
+
+static LAST_CODEX: Mutex<Option<CachedCodex>> = Mutex::new(None);
+
+fn stale_codex(
+    cache: &mut Option<CachedCodex>,
+    scope: Option<&Scope>,
+    error: &str,
+) -> Option<Value> {
+    if !scope.is_some_and(|scope| cache.as_ref().is_some_and(|last| last.scope == *scope)) {
+        *cache = None;
+        return None;
+    }
+    let mut previous = cache.as_ref()?.provider.clone();
+    previous["error"] = json!(format!("{error}；显示上次成功数据"));
+    previous["stale"] = json!(true);
+    Some(previous)
+}
+
+fn retryable_codex(error: &str) -> bool {
+    matches!(error,
+        "网络请求失败或超时" | "请求太频繁，请稍后重试" | "服务暂时不可用" |
+        "额度响应读取失败" | "响应不是有效 JSON" | "未获取到配额数据"
+    )
+}
+
+fn still_active(a: &Auth) -> bool {
+    auth().ok().is_some_and(|b| b.workspace == a.workspace && b.token == a.token && b.member == a.member)
+}
+
 pub fn clock() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,6 +125,7 @@ pub async fn fetch_with_encoding_policy(
         401 => return Err("认证失败（HTTP 401）"),
         403 => return Err("访问被拒绝（HTTP 403）"),
         429 => return Err("请求太频繁，请稍后重试"),
+        500..=599 => return Err("服务暂时不可用"),
         _ => return Err("服务返回错误"),
     }
     if identity_only
@@ -176,10 +218,7 @@ async fn codex(
             }
         }
     }
-    let valid = auth()
-        .ok()
-        .is_some_and(|b| b.workspace == a.workspace && b.token == a.token && b.member == a.member);
-    if !valid {
+    if !still_active(a) {
         return (sample(Err("Codex 登录已变更，请重新刷新")), vec![], None);
     }
     #[cfg(not(windows))]
@@ -220,15 +259,98 @@ pub async fn refresh(
     let login = auth();
     let ((codex, rows, note), glm) =
         tokio::join!(codex(client, profile, interval, &login), glm(client));
-    // The GLM request can outlast Codex; recheck login immediately before returning.
-    if let Ok(a) = login {
-        if codex["data"].is_object()
-            && !auth().ok().is_some_and(|b| {
-                b.workspace == a.workspace && b.token == a.token && b.member == a.member
-            })
-        {
-            return json!({"providers":{"codex":sample(Err("Codex 登录已变更，请重新刷新")),"glm":glm},"history":[]});
+    // The GLM request can outlast Codex. Never return or cache an answer
+    // for credentials that changed while this refresh was running.
+    let (codex, rows, note) = recover_codex(login.as_ref().ok(), profile.ok(), codex, rows, note);
+    json!({"providers":{"codex":codex,"glm":glm},"history":rows,"historyNotice":note})
+}
+
+fn recover_codex(
+    login: Option<&Auth>,
+    profile: Option<&Path>,
+    mut provider: Value,
+    rows: Vec<Value>,
+    note: Option<&'static str>,
+) -> (Value, Vec<Value>, Option<&'static str>) {
+    let mut cache = LAST_CODEX.lock().unwrap_or_else(|poison| poison.into_inner());
+    let Some(login) = login else {
+        *cache = None;
+        return (provider, Vec::new(), note);
+    };
+    if !still_active(login) {
+        *cache = None;
+        return (sample(Err("Codex 登录已变更，请重新刷新")), Vec::new(), None);
+    }
+    let scope = profile.zip(login.member.as_ref()).map(|(profile, member)| Scope {
+        profile: profile.into(), workspace: login.workspace.clone(), member: member.clone(),
+    });
+    if provider["data"].is_object() {
+        *cache = scope.map(|scope| CachedCodex { scope, provider: provider.clone() });
+        return (provider, rows, note);
+    }
+    let Some(error) = provider["error"].as_str().filter(|error| retryable_codex(error)) else {
+        *cache = None;
+        return (provider, Vec::new(), note);
+    };
+    if let Some(stale) = stale_codex(&mut cache, scope.as_ref(), error) {
+        provider = stale;
+    }
+
+    // A cold start can show scoped history, but it must not present a
+    // disk sample as a live reply. No key initialization or sample write.
+    #[cfg(windows)]
+    let rows = scope.as_ref().map_or(rows, |scope|
+        crate::history::read_only(&scope.profile, &scope.workspace, &scope.member, clock())
+            .unwrap_or_default()
+    );
+    if !still_active(login) {
+        *cache = None;
+        return (sample(Err("Codex 登录已变更，请重新刷新")), Vec::new(), None);
+    }
+    (provider, rows, note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(profile: &str, workspace: &str, member: &str) -> Scope {
+        Scope { profile: profile.into(), workspace: workspace.into(), member: member.into() }
+    }
+    fn successful(scope: Scope) -> Option<CachedCodex> {
+        Some(CachedCodex { scope, provider: json!({"data":{"windows":[]},"dataAt":123456,"error":null}) })
+    }
+
+    #[test]
+    fn stale_keeps_old_sample_time_and_does_not_change_the_cached_success() {
+        let mut cache = successful(scope("profile", "workspace", "member"));
+        let identity = scope("profile", "workspace", "member");
+        let previous = stale_codex(&mut cache, Some(&identity), "网络请求失败或超时").unwrap();
+        assert_eq!(previous["dataAt"], 123456);
+        assert_eq!(previous["stale"], true);
+        assert!(previous["error"].as_str().unwrap().contains("上次成功"));
+        assert!(cache.unwrap().provider["error"].is_null());
+    }
+
+    #[test]
+    fn stale_cache_does_not_cross_identity_or_profile_changes() {
+        for active in [
+            None,
+            Some(scope("profile", "workspace", "other")),
+            Some(scope("profile", "other", "member")),
+            Some(scope("other", "workspace", "member")),
+        ] {
+            let mut cache = successful(scope("profile", "workspace", "member"));
+            assert!(stale_codex(&mut cache, active.as_ref(), "网络请求失败或超时").is_none());
+            assert!(cache.is_none());
         }
     }
-    json!({"providers":{"codex":codex,"glm":glm},"history":rows,"historyNotice":note})
+
+    #[test]
+    fn auth_errors_do_not_reuse_old_data() {
+        assert!(retryable_codex("网络请求失败或超时"));
+        assert!(retryable_codex("请求太频繁，请稍后重试"));
+        assert!(!retryable_codex("认证失败（HTTP 401）"));
+        assert!(!retryable_codex("访问被拒绝（HTTP 403）"));
+    }
 }
