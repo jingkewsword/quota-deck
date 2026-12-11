@@ -121,6 +121,15 @@ pub fn balance_plot(
                     let origin = estimated.unwrap_or(*first);
                     let a = point_for((origin.0, 0.));
                     let b = point_for(origin);
+                    if estimated.is_some() && origin.0 > 0. {
+                        let mut initial_balance = PathBuilder::fill();
+                        initial_balance.move_to(point_for((0., 0.)));
+                        initial_balance.line_to(point_for((0., 1.)));
+                        initial_balance.line_to(b);
+                        initial_balance.line_to(a);
+                        initial_balance.close();
+                        if let Ok(path) = initial_balance.build() { window.paint_path(path, area); }
+                    }
                     let mut start = PathBuilder::stroke(px(1.6));
                     start.move_to(a); start.line_to(b);
                     if let Ok(path) = start.build() { window.paint_path(path, tone); }
