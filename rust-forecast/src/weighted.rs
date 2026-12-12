@@ -10,7 +10,11 @@ const COUNT: usize = (DAY / SLOT) as usize;
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WeightedOptions {
-    pub enabled: bool,
+    pub credit_deadline: bool,
+    pub deadline_minutes: u16,
+    pub gap_factor: f64,
+    pub rate_radius: u16,
+    pub forecast_hours: Option<u16>,
     pub history_days: u8,
     pub sigma_minutes: u16,
     pub half_life_days: f64,
@@ -19,7 +23,11 @@ pub struct WeightedOptions {
 impl Default for WeightedOptions {
     fn default() -> Self {
         Self {
-            enabled: false,
+            credit_deadline: true,
+            deadline_minutes: 60,
+            gap_factor: 1.5,
+            rate_radius: 30,
+            forecast_hours: None,
             history_days: 14,
             sigma_minutes: 90,
             half_life_days: 3.,
@@ -38,19 +46,51 @@ impl DailyProfile {
     }
 }
 
-pub(super) fn fit<T: TimeZone>(
+pub(super) struct Slots {
+    used: [f64; COUNT],
+    hours: [f64; COUNT],
+    pub observed: i64,
+    pub dates: std::collections::BTreeSet<i32>,
+}
+impl Slots {
+    fn new() -> Self {
+        Self {
+            used: [0.; COUNT],
+            hours: [0.; COUNT],
+            observed: 0,
+            dates: Default::default(),
+        }
+    }
+    fn add(&mut self, i: usize, used: f64, duration: f64, ms: i64, day: i32) {
+        self.used[i] += used;
+        self.hours[i] += duration;
+        self.observed += ms;
+        self.dates.insert(day);
+    }
+    pub fn mean(&self) -> f64 {
+        self.used.iter().sum::<f64>() / self.hours.iter().sum::<f64>().max(1e-12)
+    }
+}
+pub(super) struct Distribution {
+    pub all: Slots,
+    pub groups: [Slots; 2],
+    pub recent_rate: Option<f64>,
+}
+
+pub(super) fn collect<T: TimeZone>(
     tz: &T,
     rows: &[Sample<'_>],
     win: Window<'_>,
     now: i64,
     opts: WeightedOptions,
-) -> Option<DailyProfile> {
+    adaptive: bool,
+) -> Option<Distribution> {
     let matching = || {
         rows.iter()
             .filter(|r| r.window.id == win.id && r.window.period == win.period && r.t <= now)
     };
     let latest = matching().next_back()?.t;
-    if latest - matching().next()?.t < DAY {
+    if !adaptive && latest - matching().next()?.t < DAY {
         return None;
     }
     let cutoff = latest - i64::from(opts.history_days.clamp(1, 28)) * DAY;
@@ -58,8 +98,10 @@ pub(super) fn fit<T: TimeZone>(
     if !half_life.is_finite() {
         return None;
     }
-    let mut used = [0.; COUNT];
-    let mut hours = [0.; COUNT];
+    let mut all = Slots::new();
+    let mut groups = [Slots::new(), Slots::new()];
+    let (mut recent, mut elapsed) = (0., 0);
+    let gap = opts.gap_factor.clamp(1., 5.);
     let mut iter = matching();
     let mut prev = iter.next()?;
     for current in iter {
@@ -68,7 +110,8 @@ pub(super) fn fit<T: TimeZone>(
         let dt = current.t - prior.t;
         if current.t <= cutoff
             || dt <= 0
-            || dt > current.interval * 3 / 2
+            || dt as f64 > current.interval as f64 * gap
+            || (adaptive && (prior.capped || current.capped || prior.remaining <= 0.))
             || current.remaining > prior.remaining
             || current.window.reset.abs_diff(prior.window.reset) > 1000
         {
@@ -81,17 +124,53 @@ pub(super) fn fit<T: TimeZone>(
             let local = local_hour(tz, mid / HOUR as f64).rem_euclid(24.);
             let i = (local * 12.) as usize % COUNT;
             let weighted = (end - t) as f64 * ((mid - latest as f64) / half_life).exp2();
-            used[i] += (prior.remaining - current.remaining) * weighted / dt as f64;
-            hours[i] += weighted / HOUR as f64;
+            let delta = (prior.remaining - current.remaining) / dt as f64;
+            let day = if adaptive {
+                super::ord(super::date(tz, mid)?)
+            } else {
+                0
+            };
+            let duration = weighted / HOUR as f64;
+            all.add(i, delta * weighted, duration, end - t, day);
+            if adaptive {
+                groups[super::weekend(day) as usize].add(
+                    i,
+                    delta * weighted,
+                    duration,
+                    end - t,
+                    day,
+                );
+                let ms = (end - t.max(now - HOUR)).max(0);
+                recent += delta * ms as f64;
+                elapsed += ms;
+            }
             t = end;
         }
     }
-    let total: f64 = used.iter().sum();
-    if total <= 0. {
-        return None;
-    }
-    let mean = total / hours.iter().sum::<f64>();
-    let sigma = f64::from(opts.sigma_minutes.clamp(5, 360));
+    Some(Distribution {
+        all,
+        groups,
+        recent_rate: (elapsed >= HOUR / 2).then(|| recent * HOUR as f64 / elapsed as f64),
+    })
+}
+
+pub(super) fn fit<T: TimeZone>(
+    tz: &T,
+    rows: &[Sample<'_>],
+    win: Window<'_>,
+    now: i64,
+    opts: WeightedOptions,
+) -> Option<DailyProfile> {
+    let data = collect(tz, rows, win, now, opts, false)?;
+    // v0.3.0 counts actual observation time, not the span across offline gaps.
+    (data.all.observed >= DAY && data.all.mean() > 0.)
+        .then(|| smooth(&data.all, opts.sigma_minutes.into()))
+}
+
+pub(super) fn smooth(data: &Slots, sigma: f64) -> DailyProfile {
+    let Slots { used, hours, .. } = data;
+    let mean = data.mean();
+    let sigma = sigma.clamp(5., 360.);
     let kernel: [f64; COUNT] = std::array::from_fn(|i| {
         let distance = i.min(COUNT - i) as f64 * 5.;
         (-0.5 * (distance / sigma).powi(2)).exp()
@@ -110,7 +189,7 @@ pub(super) fn fit<T: TimeZone>(
             mean
         };
     }
-    Some(DailyProfile(profile))
+    DailyProfile(profile)
 }
 
 #[cfg(test)]
@@ -146,7 +225,17 @@ mod tests {
             half_life_days: 1.,
             ..Default::default()
         };
-        let profile = fit(&Utc, &rows, win, DAY + HOUR, opts).unwrap();
+        assert!(fit(&Utc, &rows, win, DAY + HOUR, opts).is_none());
+        let continuous: Vec<_> = (0..=24)
+            .map(|i| sample(i * HOUR, 100. - i as f64))
+            .collect();
+        assert!(fit(&Utc, &continuous, win, DAY, opts).is_some());
+        let profile = smooth(
+            &collect(&Utc, &rows, win, DAY + HOUR, opts, false)
+                .unwrap()
+                .all,
+            90.,
+        );
         assert!((profile.at(0.5) - 7. / 3.).abs() < 1e-6);
         assert!(profile.at(12.5) < 0.001);
         assert!((profile.at(23.99999) - profile.at(0.00001)).abs() < 0.001);

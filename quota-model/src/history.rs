@@ -89,6 +89,15 @@ pub fn series_in(rows: &[Value], meter: &Meter, codex_only: bool, span: Span) ->
 }
 
 pub fn analyze(input: &crate::observation::Observations, meter: &Meter, span: Span) -> History {
+    analyze_with_gap(input, meter, span, 1.5)
+}
+
+pub fn analyze_with_gap(
+    input: &crate::observation::Observations,
+    meter: &Meter,
+    span: Span,
+    gap_factor: f64,
+) -> History {
     let (Some(id), Some(period), Some(_)) = (meter.id.as_deref(), meter.period_ms, meter.reset_at)
     else {
         return History::default();
@@ -106,14 +115,14 @@ pub fn analyze(input: &crate::observation::Observations, meter: &Meter, span: Sp
     for (time, remaining, reset, interval) in samples {
         let continuous = previous.is_some_and(|(old_time, old_remaining, old_reset)| {
             time > old_time
-                && time - old_time <= interval.saturating_add(interval / 2)
+                && time - old_time <= (interval as f64 * gap_factor.clamp(1., 5.)) as u64
                 && reset.abs_diff(old_reset) <= 1_000
                 && remaining <= old_remaining
         });
         if !continuous {
             if let Some((old_time, old_remaining, old_reset)) = previous {
                 if time > old_time {
-                    let gap = time - old_time > interval.saturating_add(interval / 2);
+                    let gap = time - old_time > (interval as f64 * gap_factor.clamp(1., 5.)) as u64;
                     let kind = if reset.abs_diff(old_reset) <= 1_000
                         && gap
                         && remaining <= old_remaining

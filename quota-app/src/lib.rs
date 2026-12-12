@@ -18,7 +18,7 @@ use quota_model::{
     rate::{self, DailyUsage},
 };
 use serde_json::Value;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 pub type Rates = Vec<Vec<(u64, f64)>>;
 
@@ -38,22 +38,23 @@ pub struct Facts {
     pub daily: Vec<DailyUsage>,
     pub capabilities: Capabilities,
     pub backfill: Option<(f32, f32)>,
-    rates: Mutex<Option<(u16, Arc<Rates>)>>,
+    rates: Mutex<Option<((u16, u16), Arc<Rates>)>>,
 }
 
 impl Facts {
-    fn rates(&self, smooth: u16) -> Arc<Rates> {
+    fn rates(&self, smooth: u16, radius: u16) -> Arc<Rates> {
         let mut cache = self.rates.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((key, rates)) = cache.as_ref() {
-            if *key == smooth {
+            if *key == (smooth, radius) {
                 return rates.clone();
             }
         }
-        let rates = Arc::new(rate::measured_rates_with_smoothing(
+        let rates = Arc::new(rate::measured_rates_tuned(
             &self.history.runs,
             smooth,
+            radius,
         ));
-        *cache = Some((smooth, rates.clone()));
+        *cache = Some(((smooth, radius), rates.clone()));
         rates
     }
 }
@@ -66,12 +67,14 @@ pub struct Analysis {
     pub recommended: Option<(f64, u64)>,
 }
 
+type SpanCache = Mutex<Option<(u8, Arc<Vec<Arc<Facts>>>)>>;
+
 pub struct Dataset {
     source: Source,
     provider: LiveQuota,
     meters: Vec<Meter>,
     input: Observations,
-    spans: [OnceLock<Vec<Arc<Facts>>>; 2],
+    spans: [SpanCache; 2],
 }
 
 impl Dataset {
@@ -117,8 +120,17 @@ impl Dataset {
         }
     }
 
-    fn facts(&self, previous: bool) -> &[Arc<Facts>] {
-        self.spans[usize::from(previous)].get_or_init(|| {
+    fn facts(&self, previous: bool, gap: f64) -> Arc<Vec<Arc<Facts>>> {
+        let key = (gap.clamp(1., 5.) * 10.).round() as u8;
+        let mut cache = self.spans[usize::from(previous)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some((k, data)) = &*cache {
+            if *k == key {
+                return data.clone();
+            }
+        }
+        let data = Arc::new({
             self.meters
                 .iter()
                 .filter_map(|meter| {
@@ -127,7 +139,8 @@ impl Dataset {
                         return None;
                     }
                     let span = Span::for_meter(meter, previous)?;
-                    let history = history::analyze(&self.input, meter, span);
+                    let history =
+                        history::analyze_with_gap(&self.input, meter, span, f64::from(key) / 10.);
                     let daily = if caps.daily {
                         // The "today" marker changes with the clock and belongs to the host.
                         let days = day_segments_with(span.end, span.duration(), span.start, |t| {
@@ -155,12 +168,14 @@ impl Dataset {
                         rates: Mutex::default(),
                     }))
                 })
-                .collect()
-        })
+                .collect::<Vec<_>>()
+        });
+        *cache = Some((key, data.clone()));
+        data
     }
 
     pub fn analyze(&self, at: u64, options: Options) -> Vec<Analysis> {
-        let facts = self.facts(options.previous);
+        let facts = self.facts(options.previous, options.weighted.gap_factor);
         let interval = options.interval_minutes.clamp(1, 60);
         let live = !options.previous
             && !self.provider.stale
@@ -191,7 +206,13 @@ impl Dataset {
             .map(|f| {
                 let caps = f.capabilities;
                 let green = if live && caps.balance_forecast {
-                    balance::forecast_from(&self.input, &f.meter, at, interval)
+                    balance::forecast_tuned(
+                        &self.input,
+                        &f.meter,
+                        at,
+                        interval,
+                        options.weighted.forecast_hours,
+                    )
                 } else {
                     None
                 };
@@ -216,7 +237,7 @@ impl Dataset {
                 };
                 Analysis {
                     facts: f.clone(),
-                    rates: f.rates(options.smooth_minutes),
+                    rates: f.rates(options.smooth_minutes, options.weighted.rate_radius),
                     green,
                     gold,
                     recommended,
