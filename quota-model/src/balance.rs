@@ -13,6 +13,7 @@ pub struct BalanceForecast {
     pub to: (f32, f32),
     pub depleted: bool,
     pub preliminary: bool,
+    pub lookback_ms: u64,
     /// Percentage points per hour, before mapping to screen coordinates.
     pub rate_per_hour: f64,
 }
@@ -300,6 +301,7 @@ fn forecast_points(
         from: (x0 as f32, (balance / 100.0) as f32),
         to: ((x0 + horizon / span) as f32, (y1 / 100.0) as f32),
         depleted,
+        lookback_ms: lookback,
         rate_per_hour: rate_per_ms * HOUR as f64,
         preliminary: period == WEEK && lookback < DAY,
     })
@@ -334,6 +336,7 @@ mod tests {
             to: (1., 0.25),
             depleted: false,
             preliminary: false,
+            lookback_ms: DAY,
             rate_per_hour: 0.,
         };
         assert_eq!(balance_depletion_time(forecast, 0, DAY), None);
