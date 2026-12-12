@@ -1,0 +1,104 @@
+name: Quota Deck GPUI
+on:
+  push:
+    branches: [main, 'integration/rust-gpui']
+    paths:
+      - 'gpui-desktop/**'
+      - 'rust-core/**'
+      - 'quota-model/**'
+      - 'rust-forecast/**'
+      - 'assets/icon.ico'
+      - 'assets/icon.png'
+      - 'LICENSE'
+      - '.github/workflows/quota-deck-gpui.yml'
+  pull_request:
+    branches: [main, 'integration/rust-gpui', 'split/rust-core']
+    paths:
+      - 'gpui-desktop/**'
+      - 'rust-core/**'
+      - 'quota-model/**'
+      - 'rust-forecast/**'
+      - 'assets/icon.ico'
+      - 'assets/icon.png'
+      - 'LICENSE'
+      - '.github/workflows/quota-deck-gpui.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: gpui-desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify the Windows build has no WebView, Tauri framework or QuickJS
+        shell: pwsh
+        run: |
+          $deps = cargo tree --locked --target x86_64-pc-windows-msvc -e normal,build
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Windows dependency tree' }
+          if ($deps -match '\b(?:tauri|tauri-build|wry|webview2-com|rquickjs(?:-core|-sys)?)\s+v') {
+            throw 'Unexpected Tauri/WebView/QuickJS dependency in the GPUI build'
+          }
+      - name: Test the standalone Rust predictor
+        run: cargo test --locked --manifest-path ../rust-forecast/Cargo.toml
+      - name: Test the standalone measured quota model
+        run: cargo test --locked --manifest-path ../quota-model/Cargo.toml
+      - name: Test GPUI models and settings
+        run: cargo test --locked
+      - name: Test shared Rust backend
+        run: cargo test --locked --manifest-path ../rust-core/Cargo.toml --features providers
+      - name: Build native Windows x64 executable
+        run: cargo build --locked --release
+      - name: Verify the executable contains the Windows icon and license
+        shell: pwsh
+        run: |
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class QuotaDeckResources {
+              [DllImport("kernel32.dll", EntryPoint = "LoadLibraryExW", ExactSpelling = true, CharSet = CharSet.Unicode)]
+              public static extern IntPtr LoadLibraryEx(string path, IntPtr file, uint flags);
+              [DllImport("kernel32.dll", EntryPoint = "FindResourceW", ExactSpelling = true)]
+              public static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+              [DllImport("kernel32.dll")]
+              public static extern bool FreeLibrary(IntPtr module);
+          }
+          '@
+          $exe = (Resolve-Path 'target/release/quota-deck-gpui.exe').Path
+          # Load only as a resource file; do not initialize the app.
+          $module = [QuotaDeckResources]::LoadLibraryEx($exe, [IntPtr]::Zero, 2)
+          if ($module -eq [IntPtr]::Zero) { throw 'Cannot load executable resources' }
+          try {
+            $icon = [QuotaDeckResources]::FindResource($module, [IntPtr]1, [IntPtr]14)
+            if ($icon -eq [IntPtr]::Zero) { throw 'EXE has no embedded Quota Deck icon group' }
+            $license = [QuotaDeckResources]::FindResource($module, [IntPtr]2, [IntPtr]10)
+            if ($license -eq [IntPtr]::Zero) { throw 'EXE has no embedded license' }
+          } finally {
+            [void][QuotaDeckResources]::FreeLibrary($module)
+          }
+      - name: Open native window with synthetic data
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path 'target/release/quota-deck-gpui.exe'
+          $scratch = Join-Path $env:RUNNER_TEMP ('qd-gpui-smoke-' + [guid]::NewGuid())
+          $env:APPDATA = Join-Path $scratch 'roaming'
+          $env:CODEX_HOME = $scratch
+          $env:QUOTA_DECK_USER_DATA_DIR = $scratch
+          Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
+          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(25000)) { Stop-Process -Id $p.Id -Force; throw 'GPUI window smoke timed out' }
+          if ($p.ExitCode -ne 0) { throw "GPUI smoke failed: $($p.ExitCode)" }
+          if (Test-Path $scratch) { throw 'Demo unexpectedly wrote to the profile' }
+      - name: Upload the single portable executable
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: quota-deck-gpui-win-x64
+          path: gpui-desktop/target/release/quota-deck-gpui.exe
+          if-no-files-found: error

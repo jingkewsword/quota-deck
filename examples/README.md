@@ -1,5 +1,7 @@
 # 添加自定义额度来源
 
+本页的菜单、环境变量、密钥存储和视图覆盖说明适用于 Electron。Windows GPUI 预览版可读取已有 JSON，需在[设置中独立核对目标并授权](../gpui-desktop/README.md#连接账号)。
+
 ## 使用 JSON 配置额外来源
 
 无需编程即可添加符合条件的来源；现有 GLM 和 Codex 卡片照常运行。参考 [JSON Schema](extra-provider.schema.json)、[GLM 配置](glm-json.json)与[完全虚构的响应](glm-response.fixture.json)。Schema 供编辑器提示，应用还会检查唯一窗口、单位兼容、地址安全等跨字段条件；以应用校验结果为准。
