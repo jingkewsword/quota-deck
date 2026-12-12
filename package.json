@@ -1,6 +1,6 @@
 {
   "name": "quota-deck",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "private": true,
   "description": "Transparent always-on-top desktop widget for GLM Coding Plan and OpenAI Codex quota",
   "license": "MIT",

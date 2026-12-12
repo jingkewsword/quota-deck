@@ -1,12 +1,11 @@
 'use strict'
 
 const fs = require('node:fs')
-const { localHour, rateAtHour } = require('./quota-format.js')
 const HOUR_MS = 3600000
 const WEEK_MS = 168 * HOUR_MS
 const HISTORY_MS = 4 * WEEK_MS
 const MAX_INTERVAL_MS = HOUR_MS
-const BIN_MS = HOUR_MS / 4
+const { normalizeTuning } = require('./preferences.cjs')
 // 样本只保留两个固定 ID 和五个数值；256 字节为每条对象及数组槽位的保守预算。
 const SAMPLE_BUDGET_BYTES = 256
 const MAX_RETAINED_SAMPLE_BYTES = 32 * 1024 * 1024
@@ -115,8 +114,8 @@ async function loadSamples(file, since, until = Date.now(), scope) {
 }
 
 // 在连续段内按时间插值，窗口右端使用已知的最新采样。
-function hourlyRates(run) {
-  const halfHour = HOUR_MS / 2
+function hourlyRates(run, tuning) {
+  const radius = tuning.rateRadius * 60000
   if (run.length < 2) return []
   // 两端的查询时间各自递增，沿采样向前移动即可。
   const interpolate = () => {
@@ -132,161 +131,113 @@ function hourlyRates(run) {
   const valueTo = interpolate()
   const rates = []
   for (const [time] of run) {
-    const from = time - halfHour
+    const from = time - radius
     if (from < run[0][0]) continue
-    const to = Math.min(time + halfHour, run.at(-1)[0])
+    const to = Math.min(time + radius, run.at(-1)[0])
     rates.push([time, (valueFrom(from) - valueTo(to)) * HOUR_MS / (to - from)])
   }
-  // 20 分钟居中时间加权平滑，边缘只使用已有的速率。
-  let firstSegment = 1
-  return rates.map(([time, value]) => {
-    const from = Math.max(time - 10 * 60000, rates[0][0])
-    const to = Math.min(time + 10 * 60000, rates.at(-1)[0])
-    if (from === to) return [time, value]
+  // 累计梯形面积，两个窗口端点只向前走，平滑耗时不随窗口宽度增长。
+  const halfWidth = tuning.smoothMinutes * 30000
+  if (!halfWidth || rates.length < 2) return rates
+  const areaUntil = () => {
+    let i = 1
     let area = 0
-    while (rates[firstSegment][0] <= from) firstSegment++
-    for (let i = firstSegment; i < rates.length && rates[i - 1][0] < to; i++) {
+    return time => {
+      while (i < rates.length - 1 && rates[i][0] < time) {
+        const [t0, v0] = rates[i - 1]
+        const [t1, v1] = rates[i++]
+        area += (v0 + v1) * (t1 - t0) / 2
+      }
       const [t0, v0] = rates[i - 1]
       const [t1, v1] = rates[i]
-      const a = Math.max(t0, from)
-      const b = Math.min(t1, to)
-      const va = v0 + (v1 - v0) * (a - t0) / (t1 - t0)
-      const vb = v0 + (v1 - v0) * (b - t0) / (t1 - t0)
-      area += (va + vb) * (b - a) / 2
+      const value = v0 + (v1 - v0) * (time - t0) / (t1 - t0)
+      return area + (v0 + value) * (time - t0) / 2
     }
-    return [time, area / (to - from)]
+  }
+  const leftArea = areaUntil()
+  const rightArea = areaUntil()
+  return rates.map(([time]) => {
+    const from = Math.max(time - halfWidth, rates[0][0])
+    const to = Math.min(time + halfWidth, rates.at(-1)[0])
+    return [time, Math.max(0, rightArea(to) - leftArea(from)) / (to - from)]
   })
 }
-function forecastRate(run) {
-  if (!run || run.length < 2) return null
+
+function balanceForecast(run, tuning) {
+  if (run.length < 2) return { forecastRate: null, forecastDurationMs: 0 }
   const [lastTime, lastBalance] = run.at(-1)
-  const from = lastTime - 24 * HOUR_MS
-  if (from < run[0][0]) return null
+  const from = Math.max(run[0][0], lastTime - tuning.forecastHours * HOUR_MS)
+  const durationMs = lastTime - from
   let i = 1
   while (run[i][0] < from) i++
   const [t0, x0] = run[i - 1]
   const [t1, x1] = run[i]
   const beginning = x0 + (x1 - x0) * (from - t0) / (t1 - t0)
-  return Math.max(0, (beginning - lastBalance) / 24)
+  return { forecastRate: Math.max(0, beginning - lastBalance) * HOUR_MS / durationMs, forecastDurationMs: durationMs }
 }
-// 分桶保留绝对时间以验证跨日周期；日内相位按每个时刻的本地时间计算。
-function consumptionHours(samples, win) {
-  const bins = new Map()
+// 按本地时刻汇总到 5 分钟格。消耗量和观测时长用同一衰减权重，
+// 让长短不一的采样间隔按实际覆盖时间参与平均。
+function consumptionProfile(samples, win, tuning) {
+  const matches = p => p.id === win.id && p.periodMs === win.periodMs &&
+    inSampleWindow(p.t, p.resetAt, p.periodMs)
+  const latest = samples.findLast(matches)
+  const dayMs = 24 * HOUR_MS
+  if (!latest || latest.t - samples.find(matches).t < dayMs) return null
+
+  const cutoff = latest.t - tuning.historyDays * dayMs
+  const slotMs = 5 * 60000
+  const count = dayMs / slotMs
+  const used = new Float64Array(count)
+  const hours = new Float64Array(count)
   let previous
+  let observedMs = 0
   for (const sample of samples) {
     if (sample.id !== win.id || sample.periodMs !== win.periodMs) continue
-    if (!inSampleWindow(sample.t, sample.resetAt, sample.periodMs)) {
-      previous = undefined
-      continue
-    }
     const prior = previous
-    previous = sample
-    if (!prior) continue
+    previous = matches(sample) ? sample : undefined
+    if (!previous || !prior || sample.t <= cutoff) continue
     const dt = sample.t - prior.t
-    if (!Number.isSafeInteger(sample.t) || !Number.isSafeInteger(prior.t) ||
-        !Number.isSafeInteger(sample.interval) || sample.interval <= 0 ||
-        sample.interval > MAX_INTERVAL_MS || dt <= 0 || dt > sample.interval * 1.5 || sample.x > prior.x ||
-        Math.abs(sample.resetAt - prior.resetAt) > 1000) continue
-    for (let t = prior.t; t < sample.t;) {
-      const index = Math.floor(t / BIN_MS)
-      const end = Math.min(sample.t, (index + 1) * BIN_MS)
-      const bin = bins.get(index) || { h: (index + 0.5) / 4, durationMs: 0, used: 0 }
-      bin.durationMs += end - t
-      bin.used += (prior.x - sample.x) * (end - t) / dt
-      bins.set(index, bin)
+    if (!Number.isSafeInteger(sample.interval) || sample.interval <= 0 ||
+        sample.interval > MAX_INTERVAL_MS || dt <= 0 || dt > sample.interval * tuning.gapFactor ||
+        sample.x > prior.x || Math.abs(sample.resetAt - prior.resetAt) > WINDOW_TOLERANCE_MS) continue
+    const from = Math.max(prior.t, cutoff)
+    observedMs += sample.t - from
+    for (let t = from; t < sample.t;) {
+      const end = Math.min(sample.t, (Math.floor(t / slotMs) + 1) * slotMs)
+      const mid = (t + end) / 2
+      const clock = new Date(mid)
+      const slot = clock.getHours() * 12 + Math.floor(clock.getMinutes() / 5)
+      const weight = 2 ** ((mid - latest.t) / (dayMs * tuning.halfLifeDays))
+      const duration = (end - t) * weight
+      used[slot] += (prior.x - sample.x) * duration / dt
+      hours[slot] += duration / HOUR_MS
       t = end
     }
   }
-  return [...bins.values()].sort((a, b) => a.h - b.h)
-}
 
-function dailyFit(bins) {
-  const durations = Array(24).fill(0)
-  const used = Array(24).fill(0)
-  for (const bin of bins) {
-    const slot = ((Math.floor(localHour(bin.h)) % 24) + 24) % 24
-    durations[slot] += bin.durationMs
-    used[slot] += bin.used
-  }
-  const coverage = durations.reduce((a, b) => a + b, 0)
-  if (coverage < 24 * HOUR_MS) return null
-  const mean = used.reduce((a, b) => a + b, 0) * HOUR_MS / coverage
-  if (!mean) return null
-  const rates = used.map((v, h) => durations[h] ? v * HOUR_MS / durations[h] : mean)
-  const terms = []
-  for (let k = 1; k <= 3; k++) {
-    let cos = 0
-    let sin = 0
-    for (let h = 0; h < 24; h++) {
-      const phase = 2 * Math.PI * k * (h + 0.5) / 24
-      cos += rates[h] * Math.cos(phase)
-      sin += rates[h] * Math.sin(phase)
+  const total = used.reduce((sum, value) => sum + value, 0)
+  // 离线时段和重置边界不计入有效观测。沿用旧版至少 24 小时实测的门槛。
+  if (observedMs < dayMs || !(total > 0)) return null
+  const mean = total / hours.reduce((sum, value) => sum + value, 0)
+  // 环形距离使午夜两侧相邻。附近没有观测的时段回退到全局均值。
+  const kernel = Array.from({ length: count }, (_, i) => {
+    const distance = Math.min(i, count - i) * 5
+    return Math.exp(-0.5 * (distance / tuning.sigmaMinutes) ** 2)
+  })
+  return Array.from({ length: count }, (_, i) => {
+    let amount = 0
+    let duration = 0
+    for (let j = 0; j < count; j++) {
+      const weight = kernel[Math.abs(i - j)]
+      amount += used[j] * weight
+      duration += hours[j] * weight
     }
-    const weight = (1 - k / 4) / 12
-    terms.push({ period: 24 / k, cos: cos * weight, sin: sin * weight })
-  }
-  return { base: rates.reduce((a, b) => a + b, 0) / 24, terms }
+    return duration > 1e-8 ? amount / duration : mean
+  })
 }
 
-function residuals(bins, profile) {
-  return bins.map(({ h, durationMs, used }) => ({
-    h, durationMs, hours: durationMs / HOUR_MS,
-    residual: used * HOUR_MS / durationMs - rateAtHour(profile, h)
-  }))
-}
-
-// 对不等覆盖率的小时做加权正弦、余弦最小二乘。
-function fitPeriod(rows, period) {
-  let cc = 0, ss = 0, cs = 0, yc = 0, ys = 0
-  for (const { h, hours, residual } of rows) {
-    const angle = 2 * Math.PI * (h % period) / period
-    const c = Math.cos(angle), s = Math.sin(angle)
-    cc += hours * c * c
-    ss += hours * s * s
-    cs += hours * c * s
-    yc += hours * residual * c
-    ys += hours * residual * s
-  }
-  const det = cc * ss - cs * cs
-  if (det <= 1e-9) return null
-  return { period, cos: (ss * yc - cs * ys) / det, sin: (cc * ys - cs * yc) / det }
-}
-
-function consumptionProfile(samples, win) {
-  const bins = consumptionHours(samples, win)
-  const profile = dailyFit(bins)
-  if (!profile) return null
-  const start = bins[0].h
-  const split = start + (bins.at(-1).h + 0.25 - start) * 2 / 3
-  const training = bins.filter(b => b.h < split)
-  const baseline = dailyFit(training)
-  if (!baseline) return profile
-  const train = residuals(training, baseline)
-  const valid = residuals(bins.filter(b => b.h >= split), baseline)
-  const trainMs = train.reduce((sum, b) => sum + b.durationMs, 0)
-  const validMs = valid.reduce((sum, b) => sum + b.durationMs, 0)
-  const baselineError = valid.reduce((sum, b) => sum + b.hours * b.residual ** 2, 0)
-  let bestError = baselineError * 0.9
-  let bestPeriod
-  for (let period = 30; period <= 168 && period * 2 * HOUR_MS <= trainMs && period * HOUR_MS <= validMs; period += 6) {
-    const term = fitPeriod(train, period)
-    if (!term) continue
-    const candidate = { base: 0, terms: [term] }
-    const error = valid.reduce((sum, b) =>
-      sum + b.hours * (b.residual - rateAtHour(candidate, b.h)) ** 2, 0)
-    if (error < bestError) {
-      bestError = error
-      bestPeriod = period
-    }
-  }
-  if (bestPeriod) {
-    const term = fitPeriod(residuals(bins, profile), bestPeriod)
-    if (term) profile.terms.push(term)
-  }
-  return profile
-}
-
-function buildSeries(samples, win, predictRate = false, lastWeek = false) {
+function buildSeries(samples, win, predictRate = false, lastWeek = false, options) {
+  const tuning = normalizeTuning(options)
   // Missing boundaries must not be coerced to epoch zero in the historical view.
   if (lastWeek && (!Number.isFinite(win.resetAt) || !(win.resetAt > 0) ||
       !Number.isFinite(win.periodMs) || !(win.periodMs > 0))) {
@@ -308,12 +259,12 @@ function buildSeries(samples, win, predictRate = false, lastWeek = false) {
     // A previous-week chart spans multiple real quota windows (e.g. five-hour quotas).
     // A lower balance at the first observation in a new window is not an observed delta.
     const sameWindow = previous && Math.abs(p.resetAt - previous.resetAt) <= WINDOW_TOLERANCE_MS
-    const valid = sameWindow && dt > 0 && dt <= 1.5 * p.interval && p.x <= previous.x
+    const valid = sameWindow && dt > 0 && dt <= tuning.gapFactor * p.interval && p.x <= previous.x
     if (!valid) {
       balance.push([])
-      if (sameWindow && dt > 1.5 * p.interval && p.x <= previous.x) {
+      if (sameWindow && dt > tuning.gapFactor * p.interval && p.x <= previous.x) {
         gaps.push([[previous.t, previous.x], [p.t, p.x]])
-      } else if (dt > 0 && dt <= 1.5 * p.interval && p.x > previous.x) {
+      } else if (dt > 0 && dt <= tuning.gapFactor * p.interval && p.x > previous.x) {
         resets.push({ t: p.t, from: previous.x, to: p.x })
       }
     }
@@ -321,18 +272,22 @@ function buildSeries(samples, win, predictRate = false, lastWeek = false) {
     previous = p
   }
   // 余额显示每个实测端点；速率仍只取有有效前驱的点，灰色缺口不参与计算。
-  const rate = balance.map(run => hourlyRates(run.slice(1))).filter(run => run.length > 0)
+  const rate = balance.map(run => hourlyRates(run.slice(1), tuning)).filter(run => run.length > 0)
   // 预测使用余额未回升的历史端点，允许采样断档，但不跨越余额回升。
   const forecastRun = []
-  for (const [index, point] of points.entries()) {
+  // 周期刚重置时，前一周期的最后一条采样仍可能落入横轴的边界。
+  // 余额预测只使用当前周期的采样，不能把两次额度窗口之间的差值当作用量。
+  const forecastPoints = lastWeek ? [] : points.filter(point =>
+    Math.abs(point.resetAt - win.resetAt) <= WINDOW_TOLERANCE_MS)
+  for (const [index, point] of forecastPoints.entries()) {
     // 同一时刻以最后一条为准，再和上一个不同时刻的余额比较。
-    if (point.t === points[index + 1]?.t) continue
+    if (point.t === forecastPoints[index + 1]?.t) continue
     const previous = forecastRun.at(-1)
     if (previous && point.x > previous[1]) forecastRun.length = 0
     forecastRun.push([point.t, point.x])
   }
-  return { id: win.id, start, end, lastWeek, balance, gaps, resets, rate, forecastRate: forecastRate(forecastRun),
-    rateProfile: predictRate ? consumptionProfile(samples, win) : null }
+  return { id: win.id, start, end, lastWeek, balance, gaps, resets, rate, ...balanceForecast(forecastRun, tuning),
+    rateProfile: predictRate ? consumptionProfile(samples, win, tuning) : null }
 }
 
 module.exports = { samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,

@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('quotaDeck', {
   state: () => ipcRenderer.invoke('quota:state'),
-  menu: () => ipcRenderer.send('quota:menu'),
+  openSettings: () => ipcRenderer.send('quota:settings'),
   lock: (enabled) => ipcRenderer.send('quota:lock', enabled),
   refresh: () => ipcRenderer.send('quota:refresh'),
   configureGlmKey: () => ipcRenderer.send('quota:glm-key'),
@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('quotaDeck', {
   resizeStart: (edge) => ipcRenderer.send('quota:resize-start', edge),
   gestureStep: () => ipcRenderer.send('quota:gesture-step'),
   gestureEnd: () => ipcRenderer.send('quota:gesture-end'),
+  onAppearance: listener => {
+    ipcRenderer.on('quota:appearance', (_event, values) => listener(values))
+  },
   subscribe: (listener) => {
     const handler = (_event, state) => listener(state)
     ipcRenderer.on('quota:update', handler)

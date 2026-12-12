@@ -22,6 +22,10 @@ function showTooltip(target) {
   tooltip.textContent = target.dataset.tooltip
   tooltip.hidden = false
   target.setAttribute('aria-describedby', 'tooltip')
+  positionTooltip(target)
+}
+
+function positionTooltip(target) {
   const anchor = target.getBoundingClientRect()
   const { width, height } = tooltip.getBoundingClientRect()
   const above = anchor.top - height - 7
@@ -105,6 +109,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
   const label = balance ? '余额' : '消耗'
   const unit = balance ? '%' : ' % / h'
   const runs = series[kind]
+  const tuning = prefs().tuning
   const section = el('div', 'history-chart')
   section.dataset.kind = kind
   section.dataset.height = height
@@ -161,24 +166,39 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
   }
   svg.append(svgEl('path', 'chart-zero', { d: 'M0 ' + py(0) + ' H1000', 'vector-effect': 'non-scaling-stroke' }))
   const guideHit = svgEl('path', 'chart-guide-hit', { 'vector-effect': 'non-scaling-stroke' })
+  // 用与折线相同的时间轴定位，宽命中区超出端点时取端点值。
+  function trackGuide(describe) {
+    function update(event) {
+      const box = svg.getBoundingClientRect()
+      if (!box.width) return
+      const t = series.start + (event.clientX - box.left) / box.width * (series.end - series.start)
+      const text = describe(t)
+      if (!text || text === guideHit.dataset.tooltip) return
+      guideHit.dataset.tooltip = text
+      if (tooltipTarget === guideHit) {
+        tooltip.textContent = text
+        positionTooltip(guideHit)
+      }
+    }
+    guideHit.addEventListener('pointerover', update)
+    guideHit.addEventListener('pointermove', update)
+  }
   if (showRecommendation) {
     const guide = svgEl('path', 'chart-recommended', {
       'vector-effect': 'non-scaling-stroke', role: 'img'
     })
     svg.append(guide)
     let displayedPoints = initialGuide
-    if (predict) guideHit.addEventListener('pointermove', event => {
+    if (predict) trackGuide(time => {
       if (displayedPoints.length < 2) return
-      const box = svg.getBoundingClientRect()
-      const t = series.start + (event.clientX - box.left) / box.width * (series.end - series.start)
       const first = displayedPoints[0][0]
       const last = displayedPoints.at(-1)[0]
-      const index = Math.max(0, Math.min(1, (t - first) / (last - first))) * (displayedPoints.length - 1)
+      const t = Math.max(first, Math.min(last, time))
+      const index = (t - first) / (last - first) * (displayedPoints.length - 1)
       const i = Math.min(Math.floor(index), displayedPoints.length - 2)
       const rate = displayedPoints[i][1] + (displayedPoints[i + 1][1] - displayedPoints[i][1]) * (index - i)
-      guideHit.dataset.tooltip = '预测速率 ' + format.formatNumber(rate * 24) + ' % / 天' +
+      return format.formatDateTime(t) + ' · 预测速率 ' + format.formatNumber(rate * 24) + ' % / 天' +
         (series.rateProfile ? '' : '（均摊）')
-      if (tooltipTarget === guideHit) tooltip.textContent = guideHit.dataset.tooltip
     })
     section.updateRecommendation = now => {
       const points = now === renderTime ? initialGuide : guidePoints(now)
@@ -197,7 +217,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       guideHit.removeAttribute('display')
       guideHit.setAttribute('d', guide.getAttribute('d'))
       guide.dataset.tooltip = predict
-        ? (series.rateProfile ? '预测速率线 · 按历史消耗周期分配剩余额度' : '预测速率线 · 有效历史不足或无消耗，按剩余时间均摊')
+        ? (series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度' : '预测速率线 · 按剩余时间均摊')
         : '推荐速率 ' + format.formatNumber(points[0][1] * 24) + ' % / 天'
       guide.setAttribute('aria-label', guide.dataset.tooltip)
       guideHit.dataset.tooltip = guide.dataset.tooltip
@@ -213,10 +233,20 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
     diamond.setAttribute('role', 'img')
     diamond.tabIndex = 0
     plot.append(diamond)
+    const duration = series.forecastDurationMs
+    const windowLabel = duration % 3600000 === 0 ? (duration / 3600000) + ' 小时'
+      : duration < 60000 ? '不足 1 分钟' : format.formatCountdown(duration)
+    const basis = '（根据' + (duration < 60000 ? '' : ' ') + windowLabel + '用量估计）'
+    let forecastStart, forecastEnd
+    trackGuide(time => {
+      const t = Math.max(forecastStart, Math.min(forecastEnd, time))
+      const remaining = Math.max(0, latestBalance[1] - series.forecastRate * (t - forecastStart) / 3600000)
+      return format.formatDateTime(t) + ' · 预计余额 ' + format.formatNumber(remaining) + '%\n' + forecast.dataset.tooltip
+    })
     section.updateForecast = now => {
       const age = now - latestBalance[0]
       if (now < series.start || now >= series.end || age < 0 ||
-          age > 1.5 * state.intervalMinutes * 60000) {
+          age > prefs().tuning.gapFactor * state.intervalMinutes * 60000) {
         diamond.hidden = true
         forecast.setAttribute('display', 'none')
         guideHit.setAttribute('display', 'none')
@@ -226,6 +256,8 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       const depletionTime = rate > 0 ? now + latestBalance[1] / rate * 3600000 : null
       const reachesZero = depletionTime !== null && depletionTime <= series.end
       const endTime = reachesZero ? depletionTime : series.end
+      forecastStart = now
+      forecastEnd = endTime
       const endBalance = reachesZero ? 0 : Math.max(0, latestBalance[1] - rate * (endTime - now) / 3600000)
       forecast.removeAttribute('display')
       forecast.setAttribute('d', 'M' + px(now) + ' ' + py(latestBalance[1]) +
@@ -233,8 +265,8 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       guideHit.removeAttribute('display')
       guideHit.setAttribute('d', forecast.getAttribute('d'))
       forecast.dataset.tooltip = reachesZero
-        ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽（根据 24 小时用量估计）'
-        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%（根据 24 小时用量估计）'
+        ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽' + basis
+        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis
       diamond.hidden = !reachesZero
       if (!diamond.hidden) {
         diamond.style.left = (px(endTime) / 10) + '%'
@@ -303,7 +335,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
     })
     plot.addEventListener('pointerleave', () => { value.textContent = scale })
   } else {
-    const empty = series.lastWeek && !latestBalance ? '上周暂无记录' : balance ? '暂无连续有效采样' : '需连续有效采样满 30 分钟'
+    const empty = series.lastWeek && !latestBalance ? '上周暂无记录' : balance ? '暂无连续有效采样' : '需连续有效采样满 ' + tuning.rateRadius + ' 分钟'
     plot.append(el('span', 'chart-empty', empty))
   }
   if (balance) {
@@ -418,7 +450,7 @@ function updateTimeProgress(node, now) {
   node.style.setProperty('--time-progress', width)
   for (const plot of node.querySelectorAll('.chart-plot[data-sample-time]')) {
     const age = now - Number(plot.dataset.sampleTime)
-    plot.toggleAttribute('data-current', age >= 0 && age <= 1.5 * state.intervalMinutes * 60000)
+    plot.toggleAttribute('data-current', age >= 0 && age <= prefs().tuning.gapFactor * state.intervalMinutes * 60000)
   }
   for (const chart of node.querySelectorAll('.history-chart[data-kind=rate]')) chart.updateRecommendation?.(now)
   for (const chart of node.querySelectorAll('.history-chart[data-kind=balance]')) chart.updateForecast?.(now)
@@ -486,10 +518,10 @@ function updateWindowMeta(node, now) {
 
 function providerNote(provider) {
   if (!provider) return { kind: 'pending', text: '等待数据…' }
-  if (provider.needsAuthorization) return { kind: 'error', text: '请先在右键-额外供应商中配置 API。' }
+  if (provider.needsAuthorization) return { kind: 'error', text: '请先在「设置 → 供应商」中配置 API。' }
   if (provider.error && !provider.data)
     return { kind: 'error', text: provider.error === '请在右键菜单配置 API Key'
-      ? provider.error
+      ? '请在「设置 → 供应商」中配置 API Key'
       : `查询失败：${provider.error}` }
   if (provider.error && provider.data)
     return { kind: 'stale', text: `查询失败：${provider.error}；显示 ${format.formatClock(provider.dataAt)} 数据` }
@@ -581,9 +613,9 @@ function updateCardBody(card, provider, now) {
         el(
           'span',
           'name',
-          data.credits > 0 ? format.creditExpiryLabel(expiries) : '暂无重置'
+          data.credits > 0 ? format.creditExpiryLabel(expiries) : '重置券'
         ),
-        el('span', 'value', `共 ${data.credits} 张可用`)
+        el('span', 'value', `余 ${data.credits} 张可用`)
       )
       if (data.credits > 0) {
         line.tabIndex = 0
@@ -717,6 +749,11 @@ function createCard(provider) {
   return section
 }
 
+function applyAppearance({ fontSize, cardOpacity }) {
+  document.body.style.setProperty('--font-base', fontSize + 'px')
+  document.body.style.setProperty('--card-alpha', String(cardOpacity / 100))
+}
+
 function render(next) {
   state = next
   const now = Date.now()
@@ -727,8 +764,7 @@ function render(next) {
   if (tooltipTarget === lockButton) tooltip.textContent = lockButton.dataset.tooltip
   document.body.classList.toggle('refreshing', state.refreshing === true)
   document.body.dataset.demo = String(state.demo)
-  document.body.dataset.size = prefs().fontSize
-  document.body.dataset.cardOpacity = prefs().cardOpacity
+  applyAppearance(state.appearance)
   document.title = state.demo ? 'Quota Deck · 演示' : 'Quota Deck'
   const order = prefs().order
   const visible = prefs().visible || []
@@ -766,7 +802,7 @@ function renderFooter(now) {
   }
   const parts = []
   if (state.demo) parts.push('演示数据')
-  if (Number.isFinite(state.fetchedAt)) parts.push(`更新 ${format.formatClock(state.fetchedAt)}`)
+  if (Number.isFinite(state.fetchedAt)) parts.push(`${format.formatClock(state.fetchedAt)} 已更新`)
   if (state.refreshing) parts.push('刷新中…')
   else if (Number.isFinite(state.nextRefreshAt))
     parts.push(format.formatRefreshIn(state.nextRefreshAt - now))
@@ -803,6 +839,7 @@ function endWindowGesture() {
   window.quotaDeck.gestureEnd()
 }
 
+document.querySelector('#settings').addEventListener('click', () => window.quotaDeck.openSettings())
 lockButton.addEventListener('click', () => {
   if (state) window.quotaDeck.lock(!state.locked)
 })
@@ -810,7 +847,7 @@ refreshButton.addEventListener('click', () => window.quotaDeck.refresh())
 window.addEventListener('contextmenu', (event) => {
   event.preventDefault()
   hideTooltip()
-  window.quotaDeck.menu()
+  window.quotaDeck.openSettings()
 })
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
@@ -819,7 +856,7 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.key === 'F10' && event.shiftKey) {
     event.preventDefault()
-    window.quotaDeck.menu()
+    window.quotaDeck.openSettings()
   }
 })
 
@@ -859,6 +896,10 @@ surface.addEventListener('pointerdown', (event) => {
   beginWindowGesture(event, handle || surface, { edge: handle?.dataset.edge })
 })
 
+window.quotaDeck.onAppearance(values => {
+  if (state) state.appearance = values
+  applyAppearance(values)
+})
 window.quotaDeck.subscribe(render)
 window.quotaDeck.state().then(render)
 setInterval(tick, 30000)
