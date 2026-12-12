@@ -125,7 +125,7 @@ struct Bin {
 fn consumption<'a>(
     samples: impl Iterator<Item = Sample<'a>>,
     win: Window<'_>,
-    exclude_cap: bool,
+    gap_factor: f64,
 ) -> Vec<Bin> {
     let mut bins = BTreeMap::<i64, Bin>::new();
     let mut previous: Option<Sample<'_>> = None;
@@ -137,9 +137,9 @@ fn consumption<'a>(
             continue;
         };
         let dt = s.t - p.t;
-        if (exclude_cap && (p.remaining <= 0. || p.capped || s.capped))
+        if (p.remaining <= 0. || p.capped || s.capped)
             || dt <= 0
-            || dt * 2 > s.interval * 3
+            || dt as f64 > s.interval as f64 * gap_factor.clamp(1., 5.)
             || s.remaining > p.remaining
             || (s.window.reset - p.window.reset).abs() > 1000
         {
@@ -278,7 +278,7 @@ fn daily_profile<T: TimeZone>(
     let bins = consumption(
         rows.iter().copied().filter(|s| s.t >= lower && s.t <= now),
         win,
-        true,
+        options.gap_factor,
     );
     let mut by_day = BTreeMap::<i32, Day>::new();
     for b in bins {
@@ -699,7 +699,7 @@ mod tests {
             sample(WEEK + 4 * BIN, 67., WEEK * 2, false),
             sample(WEEK + 8 * BIN, 60., WEEK * 2, false), // missing observations
         ];
-        let bins = consumption(rows.into_iter(), w, true);
+        let bins = consumption(rows.into_iter(), w, 1.5);
         assert_eq!(bins.len(), 1);
         assert_eq!(bins[0].used, 2.);
     }
