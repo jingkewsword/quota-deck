@@ -22,7 +22,7 @@ mod window_layout;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::{charts, legacy_layout};
-    use quota_app::{supplier::Suppliers, Dataset, Options};
+    use quota_app::{Dataset, Options, supplier::Suppliers};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
         credentials,
@@ -30,7 +30,7 @@ mod desktop {
         providers::{self, env_glm, read_bounded},
     };
     use reqwest::Client;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use std::sync::{Arc, Mutex};
     use std::{
         path::Path,
@@ -40,12 +40,16 @@ mod desktop {
     pub(crate) struct AppState {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
+        following: AtomicBool,
         client: Client,
         pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
     }
     pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
         let state = app.state::<AppState>();
+        if let Some(lease) = state.collector.active() {
+            lease.forget(id);
+        }
         if let Ok(mut cache) = state.suppliers.lock() {
             cache.remove(id);
         };
@@ -67,17 +71,25 @@ mod desktop {
             "saved":stored.as_ref().is_ok_and(|s| *s),"error":stored.is_err()})
     }
     #[tauri::command]
-    fn save_glm_key(key: String) -> Result<(), &'static str> {
+    fn save_glm_key(key: String, state: tauri::State<'_, AppState>) -> Result<(), &'static str> {
         let key = zeroize::Zeroizing::new(key);
         if !credentials::valid(key.trim()) {
             return Err("API Key 为空或格式无效");
         }
         credentials::set(credentials::GLM_TARGET, key.trim())
-            .map_err(|_| "无法保存到 Windows 凭据管理器")
+            .map_err(|_| "无法保存到 Windows 凭据管理器")?;
+        if let Some(lease) = state.collector.active() {
+            lease.forget("glm");
+        }
+        Ok(())
     }
     #[tauri::command]
-    fn clear_glm_key() -> Result<(), &'static str> {
-        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除 Windows 凭据")
+    fn clear_glm_key(state: tauri::State<'_, AppState>) -> Result<(), &'static str> {
+        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除 Windows 凭据")?;
+        if let Some(lease) = state.collector.active() {
+            lease.forget("glm");
+        }
+        Ok(())
     }
     pub(crate) fn electron_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
         match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
@@ -103,11 +115,25 @@ mod desktop {
     ) -> Result<Vec<Value>, &'static str> {
         let sources = service.list(&electron_dir(&app)?)?;
         let state = app.state::<AppState>();
+        let following = state.following.load(Ordering::Acquire);
+        if let Some(lease) = state.collector.active() {
+            for source in &sources {
+                if source["saved"] != true {
+                    if let Some(id) = source["id"].as_str() {
+                        lease.forget(id);
+                    }
+                }
+            }
+        }
         state
             .suppliers
             .lock()
             .map_err(|_| "供应商图表不可用")?
-            .retain(|id| sources.iter().any(|s| s["id"] == id && s["saved"] == true));
+            .retain(|id| {
+                sources
+                    .iter()
+                    .any(|s| s["id"] == id && (following || s["saved"] == true))
+            });
         Ok(sources)
     }
     #[tauri::command]
@@ -118,10 +144,18 @@ mod desktop {
         id: String,
         revision: String,
     ) -> Result<(), &'static str> {
+        // A settings test while disconnected may borrow the lease for the
+        // duration of that single request, but cannot bypass a live collector.
+        let dir = electron_dir(&app)?;
+        let _lease = match state.collector.active() {
+            Some(active) => active,
+            None => quota_app::collector::Collector::default()
+                .acquire(&dir)?
+                .ok_or("只读跟随中，请在采集端测试连接")?,
+        };
         if id == "glm" {
             return providers::test_glm(&state.client).await;
         }
-        let dir = electron_dir(&app)?;
         service.refresh(&dir, &id, &revision).await.map(|_| ())
     }
     #[tauri::command]
@@ -144,11 +178,7 @@ mod desktop {
         service
             .authorize(&electron_dir(&app)?, &id, &revision, &binding, key)
             .await?;
-        app.state::<AppState>()
-            .suppliers
-            .lock()
-            .map_err(|_| "供应商图表不可用")?
-            .remove(&id);
+        invalidate_source(&app, &id);
         Ok(())
     }
     #[tauri::command]
@@ -174,12 +204,16 @@ mod desktop {
         revision: String,
     ) -> Result<Value, &'static str> {
         let state = app.state::<AppState>();
-        let _lease = state
+        let lease = state
             .collector
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
         let result =
             quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
+        match &result {
+            Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
+            Err(_) => lease.forget(&id),
+        }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
         if !show_balance && !show_rate {
@@ -191,17 +225,19 @@ mod desktop {
         source["display"] = json!({"balance":show_balance, "rate":show_rate});
         let dataset = cache.record(&source, &result["provider"], interval_minutes);
         drop(cache);
-        result["charts"] = json!(dataset
-            .map(|d| charts::series(d.analyze(
-                providers::clock(),
-                Options {
-                    smooth_minutes,
-                    weighted,
-                    interval_minutes,
-                    ..Default::default()
-                }
-            )))
-            .unwrap_or_default());
+        result["charts"] = json!(
+            dataset
+                .map(|d| charts::series(d.analyze(
+                    providers::clock(),
+                    Options {
+                        smooth_minutes,
+                        weighted,
+                        interval_minutes,
+                        ..Default::default()
+                    }
+                )))
+                .unwrap_or_default()
+        );
         Ok(result)
     }
     #[tauri::command]
@@ -246,6 +282,7 @@ mod desktop {
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
         interval_minutes: u64,
+        extra_display: Option<Value>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
             return Err("已有额度查询在运行");
@@ -253,10 +290,40 @@ mod desktop {
         let _guard = Busy(&state.busy);
         *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
         let profile = electron_dir(&app)?;
-        let data = if let Some(_lease) = state.collector.acquire(&profile)? {
-            quota_app::refresh::builtin(&state.client, Ok(&profile), interval_minutes).await
+        let lease = state.collector.acquire(&profile)?;
+        if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
+            *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
+        }
+        let data = if let Some(lease) = lease {
+            let data =
+                quota_app::refresh::builtin(&state.client, Ok(&profile), interval_minutes).await;
+            lease.publish_builtin(&profile, &data.display["providers"], interval_minutes);
+            data
         } else {
-            quota_app::refresh::observe(&profile)
+            let (mut data, rows) = quota_app::refresh::observe(&profile).await;
+            let minutes = data.display["sampleMinutes"].as_u64().unwrap_or(5);
+            let overrides = extra_display.unwrap_or_default();
+            let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+            cache.retain(|id| rows.iter().any(|s| s.meta["id"] == id));
+            let mut cards = Vec::new();
+            for mut item in rows {
+                let Some(id) = item.meta["id"].as_str().map(str::to_owned) else {
+                    continue;
+                };
+                for key in ["balance", "rate", "daily"] {
+                    if let Some(flag) = overrides[&id][key].as_bool() {
+                        item.meta["display"][key] = json!(flag);
+                    }
+                }
+                cache.record(&item.meta, &item.provider, minutes);
+                cards.push(
+                    json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
+                    "hasWebsite":item.meta["hasWebsite"],"revision":item.meta["revision"],
+                    "provider":item.provider}),
+                );
+            }
+            data.display["followed"] = Value::Array(cards);
+            data
         };
         *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
         Ok(data.display)
@@ -334,6 +401,7 @@ mod desktop {
                 let _ = report.destroy();
             }
             state.collector.disconnect();
+            state.following.store(false, Ordering::Release);
             *suppliers = Suppliers::default();
             *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
         }
@@ -361,6 +429,7 @@ mod desktop {
             .manage(AppState {
                 busy: AtomicBool::new(false),
                 collector: Default::default(),
+                following: AtomicBool::new(false),
                 client,
                 snapshot: Mutex::default(),
                 suppliers: Mutex::default(),

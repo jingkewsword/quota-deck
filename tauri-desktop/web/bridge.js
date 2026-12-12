@@ -23,7 +23,7 @@
   const state = {
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
-    disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
+    observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
     intervalMinutes: Number.isInteger(saved.intervalMinutes) ? Math.max(1, Math.min(60, saved.intervalMinutes)) : 5,
     preferences: normalizePreferences(saved.preferences), providers:{},
     fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
@@ -108,6 +108,7 @@
     if (state.refreshing || !invoke) return
     if (state.demo) return
     state.disconnected = !state.disconnected
+    state.observer = false
     liveEpoch += 1
     extraResults.clear()
     extraPlots.clear()
@@ -152,7 +153,7 @@
     // The upstream renderer also drives the built-in GLM details button through extraFooter.
     result.extraProviders.unshift({id:'glm',name:'GLM Coding Plan',hasWebsite:true})
     for(const source of knownSources) {
-      if(!source.saved && !state.disconnected)result.providers[source.id]={needsAuthorization:true}
+      if(!state.observer && !source.saved && !state.disconnected)result.providers[source.id]={needsAuthorization:true}
     }
     // Only authorized sources can supply readings or measured chart data.
     const active=new Set(['codex','glm',...state.extraProviders.map(x=>x.id)])
@@ -223,7 +224,7 @@
     clearTimeout(timer)
     state.nextRefreshAt = null
     if (!state.disconnected && !state.refreshing) {
-      const ms = state.intervalMinutes * 60_000
+      const ms = state.observer ? 30_000 : state.intervalMinutes * 60_000
       state.nextRefreshAt = Date.now()+ms
       timer = setTimeout(refresh,ms)
     }
@@ -241,7 +242,22 @@
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
         state.charts = []
       } else {
-        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes})
+        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,extraDisplay:Object.fromEntries(extraDisplay)})
+        const wasFollowing = state.observer
+        state.observer = r.observer === true
+        if (state.observer || wasFollowing) {
+          extraResults.clear()
+          extraPlots.clear()
+          state.extraProviders = []
+          if (state.observer) {
+            for (const {provider,...source} of r.followed ?? []) {
+              state.extraProviders.push(source)
+              extraResults.set(source.id,provider)
+              if (source.display?.balance || source.display?.rate) extraPlots.set(source.id,[])
+            }
+            state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(s=>s.id))
+          }
+        }
         state.providers = { ...r.providers, ...Object.fromEntries(extraResults) }
         const data = r.providers.codex?.data
         if (Array.isArray(data?.creditExpiries)) data.creditExpiries = data.creditExpiries.map(d => {
@@ -253,10 +269,14 @@
         await replot()
         chart()
         emit()
-        if (!r.observer) await refreshExtras()
+        if (state.observer) await replotSuppliers()
+        else await refreshExtras()
       }
-      state.fetchedAt = Object.values(state.providers).some(p=>p.data) ? Date.now() : null
+      state.fetchedAt = state.observer
+        ? Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
+        : Object.values(state.providers).some(p=>p.data) ? Date.now() : null
     } catch {
+      if (state.observer) { extraResults.clear(); extraPlots.clear(); state.extraProviders=[] }
       // Don't retain a previous account after an unsuccessful refresh.
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null

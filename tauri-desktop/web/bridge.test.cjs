@@ -347,3 +347,28 @@ test('generated green forecast updates independently of the gold band',()=>{
   assert.match(path.dataset.tooltip,/券到期时剩余 10%/)
   assert.equal(attrs.d,'M'+HOUR+' 30 L'+5*HOUR+' 10')
 })
+
+test('followers only replot local readings and take over on the next poll',async()=>{
+  let observing=true
+  const {bridge,live,calls,timers}=mock(name=>{
+    if(name==='refresh')return observing ? {observer:true,historyNotice:'只读跟随',
+      providers:{glm:{data:{},dataAt:111}},followed:[{id:'example',name:'Example',
+        revision:'r',display:{rate:true},provider:{data:{windows:[]},dataAt:123}}]} : {providers:{}}
+    if(name==='supplier_charts')return {example:[]}
+    if(name==='list_electron_sources')return []
+  })
+  await live.events.click()
+  const first=await bridge.state()
+  assert.equal(first.observer,true)
+  assert.equal(first.fetchedAt,123)
+  assert.equal(first.providers.example.dataAt,123)
+  assert.ok(!calls.some(([name])=>name==='refresh_extra_source'||name==='list_electron_sources'))
+  const [poll]=[...timers.entries()].find(([,ms])=>ms===30000)
+  observing=false
+  await poll()
+  const next=await bridge.state()
+  assert.equal(next.observer,false)
+  assert.equal(next.providers.example,undefined)
+  assert.ok(calls.some(([name])=>name==='list_electron_sources'))
+  assert.equal(timers.get(poll),300000)
+})
