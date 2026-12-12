@@ -359,5 +359,7 @@ module.exports = {
   fetchGlmQuota,
   fetchCodexQuota,
   codexHistoryIdentity,
+  codexWindowLabel,
+  readHistoryIdentity: async ctx => (await loadCodexAuth(ctx)).historyIdentity,
   fetchQuota
 }

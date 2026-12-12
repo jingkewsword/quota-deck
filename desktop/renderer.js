@@ -802,6 +802,7 @@ function renderFooter(now) {
   }
   const parts = []
   if (state.demo) parts.push('演示数据')
+  if (state.observer) parts.push('只读跟随')
   if (Number.isFinite(state.fetchedAt)) parts.push(`${format.formatClock(state.fetchedAt)} 已更新`)
   if (state.refreshing) parts.push('刷新中…')
   else if (Number.isFinite(state.nextRefreshAt))

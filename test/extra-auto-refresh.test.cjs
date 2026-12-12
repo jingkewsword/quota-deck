@@ -19,7 +19,7 @@ function harness() {
   assert.ok(begin >= 0 && end > begin)
   const config = { id: 'fixture' }
   const context = {
-    config, AbortController, Map, Date, Promise,
+    following: () => false, config, AbortController, Map, Date, Promise,
     shutdownStarted: false, keySaving: false, keyDialogProvider: null,
     extraConfigError: null, extraConfigTransition: false, blockedExtraIds: new Set(),
     automaticExtraRefreshes: new Map(), automaticCredentialIdentities: new Map(), extraRevisions: new Map(), manualExtraTests: new Set(), deferredExtraRefreshes: new Map(),
@@ -266,4 +266,14 @@ test('配置或凭据变化使异步读取和旧响应失效', async () => {
   assert.equal(h.providers.fixture.data.windows[0].usedPercent, 2)
   await h.refreshExtraAutomatically(h.config, async () => { throw new Error('offline') }, async () => ({ credential: 'new-key', source: 'fixture' }))
   assert.equal(h.providers.fixture.data, null, 'a changed credential cannot retain an old snapshot')
+})
+
+test('只读跟随禁止后台刷新和连接测试接触凭据或网络', async () => {
+  const h = harness()
+  h.following = () => true
+  let attempts = 0
+  h.currentCredential = h.requestJson = h.resolveAddresses = async () => { attempts++ }
+  await h.refreshExtraAutomatically(h.config)
+  await h.testExtraConnection(h.config)
+  assert.equal(attempts, 0)
 })

@@ -48,7 +48,7 @@ function samplesFrom(record) {
   return result
 }
 
-async function loadSamples(file, since, until = Date.now(), scope) {
+async function loadSamples(file, since, until = Date.now(), scope, onSample) {
   const flags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0)
   const handle = await fs.promises.open(file, flags)
   try {
@@ -76,7 +76,9 @@ async function loadSamples(file, since, until = Date.now(), scope) {
       try { record = JSON.parse(line) } catch { return }
       if (record?.timestampMs < cutoff || record?.timestampMs > until ||
           (scope !== undefined && record?.historyScope !== scope)) return
-      for (const sample of samplesFrom(record)) {
+      const accepted = samplesFrom(record)
+      if (accepted.length && onSample) onSample(record, accepted)
+      for (const sample of accepted) {
         if (samples.length < MAX_RETAINED_SAMPLES) samples.push(sample)
         else {
           samples[next] = sample

@@ -6,7 +6,8 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell, nativeTheme } = require('electron')
-const { fetchQuota } = require('../src/quota.cjs')
+const { createCollector, encode, codexHistory, FOLLOW_MS } = require('./collector.cjs')
+const { fetchQuota, readHistoryIdentity } = require('../src/quota.cjs')
 const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra, privateV4, resolveAddresses } = require('../src/extra-providers.cjs')
 const { createHash } = require('node:crypto')
 const { createGlmKeyStore } = require('./glm-key-store.cjs')
@@ -186,6 +187,46 @@ let activeCodexAccount = null
 let activeHistoryScope = null
 let quitting = false
 let shutdownStarted = false
+const collector = process.platform === 'win32' && !demo
+  ? createCollector(app.getPath('userData'), () => encode(providers,extraConfigError ? [] : extraProviders,intervalMinutes))
+  : null
+const following = () => collector?.following === true
+const followed = new Map()
+
+async function followCollector() {
+  const [codex, shared] = await Promise.all([
+    codexHistory(historyFile, () => readHistoryIdentity(buildContext()), historyScopeStore),
+    collector.read(extraConfigError ? [] : extraProviders)
+  ])
+  if (shutdownStarted) return
+  activeCodexAccount = activeHistoryScope = null
+  samples = codex.samples
+  providers = { codex:codex.provider, ...shared.providers }
+  for (const source of extraProviders) {
+    const p = providers[source.id]
+    const view = effectiveDisplay(source,displayOverrides)
+    if (!p?.data || (!view.balance && !view.rate)) {
+      extraHistory.clear(source.id)
+      followed.delete(source.id)
+    } else if (followed.get(source.id)?.session !== shared.session || followed.get(source.id)?.at !== p.dataAt) {
+      if (followed.get(source.id)?.session !== shared.session) extraHistory.clear(source.id)
+      extraHistory.add(source.id,p.data.windows,p.dataAt,shared.minutes*60000)
+      followed.set(source.id,{session:shared.session,at:p.dataAt})
+    }
+  }
+  fetchedAt = Math.max(0,...Object.values(providers).map(p=>p?.dataAt || 0)) || null
+  publish()
+}
+
+function resetFollowedData() {
+  for (const id of followed.keys()) extraHistory.clear(id)
+  followed.clear()
+  samples = []
+  providers = { codex:null, glm:null }
+  extraProviders = []
+  fetchedAt = null
+  publish()
+}
 
 function buildContext() {
   return {
@@ -215,6 +256,7 @@ function state() {
   }
   return {
     charts,
+    observer:following(),
     demo,
     locked,
     alwaysOnTop,
@@ -245,6 +287,7 @@ function traySummary() {
   }
   return [
     `${demo ? '演示 · ' : ''}Quota Deck`,
+    ...(following() ? ['只读跟随'] : []),
     part('GLM', providers.glm, (data) => ({
       used: data?.tokenWindow?.usedPercent,
       resetAt: data?.tokenWindow?.resetAt
@@ -359,14 +402,16 @@ function show() {
 
 function scheduleNextRefresh() {
   clearTimeout(refreshTimer)
-  nextRefreshAt = Date.now() + intervalMinutes * 60000
-  refreshTimer = setTimeout(() => void refresh(), intervalMinutes * 60000)
+  const delay = following() ? FOLLOW_MS : intervalMinutes * 60000
+  nextRefreshAt = Date.now() + delay
+  refreshTimer = setTimeout(() => void refresh(), delay)
   publish()
 }
 
 // Resolve credentials for each refresh and discard work superseded by a
 // configuration or key change. The transport pins DNS for each request.
 function refreshExtraAutomatically(config, transport = requestJson, readCredential = currentCredential, resolve = resolveAddresses) {
+  if (following()) return
   const id = providerId(config)
   const savingThisKey = () => keySaving && keyDialogProvider && providerId(keyDialogProvider) === id
   if (shutdownStarted || savingThisKey() || config.visible === false || !knownConfig(config)) return
@@ -440,6 +485,7 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
 // The user explicitly starts a test to accept the currently configured target
 // and DNS again, including on platforms without encrypted key storage.
 function testExtraConnection(config) {
+  if (following()) return
   const id = providerId(config)
   if (shutdownStarted || manualExtraTests.has(id)) return
   manualExtraTests.add(id)
@@ -491,6 +537,7 @@ function testExtraConnection(config) {
 // Repeated refreshes share an in-flight request for the same approval; a new
 // approval may start immediately, but an older completion cannot replace it.
 function refreshExtra(config, transport = requestJson) {
+  if (following()) return
   const id = providerId(config)
   const approval = approvedExtras.get(id)
   if ((id !== 'glm' && blockedExtraIds.has(id)) || config.visible === false || !approval || approval.config !== config || extraRefreshes.get(id)?.approval === approval) return
@@ -574,6 +621,21 @@ async function refresh(context) {
       providers = demoQuota()
       fetchedAt = Date.now()
     } else {
+      if (following()) {
+        let acquired
+        try { acquired = await collector.acquire() }
+        catch {
+          resetFollowedData()
+          providers.codex = {data:null,error:'无法锁定采集目录，已暂停查询'}
+          return
+        }
+        if (!acquired) {
+          await reloadExtraProviders()
+          await followCollector()
+          return
+        }
+        resetFollowedData()
+      }
       if (!smoke || context?.reloadExtra) await reloadExtraProviders()
       if (shutdownStarted) return
       if (smoke) {
@@ -671,7 +733,7 @@ async function loadExtraProviders() {
   extraConfigTransition = true
   try {
     const example = require('./extra-example.cjs')
-    try {
+    if (!following()) try {
       await fs.writeFile(extraConfigFile, JSON.stringify({ providers: [], examples: { glm: example } }, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
     } catch (error) { if (error.code !== 'EEXIST') throw error }
     const handle = await fs.open(extraConfigFile, 'r')
@@ -692,6 +754,19 @@ async function loadExtraProviders() {
     const duplicates = validated.filter(isUnmodifiedGlmExample)
     duplicateGlmExample = duplicates.length > 0
     const next = validated.filter(config => !isUnmodifiedGlmExample(config))
+    if (following()) {
+      // Reading the config must not reconcile, consume or revoke approvals.
+      for (const old of extraProviders) {
+        if (!next.some(s => s.id === old.id && JSON.stringify(s) === JSON.stringify(old))) {
+          extraHistory.clear(old.id)
+          followed.delete(old.id)
+        }
+      }
+      extraProviders = next
+      preferences = normalizePreferences(preferences,extraIds())
+      extraConfigError = null
+      return
+    }
     const nextById = new Map(next.map(config => [config.id, config]))
     for (const old of extraProviders) {
       const candidate = nextById.get(old.id)
@@ -748,6 +823,13 @@ async function loadExtraProviders() {
     }
     publish()
   } catch (error) {
+    if (following()) {
+      for (const id of followed.keys()) extraHistory.clear(id)
+      followed.clear()
+      extraProviders = []
+      extraConfigError = error.code === 'ENOENT' ? null : '读取或校验失败，请检查配置文件'
+      return
+    }
     // Invalid or unreadable edits revoke every existing authorization. Keep the
     // previous configuration visible so the user can correct the file.
     for (const id of extraIds()) revokeExtra(id)
@@ -757,6 +839,7 @@ async function loadExtraProviders() {
 }
 
 async function confirmExtraProvider(config, testHooks = {}) {
+  if (following()) return
   const id = providerId(config)
   const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(settingsWindow ?? win, options))
   if (shutdownStarted || ((extraConfigError || extraConfigTransition || blockedExtraIds.has(id)) && id !== 'glm') || config.visible === false || !knownConfig(config)) return
@@ -832,6 +915,7 @@ function restoreExtraApproval(config) {
   return job
 }
 async function performRestoreExtraApproval(config) {
+  if (following()) return
   const id = providerId(config)
   const revision = extraRevisions.get(id)
   const securityRevision = extraSecurityRevisions.get(id)
@@ -937,7 +1021,7 @@ function menuTemplate({ forSettings = false } = {}) {
     ...(!demo || smoke ? [{ id: 'extra', label: '额外供应商', submenu: [{ id: 'openConfig', label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(settingsWindow ?? win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ id: 'provider-' + providerId(config), label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       ...(config !== glmConfig && blockedExtraIds.has(config.id) ? [{ label: '密钥绑定无法读取，配置未生效，请检查用户目录后刷新', enabled: false }] : []),
       { id: 'configure', label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
-      { id: 'test', label: '测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void testExtraConnection(config) },
+      { id: 'test', label: '测试连接', enabled: !following() && config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void testExtraConnection(config) },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
         ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
@@ -3006,6 +3090,8 @@ async function runSmoke() {
 }
 
 async function start() {
+  // Fail closed on permission/IO errors, still show the window and retry.
+  if (collector) await collector.acquire().catch(() => false)
   let saved = null
   if (!demo || smoke) {
     try { displayOverrides = await displayStore.load(); displaySettingsReady = true } catch { displaySettingsError = true }
