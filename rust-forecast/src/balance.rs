@@ -147,6 +147,16 @@ pub fn forecast_from(
     now: u64,
     refresh_minutes: u64,
 ) -> Option<BalanceForecast> {
+    forecast_tuned(input, meter, now, refresh_minutes, None)
+}
+
+pub fn forecast_tuned(
+    input: &Observations,
+    meter: &Meter,
+    now: u64,
+    refresh_minutes: u64,
+    hours: Option<u16>,
+) -> Option<BalanceForecast> {
     let end = meter.reset_at?;
     let period = meter.period_ms?;
     let short = period == 5 * HOUR;
@@ -168,13 +178,14 @@ pub fn forecast_from(
             interval: p.interval.min(HOUR),
         })
         .collect();
-    let interval = refresh_minutes.clamp(1, 30).saturating_mul(60_000);
+    let interval = refresh_minutes.clamp(1, 60).saturating_mul(60_000);
     forecast_points(
         points,
         now,
         start,
         end,
         interval.saturating_add(interval / 2),
+        hours,
     )
 }
 
@@ -233,6 +244,7 @@ fn forecast_points(
     start: u64,
     end: u64,
     max_age: u64,
+    hours: Option<u16>,
 ) -> Option<BalanceForecast> {
     if !(start..end).contains(&now) {
         return None;
@@ -258,17 +270,23 @@ fn forecast_points(
         return None;
     }
     let lookback = match period {
+        _ if hours.is_some() => t
+            .checked_sub(run.first()?.time)?
+            .min(u64::from(hours?.clamp(1, 168)) * HOUR),
         WEEK => weekly_lookback(run)?,
         DAY..=WEEK => DAY,
         p if p == 5 * HOUR => HOUR,
         _ => return None,
     };
+    if lookback == 0 {
+        return None;
+    }
     let cutoff = t.checked_sub(lookback)?;
     if cutoff < run.first()?.time {
         return None;
     }
     let i = run.partition_point(|p| p.time < cutoff);
-    if period == 5 * HOUR {
+    if period == 5 * HOUR && hours.is_none() {
         // Preserve the one-hour continuous rule for the five-hour meter.
         let first = if run[i].time == cutoff { i } else { i - 1 };
         let tail = &run[first..];
@@ -329,7 +347,7 @@ mod tests {
                 interval: HOUR,
             })
             .collect();
-        forecast_points(samples, now, start, end, max_age)
+        forecast_points(samples, now, start, end, max_age, None)
     }
 
     #[test]

@@ -180,7 +180,14 @@ pub struct LiveWindow {
     pub remaining: Option<f64>,
 }
 
+pub enum CreditExpiry {
+    EpochMs(u64),
+    Rfc3339(String),
+}
+
 pub struct LiveQuota {
+    /// Available credits only, kept separate from sampled usage.
+    pub credit_expiries: Vec<CreditExpiry>,
     pub at: Option<u64>,
     pub stale: bool,
     pub plan: Option<String>,
@@ -207,6 +214,19 @@ impl LiveQuota {
             })
             .collect();
         Self {
+            credit_expiries: data["creditExpiries"]
+                .as_array()
+                .filter(|_| integer(&data["credits"]).is_some_and(|n| n > 0))
+                .into_iter()
+                .flatten()
+                .filter_map(|v| {
+                    integer(v).map(CreditExpiry::EpochMs).or_else(|| {
+                        v.as_str()
+                            .filter(|s| s.len() <= 35)
+                            .map(|s| CreditExpiry::Rfc3339(s.into()))
+                    })
+                })
+                .collect(),
             at: integer(&provider["dataAt"]),
             stale: provider["stale"] == true || !provider["error"].is_null(),
             plan: plan(&data["planType"]).map(str::to_owned),

@@ -37,7 +37,7 @@ fn valid_field(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         && !matches!(s, "__proto__" | "constructor" | "prototype")
 }
-fn path(p: &Value) -> bool {
+pub(crate) fn path(p: &Value) -> bool {
     p.as_array().is_some_and(|a| {
         (1..=16).contains(&a.len())
             && a.iter().all(|x| {
@@ -102,7 +102,7 @@ fn period(v: &Value) -> Option<f64> {
     let p = amount(&v["value"])? * m;
     (0. < p && p <= 366. * 86400e3 && object(v, &["unit", "value"])).then_some(p)
 }
-fn checked_https(v: &Value) -> Option<&str> {
+pub(crate) fn checked_https(v: &Value) -> Option<&str> {
     let url = string(v, 2048)?;
     let authority = url.strip_prefix("https://")?.split('/').next()?;
     (!url.contains(['?', '#', '\\'])
