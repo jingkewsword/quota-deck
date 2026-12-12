@@ -2,6 +2,8 @@
 
 Tauri 客户端通过 WebView2 显示原有 HTML、CSS 与 SVG 图表，无需 GPUI。构建时用 Node.js 准备界面资源，运行时无需 Node.js。正式版仍为 Electron。
 
+连接后若当前数据目录已有新版采集端，本窗口只读取现有 Codex 历史。断开连接会释放采集权，进行中的请求会先结束。自适应预测的金色填充表示建议消耗区间，悬停可比较该时刻速率和所需均速。
+
 ## 运行
 
 先安装 Windows 的 Rust MSVC 工具链、Node.js 及 WebView2。进入本目录，运行：

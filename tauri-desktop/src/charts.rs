@@ -62,6 +62,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                 "lookbackMs":green.map(|line|line.lookback_ms),
                 "projection":projection, "forecastRate": green.map(|line| line.rate_per_hour),
                 "preliminary":green.is_some_and(|line| line.preliminary),
+                "budget":a.gold.as_ref().and_then(|p| p.budget),
                 "guide":guide,"creditTarget":a.gold.as_ref().and_then(|p|p.credit_target)
             }))
         })

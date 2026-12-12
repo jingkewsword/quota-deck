@@ -55,6 +55,27 @@ renderer=section(renderer,'      const index = (t - first)','      return format
 `)
 adapt("(series.rateProfile ? '' : '（均摊）')","(series.creditTarget ? '（券到期前）' : series.guide.length === 2 ? '（均摊）' : '')")
 adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
+adapt("    svg.append(guide)\n    let displayedPoints", `    const band = series.budget && predict ? svgEl('path', '', {
+      fill: '#dfad4d', 'fill-opacity': 0.08 + 0.16 * series.budget.pressure,
+      'pointer-events': 'none', 'aria-hidden': 'true'
+    }) : null
+    if (band) {
+      svg.append(band)
+      const target = series.creditTarget ? '券到期前' : '重置前'
+      caption.firstElementChild.textContent += ' · ' + target + '用 ' + format.formatNumber(series.budget.remaining) + '%'
+    }
+    svg.append(guide)
+    let displayedPoints`)
+adapt("        guide.setAttribute('display', 'none')", "        band?.setAttribute('display', 'none')\n        guide.setAttribute('display', 'none')")
+adapt("      guideHit.removeAttribute('display')", `      if (band) {
+        band.removeAttribute('display')
+        band.setAttribute('d', guide.getAttribute('d') + ' L' + px(points.at(-1)[0]) + ' ' + py(0)
+          + ' H' + px(points[0][0]) + ' Z')
+      }
+      guideHit.removeAttribute('display')`)
+adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + ' · 建议 ' + format.formatNumber(rate)
+        + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
+      return format.formatDateTime(t) + ' · 预测速率 '`)
 adapt('series.forecastDurationMs','series.lookbackMs')
 adapt('Number.isFinite(series.forecastRate)','series.projection != null')
 renderer=section(renderer,'      const rate = series.forecastRate','      forecast.removeAttribute',`      const { start, end:endTime, remaining:endBalance, depleted:reachesZero } = series.projection

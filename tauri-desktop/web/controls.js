@@ -78,6 +78,6 @@ window.quotaControls = function (host) {
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/jingkewsword/quota-deck',
     appearance:appearanceValues(p),ranges:APPEARANCE_RANGES,tuning,
-    tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期加速时长',initial:60,min:5,max:360,unit:'分钟'}}}
+    tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}
   return {model,select:key=>actions.get(key)?.()}
 }
