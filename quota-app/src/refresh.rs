@@ -17,7 +17,14 @@ pub async fn builtin(
     profile: Result<&Path, &'static str>,
     minutes: u64,
 ) -> Snapshot {
-    let mut display = providers::refresh(client, profile, minutes.clamp(1, 60)).await;
+    snapshot(providers::refresh(client, profile, minutes.clamp(1, 60)).await)
+}
+
+pub fn observe(profile: &Path) -> Snapshot {
+    snapshot(providers::observe(profile))
+}
+
+fn snapshot(mut display: Value) -> Snapshot {
     let dataset = Arc::new(Dataset::codex(&display));
     // Keep scoped observations native. No raw history in display or IPC data.
     if let Some(obj) = display.as_object_mut() {
@@ -36,10 +43,15 @@ pub async fn custom(
 }
 
 pub async fn all(
+    collector: Arc<crate::collector::Collector>,
     service: Arc<ExtraService>,
     profile: Result<PathBuf, &'static str>,
     minutes: u64,
 ) -> Result<(Snapshot, Vec<Supplier>), &'static str> {
+    let path = profile.as_deref().map_err(|e| *e)?;
+    let Some(_lease) = collector.acquire(path)? else {
+        return Ok((observe(path), Vec::new()));
+    };
     let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
     Ok(tokio::join!(
         builtin(&client, profile.as_deref().map_err(|e| *e), minutes),

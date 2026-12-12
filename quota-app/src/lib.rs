@@ -2,6 +2,8 @@
 //! Hosts choose when to run jobs. A settings change never triggers provider I/O.
 #[cfg(feature = "providers")]
 pub mod refresh;
+#[cfg(feature = "providers")]
+pub mod collector;
 pub mod supplier;
 
 use chrono::{DateTime, Datelike, Local};

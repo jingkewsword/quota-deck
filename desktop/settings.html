@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; form-action 'none'">
+  <title>Quota Deck 设置</title>
+  <link rel="stylesheet" href="quota.css">
+  <link rel="stylesheet" href="settings.css">
+</head>
+<body class="settings">
+  <header>
+    <h1>设置</h1>
+    <button id="close" class="footer-button" aria-label="关闭设置">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <path d="m3 3 10 10M13 3 3 13"/>
+      </svg>
+    </button>
+  </header>
+  <nav aria-label="设置分类">
+    <button data-page="general" aria-pressed="true">通用</button>
+    <button data-page="charts" aria-pressed="false">图表</button>
+    <button data-page="providers" aria-pressed="false">供应商</button>
+    <button data-page="about" aria-pressed="false">关于</button>
+  </nav>
+  <main></main>
+  <template id="reset-parameter">
+    <button type="button" class="reset-item">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3 4v6h6M3.5 10a8.5 8.5 0 1 1 .9 6"/>
+      </svg>
+    </button>
+  </template>
+  <template id="about">
+    <div class="about-brand">
+      <img src="../assets/icon.png" width="64" height="64" alt="">
+      <h2>Quota Deck</h2>
+      <span id="version"></span>
+    </div>
+    <div class="panel">
+      <a class="row" id="github" data-destination="github">
+        <span>GitHub</span>
+        <span class="repo-name">Moyf/quota-deck</span>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12 12 4M4 4h8v8"/></svg>
+      </a>
+      <button class="row" data-destination="app">
+        打开本地文件夹
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3h5l1.6 2h6.4v8h-13z"/></svg>
+      </button>
+      <button class="row" data-destination="data">
+        打开本地数据文件夹
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 3h5l1.6 2h6.4v8h-13z"/></svg>
+      </button>
+    </div>
+  </template>
+  <script src="settings.js"></script>
+</body>
+</html>

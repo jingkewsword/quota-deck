@@ -19,7 +19,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 mod draft;
-pub use draft::{AuthHeader, SupplierDraft};
+pub use draft::{AuthHeader, SlotDraft, SupplierDraft};
 
 const CONFIG_LIMIT: usize = 128 * 1024;
 const VAULT: &str = "io.github.jingkewsword.quota-deck-rust/extra/";

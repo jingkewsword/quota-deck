@@ -17,9 +17,9 @@ function createExtraHistory() {
       }
       byProvider.set(id, samples.slice(-MAX_SAMPLES))
     },
-    series(id, win, predictRate = false) {
+    series(id, win, predictRate = false, tuning) {
       if (!Number.isFinite(win?.resetAt) || !Number.isFinite(win?.periodMs) || win.periodMs <= 0 || win.periodMs > WEEK_MS) return null
-      return buildSeries(byProvider.get(id) || [], win, predictRate)
+      return buildSeries(byProvider.get(id) || [], win, predictRate, false, tuning)
     }
   }
 }
