@@ -11,6 +11,14 @@
   const storeKey = 'quota-deck-rust-display-v1'
   let saved = {}
   try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} } catch {}
+  const pages = ['通用','图表','供应商','关于']
+  let page = pages.includes(saved.settingsPage) ? saved.settingsPage : pages[0]
+  const defaults = {enabled:false, historyDays:14, sigmaMinutes:90, halfLifeDays:3}
+  const weighted = {...defaults, enabled:saved.weighted?.enabled===true}
+  for (const [key,choices] of Object.entries({historyDays:[7,14,28], sigmaMinutes:[30,90,180], halfLifeDays:[1,3,7]})) {
+    if (choices.includes(saved.weighted?.[key])) weighted[key] = saved.weighted[key]
+  }
+  let smoothMinutes = [0,10,20,60].includes(saved.smoothMinutes) ? saved.smoothMinutes : 20
   const state = {
     disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
     intervalMinutes: Number.isInteger(saved.intervalMinutes) ? Math.max(1, Math.min(60, saved.intervalMinutes)) : 5,
@@ -53,7 +61,7 @@
           const display = displayFor(source)
           const result = await invoke('refresh_extra_source', {
             id:source.id, revision:source.revision, intervalMinutes:state.intervalMinutes,
-            showBalance:display.balance, showRate:display.rate
+            smoothMinutes, showBalance:display.balance, showRate:display.rate
           })
           if (state.disconnected || epoch!==liveEpoch || result.source?.revision!==source.revision) return
           extraResults.set(source.id,result.provider)
@@ -120,6 +128,7 @@
   document.getElementById('surface').append(note)
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
+      settingsPage:page, weighted, smoothMinutes,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
     })) } catch {}
@@ -152,7 +161,7 @@
     try {
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
-        previous, intervalMinutes:state.intervalMinutes
+        previous, weighted:{...weighted}, smoothMinutes, intervalMinutes:state.intervalMinutes
       })
       if (version === chartVersion && !state.disconnected) state.charts = plots
     } catch {
@@ -323,11 +332,32 @@
     panel.replaceChildren()
     const caption = document.createElement('strong')
     caption.textContent='Rust 预览设置'
-    panel.append(caption)
+    const nav = document.createElement('nav')
+    const sections = new Map()
+    function activate(title) {
+      page = title
+      for (const [name, {tab, section}] of sections) {
+        section.hidden = name !== page
+        tab.setAttribute('aria-pressed',String(!section.hidden))
+      }
+      panel.scrollTop = 0
+    }
+    panel.append(caption,nav)
+    for (const title of pages) {
+      const tab = button(title,title,()=>{activate(title);persisted()})
+      const section = document.createElement('section')
+      nav.append(tab)
+      panel.append(section)
+      sections.set(title,{tab,section})
+    }
+    activate(page)
+    const [general, charts, providers, about] = [...sections.values()].map(p=>p.section)
+    about.textContent='Quota Deck · Tauri / WebView2 · MIT · Shift + F10 打开设置'
+    let group = general
     const row = (title, control) => {
       const label=document.createElement('label')
       label.append(title,control)
-      panel.append(label)
+      group.append(label)
     }
     const select = (title, values, current, fn) => {
       const s=document.createElement('select')
@@ -353,18 +383,55 @@
       patch({visible:enabled?[...new Set([...state.preferences.visible,id])]:state.preferences.visible.filter(x=>x!==id)})
       panel.close(); showSettings()
     })
+    check('窗口置顶',state.alwaysOnTop,v=>{state.alwaysOnTop=v; persisted(); doWindow(w=>w.setAlwaysOnTop(v),false); emit()})
+    group = charts
     for (const [key,label] of [['balanceChart','余额图'],['rateChart','消耗速率图']])
       select(label,window.QdPrefs.CHART_HEIGHTS,p[key],v=>patch({[key]:v}))
     for (const [key,label] of [['showMcp','显示 MCP'],['codexDaily','显示日建议'],['showForecast','显示预测'],
       ['showRecommended','显示参考消耗'],['showLastWeek','显示上周用量'],['rateLogScale','对数刻度']])
       check(label,p[key],v=>patch({[key]:v}))
     select('每日消耗量',window.QdPrefs.DAILY_USAGE_MODES,p.dailyUsageMode,v=>patch({dailyUsageMode:v}))
+    select('蓝线平滑',{0:'关闭',10:'10 分钟',20:'20 分钟',60:'60 分钟'},smoothMinutes,v=>{
+      smoothMinutes=Number(v); persisted(); updatePlots()
+    })
     select('Codex 消耗预测',modes,mode,v=>{
       mode=v
       persisted()
       updatePlots()
+      updateOptions()
     })
-    check('窗口置顶',state.alwaysOnTop,v=>{state.alwaysOnTop=v; persisted(); doWindow(w=>w.setAlwaysOnTop(v),false); emit()})
+    const algorithm = document.createElement('div')
+    const params = document.createElement('div')
+    charts.append(algorithm,params)
+    function updateOptions() {
+      algorithm.hidden = mode !== 'complex'
+      params.hidden = algorithm.hidden || !weighted.enabled
+    }
+    group = algorithm
+    select('复杂预测算法',{calendar:'日历周期',weighted:'近期加权'},weighted.enabled?'weighted':'calendar',v=>{
+      weighted.enabled = v==='weighted'
+      persisted(); updateOptions(); updatePlots()
+    })
+    group = params
+    for (const [key,label,values] of [
+      ['historyDays','历史回看',{7:'7 天',14:'14 天',28:'28 天'}],
+      ['sigmaMinutes','时段平滑半径',{30:'30 分钟',90:'90 分钟',180:'180 分钟'}],
+      ['halfLifeDays','权重半衰期',{1:'1 天',3:'3 天',7:'7 天'}]
+    ]) select(label,values,weighted[key],v=>{weighted[key]=Number(v); persisted(); updatePlots()})
+    updateOptions()
+    charts.append(button('重置计算参数','恢复平滑与加权参数',()=>{
+      Object.assign(weighted,defaults)
+      smoothMinutes=20
+      persisted(); updatePlots(); panel.close(); showSettings()
+    }))
+    group = providers
+    for (const [id,name] of [['codex','Codex'],['glm','GLM'],...state.extraProviders.map(s=>[s.id,s.name])]) {
+      const p = state.providers[id]
+      const stamp = p?.dataAt ? window.QuotaFormat.formatDateTime(p.dataAt) : ''
+      const result = document.createElement('small')
+      result.textContent = name+' · '+(p?.error || (stamp ? '已更新' : '等待查询'))+' '+stamp
+      providers.append(result)
+    }
     if (invoke) {
       const status = document.createElement('small')
       status.setAttribute('role','status')
@@ -404,18 +471,18 @@
       const saveKey = button('保存 GLM Key','保存到 Windows 凭据管理器',()=>changeKey(true))
       const clearKey = button('清除本机 GLM Key','清除 Rust 版保存的 GLM Key',()=>changeKey(false))
       key.disabled = saveKey.disabled = clearKey.disabled = true
-      panel.append(key,saveKey,clearKey,status)
+      providers.append(key,saveKey,clearKey,status)
       void refreshKeyStatus().catch(()=>{status.textContent='无法读取 Windows 凭据状态'})
       const imported = document.createElement('small')
       imported.setAttribute('role','status')
-      panel.append(button('沿用原版显示设置','只读原版显示设置，不读取任何账号或密钥',async()=>{
+      general.append(button('沿用原版显示设置','只读原版显示设置，不读取任何账号或密钥',async()=>{
         try {
           inheritDisplay(await invoke('read_electron_display'))
           panel.close()
           showSettings()
         } catch { imported.textContent='未找到可读的原版显示设置；Rust 设置未改动' }
       }),imported)
-      customSection(panel)
+      customSection(providers)
     }
     panel.append(button('完成','关闭设置',()=>panel.close()))
     panel.showModal()

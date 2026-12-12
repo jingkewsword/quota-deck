@@ -18,6 +18,7 @@ fn series(
     now: u64,
     interval: u64,
     plots: &[RatePlot],
+    smooth_minutes: u16,
 ) -> Vec<Value> {
     meters(data)
         .filter_map(|meter| {
@@ -84,7 +85,8 @@ fn series(
             Some(json!({
                 "id":id, "start":span.start, "end":span.end, "lastWeek":previous,
                 "balance":balance, "gaps":gaps, "resets":resets, "daily":daily,
-                "rate":rate::measured_rates(&history.runs),
+                "rate":rate::measured_rates_with_smoothing(&history.runs,smooth_minutes),
+                "lookbackMs":green.map(|line|line.lookback_ms),
                 "forecastRate": green.map(|line| line.rate_per_hour),
                 "preliminary":green.is_some_and(|line| line.preliminary),
                 "guide":guide
@@ -93,7 +95,15 @@ fn series(
         .collect()
 }
 
-pub fn codex(snapshot: &Value, mode: Mode, previous: bool, now: u64, interval: u64) -> Vec<Value> {
+pub fn codex(
+    snapshot: &Value,
+    mode: Mode,
+    previous: bool,
+    now: u64,
+    interval: u64,
+    weighted: quota_deck_forecast::WeightedOptions,
+    smooth_minutes: u16,
+) -> Vec<Value> {
     let rows = snapshot["history"]
         .as_array()
         .map(Vec::as_slice)
@@ -102,7 +112,8 @@ pub fn codex(snapshot: &Value, mode: Mode, previous: bool, now: u64, interval: u
     let plots = if previous || mode == Mode::Off || !provider["error"].is_null() {
         Vec::new()
     } else {
-        quota_deck_forecast::calculate(snapshot, mode, now).unwrap_or_default()
+        quota_deck_forecast::calculate_with_options(snapshot, mode, now, weighted)
+            .unwrap_or_default()
     };
     if provider["data"]["windows"].is_array() {
         return series(
@@ -113,6 +124,7 @@ pub fn codex(snapshot: &Value, mode: Mode, previous: bool, now: u64, interval: u
             now,
             interval,
             &plots,
+            smooth_minutes,
         );
     }
     // History-only records omit the display label. Never reuse an old live snapshot.
@@ -125,11 +137,20 @@ pub fn codex(snapshot: &Value, mode: Mode, previous: bool, now: u64, interval: u
             w["label"] = json!("Codex");
         }
     }
-    series(&data, rows, Some(snapshot), previous, now, interval, &[])
+    series(
+        &data,
+        rows,
+        Some(snapshot),
+        previous,
+        now,
+        interval,
+        &[],
+        smooth_minutes,
+    )
 }
 
-pub fn supplier(data: &Value, rows: &[Value], now: u64) -> Vec<Value> {
-    series(data, rows, None, false, now, 0, &[])
+pub fn supplier(data: &Value, rows: &[Value], now: u64, smooth_minutes: u16) -> Vec<Value> {
+    series(data, rows, None, false, now, 0, &[], smooth_minutes)
 }
 
 #[cfg(test)]
@@ -151,22 +172,39 @@ mod tests {
             .collect();
         let snapshot =
             json!({"providers":{"codex":{"dataAt":now,"data":data(48)}},"history":history});
-        let current = codex(&snapshot, Mode::Simple, false, now, 5);
+        let current = codex(
+            &snapshot,
+            Mode::Simple,
+            false,
+            now,
+            5,
+            Default::default(),
+            20,
+        );
         let chart = &current[0];
         assert_eq!(chart["preliminary"], true);
+        assert_eq!(chart["lookbackMs"], 14_400_000);
         assert_eq!(chart["rate"][0][0][1], 3.);
         assert!(!chart["daily"].as_array().unwrap().is_empty());
         assert!(chart["guide"].as_array().unwrap().len() >= 2);
-        let off = codex(&snapshot, Mode::Off, false, now, 5);
+        let off = codex(&snapshot, Mode::Off, false, now, 5, Default::default(), 20);
         assert_eq!(off[0]["guide"], json!([]));
         assert_eq!(off[0]["rate"], chart["rate"]);
         assert_eq!(off[0]["forecastRate"], chart["forecastRate"]);
-        let prior = codex(&snapshot, Mode::Complex, true, now, 5);
+        let prior = codex(
+            &snapshot,
+            Mode::Complex,
+            true,
+            now,
+            5,
+            Default::default(),
+            20,
+        );
         assert_eq!(prior[0]["lastWeek"], true);
         assert_eq!(prior[0]["balance"], json!([]));
         assert!(prior[0]["forecastRate"].is_null());
         assert_eq!(prior[0]["guide"], json!([]));
-        let extra = supplier(&data(48), snapshot["history"].as_array().unwrap(), now);
+        let extra = supplier(&data(48), snapshot["history"].as_array().unwrap(), now, 20);
         assert_eq!(extra[0]["rate"], chart["rate"]);
         assert!(extra[0]["forecastRate"].is_null());
     }

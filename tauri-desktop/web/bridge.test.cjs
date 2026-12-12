@@ -175,9 +175,14 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   bridge.preferences({rateChart:'medium'})
   await live.events.click()
   bridge.menu()
-  const control=dialog.children.find(row=>row.children[0]==='Codex 消耗预测').children[1]
+  const control=all(dialog).find(row=>row.children?.[0]==='Codex 消耗预测').children[1]
   control.value='complex'
   control.events.change()
+  const algo=all(dialog).find(row=>row.children?.[0]==='复杂预测算法').children[1]
+  algo.value='weighted'
+  algo.events.change()
+  assert.equal(calls.at(-1)[1].weighted.enabled,true)
+  assert.equal(calls.at(-1)[1].weighted.halfLifeDays,3)
   bridge.preferences({showLastWeek:true})
   bridge.preferences({showLastWeek:false})
   release([{id:'old'}])

@@ -6,3 +6,11 @@ dialog small { display:block; margin-block:8px; color:#c2c9d5; line-height:1.35 
 dialog button { width:auto; padding-inline:10px }
 .rust-history-note { color:inherit; text-align:center; font-size:11px; padding:4px }
 #footer .footer-actions button:first-child { min-width:32px }
+dialog nav { display:flex; flex-wrap:wrap; gap:4px; margin-block:10px; position:sticky; top:0; background:#23272f; z-index:1 }
+dialog nav button { flex:1; padding:5px; border:1px solid transparent; border-radius:6px }
+dialog nav button[aria-pressed=true] { background:#33443e; color:#80e9b1; border-color:#487561 }
+dialog [hidden] { display:none }
+dialog section { padding-block:6px; overflow-wrap:anywhere }
+dialog select { max-width:55% }
+dialog section > small { text-align:left }
+#tooltip { white-space:pre-line }

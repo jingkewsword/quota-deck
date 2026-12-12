@@ -135,6 +135,7 @@ mod desktop {
     }
     #[tauri::command]
     async fn refresh_extra_source(
+        smooth_minutes: u16,
         show_balance: bool,
         show_rate: bool,
         interval_minutes: u64,
@@ -159,7 +160,8 @@ mod desktop {
         result["charts"] = json!(charts::supplier(
             &result["provider"]["data"],
             rows,
-            providers::clock()
+            providers::clock(),
+            smooth_minutes,
         ));
         Ok(result)
     }
@@ -230,6 +232,8 @@ mod desktop {
     async fn codex_charts(
         state: tauri::State<'_, AppState>,
         mode: Mode,
+        weighted: quota_deck_forecast::WeightedOptions,
+        smooth_minutes: u16,
         previous: bool,
         interval_minutes: u64,
     ) -> Result<Vec<Value>, &'static str> {
@@ -244,6 +248,8 @@ mod desktop {
                 previous,
                 providers::clock(),
                 interval_minutes.clamp(1, 60),
+                weighted,
+                smooth_minutes,
             )
         })
         .await
