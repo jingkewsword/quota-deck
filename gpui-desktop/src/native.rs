@@ -1,4 +1,5 @@
 mod settings;
+mod weekly_report;
 mod analysis;
 use quota_app::{Analysis, Dataset, Options, refresh::Supplier, supplier::Suppliers};
 use crate::{
@@ -93,6 +94,7 @@ struct Deck {
     extras: Arc<ExtraService>,
     suppliers: Vec<Supplier>,
     extra_history: Suppliers,
+    collector: Arc<quota_app::collector::Collector>,
     busy: bool,
     refresh_queued: bool,
     gesture: WindowGesture,
@@ -821,28 +823,6 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .text_size(px(10.)).text_color(dim).child("需连续有效采样满 30 分钟"))))
     }
 
-    fn previous_window(&self, meter: &Meter, at: u64, cx: &mut Context<Self>) -> impl IntoElement {
-        let dim = self.muted();
-        let span = Span::for_meter(meter, true);
-        let mut block = div().flex().flex_col().gap(px(2.))
-            .child(div().text_size(px(12.)).child(format!("{} · 上周", meter.label)));
-        let Some(span) = span else {
-            return block.child(div().text_size(px(10.)).text_color(dim).child("缺少当前窗口时间，无法定位上周"));
-        };
-        if self.chart { block = block.child(self.chart(meter, at, true, None, cx)); }
-        if self.shell.rate_chart { block = block.child(self.rate_chart(meter, at, None, true, None, cx)); }
-        if !self.chart && !self.shell.rate_chart {
-            let days = self.analyzed("codex", meter, true).map(|a| a.facts.daily.as_slice()).unwrap_or_default();
-            let label = if days.is_empty() { "上周暂无连续有效采样".into() } else {
-                format!("已记录消耗 {:.2}%", days.iter().map(|day| day.used).sum::<f64>())
-            };
-            block = block.child(div().text_size(px(10.)).text_color(dim).child(label));
-        }
-        let start = chart_parity::local_reset_label(span.start).unwrap_or_default();
-        let end = chart_parity::local_reset_label(span.end).unwrap_or_default();
-        block.child(div().flex().justify_between().bg(rgba(0x565b6555)).px(px(3.)).text_size(px(10.))
-            .text_color(dim).child(start).child(end))
-    }
     fn card(&self, title: &str) -> Div {
         self.card_frame().child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title.to_owned()))
     }
@@ -950,10 +930,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             QuickAction::Predict(mode) => self.change_mode(mode, cx),
             QuickAction::RateGuide => self.shell.show_recommended = !self.shell.show_recommended,
             QuickAction::DailyUsage(mode) => self.shell.daily_usage_mode = mode,
-            QuickAction::LastWeek => {
-                self.shell.show_last_week = !self.shell.show_last_week;
-                self.rebuild_analysis(cx);
-            }
+            QuickAction::LastWeek => { self.open_weekly_report(window, cx); return; }
             QuickAction::RateLog => self.shell.rate_log_scale = !self.shell.rate_log_scale,
             QuickAction::Footer => self.shell.footer_floating = !self.shell.footer_floating,
             QuickAction::BalanceSize(height) => {
@@ -1146,16 +1123,12 @@ impl Render for Deck {
             }
             let at = now();
             for m in model::meters(&codex["data"]) {
-                if self.shell.show_last_week {
-                    cd = cd.child(self.previous_window(&m, at, cx));
-                    continue;
-                }
                 let credit = Span::for_meter(&m, false)
                     .and_then(|s| CreditView::available(s, &codex["data"], at))
                     .filter(|_| self.chart || self.shell.rate_chart);
                 let focus = credit.and_then(|v| v.focus(self.zoom));
                 let days = match (m.reset_at, m.period_ms) {
-                    _ if focus.is_some() => focus.unwrap().ticks(at),
+                    _ if focus.is_some() => focus.map(|v| v.ticks(at)).unwrap_or_default(),
                     (Some(end), Some(period)) if period == 5 * 3_600_000 =>
                         chart_parity::hour_segments(end, period, at),
                     (Some(end), Some(period)) if self.shell.codex_daily && period == 7 * 24 * 3_600_000 =>
@@ -1395,7 +1368,6 @@ impl Render for Deck {
         let hidden = self.shell.hidden.clone();
         let visible = menu_providers.iter().filter(|(id, _)| !hidden.contains(id)).count();
         let daily = self.shell.codex_daily;
-        let show_last_week = self.shell.show_last_week;
         let chart = self.chart;
         let balance = self.show_balance_forecast;
         let backfill = self.shell.balance_backfill;
@@ -1533,7 +1505,7 @@ impl Render for Deck {
                     .submenu("Codex", window, cx, {
                         let deck = menu_deck.clone();
                         move |menu, _, _| menu.item(menu_item(deck.clone(), QuickAction::Dates, "按天显示".into(), daily, true))
-                            .item(menu_item(deck.clone(), QuickAction::LastWeek, "显示上周用量".into(), show_last_week, true))
+                            .item(menu_item(deck.clone(), QuickAction::LastWeek, "上周用量与导出…".into(), false, true))
                     })
                     .submenu("余额趋势图", window, cx, {
                         let deck = menu_deck.clone();
@@ -1644,6 +1616,7 @@ pub fn run() {
                         extras: Arc::new(ExtraService::default()),
                         suppliers: vec![],
                         extra_history: Default::default(),
+                        collector: Arc::default(),
                         busy: false,
                         refresh_queued: false,
                         gesture: WindowGesture::default(),

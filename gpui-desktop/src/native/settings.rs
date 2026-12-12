@@ -102,12 +102,8 @@ impl Deck {
                     deck.save_shell(); settings.refresh(); cx.notify();
                 }))
         }));
-        let last_week = div().child(self.setting_button("previous-week", "显示上周用量", self.shell.show_last_week)
-            .on_click(cx.listener(|deck, _, settings, cx| {
-                deck.shell.show_last_week = !deck.shell.show_last_week;
-                deck.rebuild_analysis(cx);
-                deck.save_shell(); settings.refresh(); cx.notify();
-            })));
+        let last_week = div().child(self.setting_button("previous-week", "打开上周用量与导出", false)
+            .on_click(cx.listener(|deck, _, settings, cx| deck.open_weekly_report(settings, cx))));
         let consumption = div().children(sizes.into_iter().enumerate().map(|(index, (label, height))| {
             let selected = height.map_or(!self.shell.rate_chart, |h| self.shell.rate_chart && self.shell.rate_height == h);
             self.setting_button(SharedString::from(format!("rate-size-{index}")), label, selected)
@@ -267,6 +263,7 @@ enum SupplierAction { Inspect, Authorize, Test, Revoke }
 impl SettingsPanel {
     fn select_supplier(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending { return; }
+        self.form.reset_editor(window,cx);
         self.selected = Some(id);
         self.review = None;
         self.status.clear();
@@ -292,8 +289,9 @@ impl SettingsPanel {
         if self.fixture {
             match action {
                 SupplierAction::Inspect => {
-                    self.review = Some(serde_json::json!({"source":source,"header":"X-API-Key","addresses":["192.0.2.1"],"binding":"synthetic-binding"}));
-                    self.status = "合成测试 · 192.0.2.1 · 不发起网络请求".into();
+                    let header = self.form.fixture_header(&id);
+                    self.status = format!("合成测试 · {} · {header} · 192.0.2.1 · 不发起网络请求",source["url"].as_str().unwrap_or_default());
+                    self.review = Some(serde_json::json!({"source":source,"header":header,"addresses":["192.0.2.1"],"binding":"synthetic-binding"}));
                 }
                 SupplierAction::Authorize if key.as_deref().is_some_and(|s| !s.is_empty()) => {
                     if let Some(source) = self.sources.iter_mut().find(|source| source["id"] == id) { source["saved"] = true.into(); }
@@ -387,6 +385,7 @@ impl Render for SettingsPanel {
                     .rounded(px(7.)).border_1().border_color(accent).text_color(accent).px(px(10.)).py(px(5.)).child("＋ 添加供应商")
                     .on_click(cx.listener(|panel,_,window,cx|{
                         if panel.pending {return}
+                        panel.form.reset_editor(window,cx);
                         panel.selected=None; panel.review=None; panel.status.clear();
                         panel.key.update(cx,|key,cx| key.set_value("",window,cx));
                         cx.notify();
@@ -404,8 +403,9 @@ impl Render for SettingsPanel {
                     .child(format!("{name} · {state}"))
                     .on_click(cx.listener(move |panel, _, window, cx| panel.select_supplier(id.clone(), window, cx))))
             }))))
-            .when(self.selected.is_none(), |el| el.child(self.new_supplier_form(line,muted,accent,cx)))
-            .when_some(self.selected.clone(), |el, id| el
+            .when(self.selected.is_none() || self.form.editing, |el| el.child(self.new_supplier_form(line,muted,accent,cx)))
+            .when(self.selected.is_some() && !self.form.editing, |el| el.child(self.manage_supplier(line,muted,cx)))
+            .when_some(self.selected.clone().filter(|_| !self.form.editing && !self.form.deleting), |el, id| el
                 .child(div().text_size(px(12.)).text_color(muted).child(self.sources.iter().find(|s|s["id"]==id)
                     .and_then(|s|s["url"].as_str()).unwrap_or_default().to_string()))
                 .when(self.review.is_none(), |el| el.child(div().text_size(px(12.)).text_color(muted).child("先核对目标地址，再填写或更换 API Key。")))

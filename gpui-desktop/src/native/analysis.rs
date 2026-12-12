@@ -29,7 +29,7 @@ impl Deck {
                 Mode::Off
             },
             weighted: self.shell.weighted,
-            previous: self.shell.show_last_week,
+            previous: false,
             interval_minutes: self.shell.refresh_minutes,
             smooth_minutes: self.shell.smooth_minutes,
         };
@@ -134,7 +134,7 @@ impl Deck {
         let extras = self.extras.clone();
         let interval = self.shell.refresh_minutes;
         let supplier_revision = self.supplier_revision;
-        let task = rt.spawn(quota_app::refresh::all(extras, profile(), interval));
+        let task = rt.spawn(quota_app::refresh::all(self.collector.clone(), extras, profile(), interval));
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or(Err("额度查询已中止"));
             let _ = this.update(cx, |this, cx| {
