@@ -1,7 +1,7 @@
 //! Native capabilities behind the upstream settings page and tray.
 use crate::{desktop::electron_dir, shell};
 use quota_deck_rust::extra_service::{AuthHeader, ExtraService, SlotDraft, SupplierDraft};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
 #[tauri::command]
@@ -60,40 +60,104 @@ pub async fn open_settings(app: AppHandle) -> Result<(), &'static str> {
     Ok(())
 }
 
+// The editor exchanges only the fields supported by the shared lossless draft.
+// Missing fields must not silently disable a previously configured window.
+fn parse_draft(draft: &Value) -> Result<SupplierDraft, &'static str> {
+    fn field(row: &Value, key: &str) -> Result<String, &'static str> {
+        row[key]
+            .as_str()
+            .filter(|value| value.len() <= 2048)
+            .map(str::to_owned)
+            .ok_or("供应商字段缺失或过长")
+    }
+    fn slot(row: &Value) -> Result<SlotDraft, &'static str> {
+        Ok(SlotDraft {
+            used: field(row, "used")?,
+            limit: field(row, "limit")?,
+            reset: field(row, "reset")?,
+            hours: field(row, "hours")?,
+        })
+    }
+    let optional = |key: &str| match draft.get(key) {
+        Some(Value::Null) => Ok(None),
+        Some(row) => slot(row).map(Some),
+        None => Err("供应商窗口配置不完整"),
+    };
+    let header = match field(draft, "header")?.as_str() {
+        "bearer" => AuthHeader::Bearer,
+        "raw" => AuthHeader::Authorization,
+        "api" => AuthHeader::ApiKey,
+        _ => return Err("认证方式无效"),
+    };
+    Ok(SupplierDraft {
+        name: field(draft, "name")?,
+        url: field(draft, "url")?,
+        header,
+        primary: slot(&draft["primary"])?,
+        weekly: optional("weekly")?,
+        monthly: optional("monthly")?,
+    })
+}
+
+fn editor_fields(draft: &SupplierDraft) -> Value {
+    let slot =
+        |s: &SlotDraft| json!({"used":s.used, "limit":s.limit, "reset":s.reset, "hours":s.hours});
+    let header = match draft.header {
+        AuthHeader::Bearer => "bearer",
+        AuthHeader::Authorization => "raw",
+        AuthHeader::ApiKey => "api",
+    };
+    json!({
+        "name":draft.name, "url":draft.url, "header":header,
+        "primary":slot(&draft.primary),
+        "weekly":draft.weekly.as_ref().map(slot),
+        "monthly":draft.monthly.as_ref().map(slot)
+    })
+}
+
 #[tauri::command]
 pub fn add_source(
     app: AppHandle,
     service: tauri::State<'_, ExtraService>,
     draft: Value,
 ) -> Result<Value, &'static str> {
-    let field = |key: &str| {
-        draft[key]
-            .as_str()
-            .filter(|v| v.len() <= 2048)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let header = match field("header").as_str() {
-        "bearer" => AuthHeader::Bearer,
-        "raw" => AuthHeader::Authorization,
-        "api" => AuthHeader::ApiKey,
-        _ => return Err("认证方式无效"),
-    };
-    service.add_source(
-        &electron_dir(&app)?,
-        &SupplierDraft {
-            name: field("name"),
-            url: field("url"),
-            header,
-            primary: SlotDraft {
-                used: field("used"),
-                limit: field("limit"),
-                reset: field("reset"),
-                hours: field("hours"),
-            },
-            ..Default::default()
-        },
-    )
+    service.add_source(&electron_dir(&app)?, &parse_draft(&draft)?)
+}
+
+#[tauri::command]
+pub fn source_draft(
+    app: AppHandle,
+    service: tauri::State<'_, ExtraService>,
+    id: String,
+    revision: String,
+) -> Result<Value, &'static str> {
+    let draft = service.source_draft(&electron_dir(&app)?, &id, &revision)?;
+    Ok(editor_fields(&draft))
+}
+
+#[tauri::command]
+pub fn edit_source(
+    app: AppHandle,
+    service: tauri::State<'_, ExtraService>,
+    id: String,
+    revision: String,
+    draft: Value,
+) -> Result<(), &'static str> {
+    service.edit_source(&electron_dir(&app)?, &id, &revision, &parse_draft(&draft)?)?;
+    crate::desktop::invalidate_source(&app, &id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_source(
+    app: AppHandle,
+    service: tauri::State<'_, ExtraService>,
+    id: String,
+    revision: String,
+) -> Result<(), &'static str> {
+    service.delete_source(&electron_dir(&app)?, &id, &revision)?;
+    crate::desktop::invalidate_source(&app, &id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -206,28 +270,60 @@ fn append_item(
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn append_actions(
+    app: &AppHandle,
+    menu: &tauri::menu::Menu<tauri::Wry>,
+    items: &[Value],
+) -> tauri::Result<()> {
+    use tauri::menu::PredefinedMenuItem;
+    for item in items.iter().take(32) {
+        if matches!(
+            item["id"].as_str(),
+            Some("visible" | "appearance" | "settings")
+        ) {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        append_item(app, item, 0, &|v| menu.append(v))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn sync_tray(app: AppHandle, items: Vec<Value>, summary: String) -> Result<(), String> {
     #[cfg(windows)]
     if let Some(tray) = app.tray_by_id("widget") {
-        use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+        use tauri::menu::{Menu, MenuItem};
         let error = |_: tauri::Error| "托盘菜单不可用".to_string();
         let menu = Menu::new(&app).map_err(error)?;
         let show =
             MenuItem::with_id(&app, "show", "显示面板", true, None::<&str>).map_err(error)?;
         menu.append(&show).map_err(error)?;
-        for item in items.iter().take(32) {
-            if matches!(
-                item["id"].as_str(),
-                Some("visible" | "appearance" | "settings")
-            ) {
-                menu.append(&PredefinedMenuItem::separator(&app).map_err(error)?)
-                    .map_err(error)?;
-            }
-            append_item(&app, item, 0, &|v| menu.append(v)).map_err(error)?;
-        }
+        append_actions(&app, &menu, &items).map_err(error)?;
         tray.set_menu(Some(menu)).map_err(error)?;
         tray.set_tooltip(Some(summary)).map_err(error)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_round_trip_requires_explicit_window_removal() {
+        let mut fields = json!({
+            "name":"Example", "url":"https://example.org/usage", "header":"api",
+            "primary":{"used":"data.0.used","limit":"data.0.limit","reset":"reset","hours":"5"},
+            "weekly":{"used":"weekly","limit":"","reset":"week_reset","hours":"168"},
+            "monthly":{"used":"monthly","limit":"","reset":"month_reset","hours":"720"}
+        });
+        let draft = parse_draft(&fields).unwrap();
+        assert!(draft.preview().is_ok());
+        assert_eq!(editor_fields(&draft), fields);
+        fields.as_object_mut().unwrap().remove("weekly");
+        assert!(parse_draft(&fields).is_err());
+        fields["weekly"] = Value::Null;
+        assert_eq!(editor_fields(&parse_draft(&fields).unwrap()), fields);
+    }
 }

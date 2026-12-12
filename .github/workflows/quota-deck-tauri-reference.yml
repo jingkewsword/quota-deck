@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: 24
       - name: Test the reference bridge
-        run: node --test web/bridge.test.cjs
+        run: node --test web/bridge.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs
       - name: Test Tauri window state and build the reference executable
         run: |
           cargo test --locked --bin quota-deck-tauri

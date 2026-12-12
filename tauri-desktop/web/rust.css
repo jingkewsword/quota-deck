@@ -12,3 +12,17 @@
 .settings dialog input,.settings dialog select {font:inherit;color:inherit;border:1px solid var(--card-border);background:rgb(var(--panel-rgb));border-radius:7px;padding:7px;min-width:0}
 .settings dialog .actions,.settings .choices {flex-wrap:wrap}
 .settings-notice {position:fixed;bottom:12px;left:5%;right:5%;text-align:center;background:rgb(var(--panel-rgb));padding:10px;border:1px solid var(--card-border);border-radius:10px}
+
+.week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
+.week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
+.week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
+.actual-pace {color:#74b5ff}
+.target-pace {color:#e5bd72;margin-inline-start:7px}
+body[data-theme=light] .actual-pace {color:#1564ad}
+body[data-theme=light] .target-pace {color:#936115}
+.chart-caption {align-items:baseline;flex-wrap:wrap}
+.chart-caption .chart-value {margin-left:auto}
+.chart-gap-line.chart-backfill {stroke-dasharray:2 1.5}
+.chart-credit-mean {stroke:#d39a39;stroke-opacity:.58;stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
+.chart-recommended {stroke-opacity:.85}
+.provider-card.dragging {position:relative;z-index:5;will-change:transform}

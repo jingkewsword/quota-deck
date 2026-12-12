@@ -2,6 +2,10 @@
 
 #[cfg(any(feature = "desktop", test))]
 mod charts;
+#[cfg(any(feature = "desktop", test))]
+mod fit;
+#[cfg(any(feature = "desktop", test))]
+mod weekly_report;
 
 #[cfg(not(feature = "desktop"))]
 fn main() {}
@@ -33,12 +37,18 @@ mod desktop {
         sync::atomic::{AtomicBool, Ordering},
     };
     use tauri::Manager;
-    struct AppState {
+    pub(crate) struct AppState {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
         client: Client,
-        snapshot: Mutex<Option<Arc<Dataset>>>,
+        pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
+    }
+    pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
+        let state = app.state::<AppState>();
+        if let Ok(mut cache) = state.suppliers.lock() {
+            cache.remove(id);
+        };
     }
     struct Busy<'a>(&'a AtomicBool);
     impl Drop for Busy<'_> {
@@ -143,12 +153,13 @@ mod desktop {
     }
     #[tauri::command]
     async fn clear_extra_source(
-        state: tauri::State<'_, AppState>,
+        app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
         id: String,
     ) -> Result<(), &'static str> {
         service.revoke(&id).await?;
-        clear_charts(state, Some(id))
+        invalidate_source(&app, &id);
+        Ok(())
     }
     #[tauri::command]
     async fn refresh_extra_source(
@@ -163,7 +174,10 @@ mod desktop {
         revision: String,
     ) -> Result<Value, &'static str> {
         let state = app.state::<AppState>();
-        let _lease = state.collector.active().ok_or("只读模式，未查询自定义供应商")?;
+        let _lease = state
+            .collector
+            .active()
+            .ok_or("只读模式，未查询自定义供应商")?;
         let result =
             quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
@@ -307,7 +321,8 @@ mod desktop {
     }
 
     #[tauri::command]
-    fn clear_charts(
+    async fn clear_charts(
+        app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
         id: Option<String>,
     ) -> Result<(), &'static str> {
@@ -315,6 +330,9 @@ mod desktop {
         if let Some(id) = id {
             suppliers.remove(&id);
         } else {
+            if let Some(report) = app.get_webview_window("report") {
+                let _ = report.destroy();
+            }
             state.collector.disconnect();
             *suppliers = Suppliers::default();
             *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
@@ -352,6 +370,14 @@ mod desktop {
                 test_source,
                 crate::settings::open_settings,
                 crate::settings::add_source,
+                crate::settings::source_draft,
+                crate::settings::edit_source,
+                crate::settings::delete_source,
+                crate::shell::widget_menu,
+                crate::fit::fit_widget_height,
+                crate::weekly_report::open_weekly_report,
+                crate::weekly_report::weekly_report_data,
+                crate::weekly_report::save_weekly_png,
                 crate::settings::widget_action,
                 crate::settings::sync_tray,
                 codex_charts,

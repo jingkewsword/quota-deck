@@ -226,7 +226,13 @@ test('only the explicit native smoke launch renders synthetic cards', async()=>{
 test('upstream pages and new source form stay local until explicitly authorized',async()=>{
   const {settings,dialog,calls,bridge}=mock((name,args)=>{
     if(name==='list_electron_sources')return []
-    if(name==='add_source'){ assert.equal(args.draft.used,'data.used');assert.ok(!('key' in args.draft));return {id:'example'} }
+    if(name==='add_source'){
+      assert.equal(args.draft.primary.used,'data.used')
+      assert.equal(args.draft.weekly,null)
+      assert.equal(args.draft.monthly,null)
+      assert.ok(!('key' in args.draft))
+      return {id:'example'}
+    }
     assert.fail(name)
   })
   await settings.read()
@@ -243,4 +249,84 @@ test('upstream pages and new source form stay local until explicitly authorized'
   assert.ok(read('dist/settings.html').includes('settings-bridge.js'))
   assert.equal(read('dist/quota.css'),read('../desktop/quota.css'))
   assert.equal(read('dist/settings.css'),read('../desktop/settings.css'))
+})
+
+test('custom editor preserves enabled windows, drops consent and confirms deletion at the current revision',async()=>{
+  const source={id:'new',name:'Example',url:'https://example.org/usage',revision:'first',saved:true}
+  const primary={used:'data.used',limit:'data.limit',reset:'data.reset',hours:'5'}
+  const weekly={...primary,used:'week.0.used',hours:'168'}
+  let removed=false
+  const {settings,dialog,calls,events,messages}=mock(name=>{
+    if(name==='smoke_test')return false
+    if(name==='list_electron_sources')return removed?[]:[{...source}]
+    if(name==='inspect_extra_source')return {source,addresses:['192.0.2.1'],header:'X-API-Key',binding:'binding'}
+    if(name==='source_draft')return {name:source.name,url:source.url,header:'api',primary,weekly,monthly:null}
+    if(name==='edit_source'){source.revision='second';source.saved=false;return}
+    if(name==='delete_source'){removed=true;return}
+    assert.fail(name)
+  })
+  await events.get('DOMContentLoaded')()
+  await settings.read()
+  settings.select('new:configure')
+  await tick()
+  const click=text=>label(dialog,text).events.click()
+  await click('核对地址')
+  const key=all(dialog).find(el=>el.type==='password')
+  key.value='synthetic-unused'
+  await click('编辑配置')
+  assert.equal(key.value,'')
+  assert.ok(!all(dialog).some(el=>el.type==='password'))
+  const monthly=label(dialog,'启用月额度').children[0]
+  assert.equal(label(dialog,'启用周额度').children[0].checked,true)
+  assert.equal(monthly.checked,false)
+  monthly.checked=true
+  monthly.events.change()
+  all(dialog).filter(el=>el.textContent==='已用字段')[2].children[0].value='month.used'
+  label(dialog,'HTTPS 接口').children[0].value='https://other.example.org/quota'
+  await click('保存配置')
+  const edit=calls.find(([name])=>name==='edit_source')[1]
+  assert.deepEqual(structuredClone(edit),{id:'new',revision:'first',draft:{
+    name:'Example',url:'https://other.example.org/quota',header:'api',primary,weekly,
+    monthly:{used:'month.used',limit:'',reset:'',hours:''}
+  }})
+  assert.equal(label(dialog,'保存并授权').disabled,true)
+  assert.ok(!JSON.stringify(messages).includes('synthetic-unused'))
+  assert.ok(!JSON.stringify(calls).includes('synthetic-unused'))
+  await click('删除供应商')
+  await click('取消')
+  assert.equal(removed,false)
+  await click('删除供应商')
+  assert.equal(removed,false)
+  await click('确认删除并忘记 Key')
+  assert.equal(removed,true)
+  assert.deepEqual(structuredClone(calls.find(([name])=>name==='delete_source')[1]),{id:'new',revision:'second'})
+  assert.equal(dialog.open,false)
+  assert.equal(messages.filter(m=>m.type==='changed'&&m.value==='new').length,2)
+})
+
+test('widget and tray select the same week range without refreshing or replacing week data',async()=>{
+  const {bridge,live,calls,settings,native,storage}=mock((name,args)=>{
+    if (name==='refresh') return {providers:{}}
+    if (name==='list_electron_sources') return []
+    if (name==='codex_charts') return [{id:'week',previous:args.previous}]
+    if (name==='widget_menu'||name==='open_weekly_report') return
+    assert.fail(name)
+  })
+  bridge.preferences({balanceChart:'medium'})
+  await live.events.click()
+  const before=await bridge.state()
+  await bridge.contextMenu()
+  const menu=calls.at(-1)[1].items
+  const choices=menu.find(i=>i.id==='codex').children.find(c=>c.id==='weeklyView')
+  assert.equal(choices.children[0].checked,true)
+  await native.get('quota-action')({payload:'weeklyView:untilExpiry'})
+  assert.equal((await bridge.state()).weeklyView,'untilExpiry')
+  assert.equal(JSON.parse([...storage.values()][0]).weeklyView,'untilExpiry')
+  bridge.weeklyView('week')
+  assert.equal((await bridge.state()).weeklyView,'week')
+  await native.get('quota-action')({payload:'weeklyReport'})
+  assert.equal(calls.at(-1)[0],'open_weekly_report')
+  assert.deepEqual((await bridge.state()).charts,before.charts)
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+  assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
 })

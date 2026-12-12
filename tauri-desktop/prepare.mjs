@@ -8,7 +8,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css'])
+for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
 const exportModule = (name,code) => {
@@ -32,12 +32,18 @@ for (const page of ['index','settings']) {
   let html=(await read(page+'.html')).replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/,'')
     .replace('../assets/icon.png','icon.png')
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
-  const scripts=widget?['upstream.js','controls.js','bridge.js',entry]:['settings-bridge.js',entry]
+  if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n</head>')
+  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
-const adapt=(from,to)=>{ renderer=replace(renderer,from,to) }
-adapt('format.dailyUsage(series.balance, series.start, series.end)','series.daily')
+const adapt=(from,to)=>{
+  if(renderer.indexOf(from)!==renderer.lastIndexOf(from))
+    throw Error('Ambiguous renderer hook: '+from)
+  renderer=replace(renderer,from,to)
+}
+// Daily overlays and the legacy history fallback both consume the same measured data.
+renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
 renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`  const showRecommendation = !series.lastWeek && !balance &&
     (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
   const predict = showRecommendation && codex
@@ -67,12 +73,12 @@ adapt("    svg.append(guide)\n    let displayedPoints", `    const band = series
     svg.append(guide)
     let displayedPoints`)
 adapt("        guide.setAttribute('display', 'none')", "        band?.setAttribute('display', 'none')\n        guide.setAttribute('display', 'none')")
-adapt("      guideHit.removeAttribute('display')", `      if (band) {
+adapt("      guideHit.setAttribute('d', guide.getAttribute('d'))", `      if (band) {
         band.removeAttribute('display')
         band.setAttribute('d', guide.getAttribute('d') + ' L' + px(points.at(-1)[0]) + ' ' + py(0)
           + ' H' + px(points[0][0]) + ' Z')
       }
-      guideHit.removeAttribute('display')`)
+      guideHit.setAttribute('d', guide.getAttribute('d'))`)
 adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + ' · 建议 ' + format.formatNumber(rate)
         + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
       return format.formatDateTime(t) + ' · 预测速率 '`)
@@ -84,6 +90,84 @@ renderer=section(renderer,'      const rate = series.forecastRate','      foreca
       forecastEnd = endTime
 `)
 adapt("forecast.setAttribute('d', 'M' + px(now)", "forecast.setAttribute('d', 'M' + px(forecastStart)")
+// Keep the original page untouched. Fail the build when an upstream hook changes.
+adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, now)\n  updateCardBody(card, provider, now)')
+adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.quotaLayout.render(state, now)')
+adapt("  hideTooltip()\n  window.quotaDeck.openSettings()", "  hideTooltip()\n  window.quotaDeck.contextMenu()")
+adapt('  const dailyMode = balance || !codex', '  const dailyMode = series.coupon || balance || !codex')
+adapt('  const max = balance ? 100 : runs.reduce', '  const peak = balance ? 100 : runs.reduce')
+adapt('  const scale = ', '  const max = balance ? 100 : window.quotaCharts.axis(series,peak)\n  const scale = ')
+adapt("    svg.append(guide)\n    let displayedPoints", `    if (series.coupon && series.budget && initialGuide.length) {
+      const mean = py(series.budget.meanPerHour)
+      svg.append(svgEl('path','chart-credit-mean',{
+        d:'M0 '+mean+' H'+px(initialGuide[0][0]), 'vector-effect':'non-scaling-stroke'
+      }))
+    }
+    svg.append(guide)
+    let displayedPoints`)
+adapt("  section.append(caption, plot)", `  if (balance && series.coupon && section.updateForecast) {
+    const end = series.projection
+    const hint = (series.preliminary ? '初估' : '预计') + (end.depleted
+      ? ' '+format.formatDateTime(end.end)+' 耗尽' : '券到期时剩 '+format.formatNumber(end.remaining)+'%')
+    value.textContent = hint
+    plot.addEventListener('pointerleave',()=>{value.textContent=hint})
+  }
+  if (!balance && series.coupon) window.quotaCharts.pace(caption,series,renderTime,
+    prefs().tuning.gapFactor*state.intervalMinutes*60000)
+  section.append(caption, plot)`)
+adapt("    const [t, v] = runs[0][0]", `    const [t, v] = runs[0][0]
+    if (state.balanceBackfill && series.backfill && !series.lastWeek) {
+      window.quotaCharts.origin(series, svg, svgEl, px, py, [t,v])
+    } else`)
+adapt("      forecast.dataset.tooltip = reachesZero", "      forecast.dataset.tooltip = (series.preliminary ? '初估 · ' : '') + (reachesZero")
+adapt("        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis",
+      "        : (series.coupon ? '预计券到期时剩余 ' : '预计重置时剩余 ') + format.formatNumber(endBalance) + '%' + basis)")
+adapt("    plot.append(el('span', 'chart-empty', empty))", "    if (!initialGuide.length) plot.append(el('span', 'chart-empty', empty))")
+adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
+  const expiry = window.quotaCharts.credit(win, options, now)
+  const deadline = expiry && state.weeklyView === 'untilExpiry' ? expiry : null
+  if (expiry) node.dataset.nextCredit = expiry
+  if (deadline) {
+    node.dataset.creditEnd = deadline
+    options = {...options, series:window.quotaCharts.until(options.series,deadline)}
+  }
+  const hourly = options.codex && win.periodMs === 5 * 3600000
+  if (hourly) node.dataset.hourly = '1'`)
+adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
+      "  const daily = hourly || Boolean(deadline) || (options.daily === true && win.periodMs === 7 * format.DAY_MS)")
+adapt("  node.append(head)\n  addHistoryCharts", "  if (expiry) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
+adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
+      "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: expiries,")
+adapt("  const percent = format.expectedPercent(Number(node.dataset.resetAt), Number(node.dataset.periodMs), now)", `  const end = Number(node.dataset.creditEnd || node.dataset.resetAt)
+  const start = Number(node.dataset.resetAt) - Number(node.dataset.periodMs)
+  const percent = format.expectedPercent(end, end - start, now)`)
+adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(node, now)\n  const start = resetAt - periodMs\n  const segments = format.daySegments(resetAt, periodMs)", `  const start = resetAt - Number(node.dataset.periodMs)
+  const deadline = Number(node.dataset.creditEnd)
+  const end = deadline || resetAt
+  const periodMs = end - start
+  updateTimeProgress(node, now)
+  const segments = window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))`)
+adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
+      "...(deadline ? [{percent:100, at:deadline}] : format.inPeriodResets(expiries, resetAt, periodMs, now)).map")
+adapt("format.formatMonthDay(at)} 到期", "format.formatDateTime(at)} 到期")
+adapt("    el('span', 'meta-reset-at', format.formatDateTime(resetAt))", "    el('span', 'meta-reset-at', deadline ? '券到期 '+format.formatDateTime(deadline) : format.formatDateTime(resetAt))")
+adapt("  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)", `  if ([...cards.querySelectorAll('[data-next-credit]')].some(n => now >= Number(n.dataset.nextCredit))) {
+    render(state)
+    return
+  }
+  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)`)
+// Let the real card follow the pointer. Animate siblings and the drop from their previous screen position.
+adapt("  card.classList.remove('dragging')", `  const offset = card.getBoundingClientRect().top
+  card.classList.remove('dragging')
+  card.style.removeProperty('transform')
+  window.quotaCharts.settle(card, offset)`)
+adapt("  if (!direction) return\n  // 只比较", `  card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'
+  if (!direction) return
+  // 只比较`)
+adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElementSibling)", `    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElementSibling)
+    window.quotaCharts.settle(neighbor, rect.top)
+    card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
+adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
 settings=replace(settings,"mode.id === 'advanced' && mode.checked","['advanced','adaptive','daily'].includes(mode.id) && mode.checked")

@@ -21,11 +21,15 @@
     deadlineMinutes:Number.isInteger(saved.weighted?.deadlineMinutes)?Math.min(360,Math.max(5,saved.weighted.deadlineMinutes)):60
   }
   const state = {
+    weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
+    balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
     intervalMinutes: Number.isInteger(saved.intervalMinutes) ? Math.max(1, Math.min(60, saved.intervalMinutes)) : 5,
     preferences: normalizePreferences(saved.preferences), providers:{},
     fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
   }
+  // Older profiles used a full-widget history toggle. Reports now live in their own window.
+  state.preferences.showLastWeek=false
   const modes={off:'关闭',daily:'均分预测',advanced:'高级预测',adaptive:'自适应预测'}
   const old=saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
@@ -136,6 +140,7 @@
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,autoConnect,
+      weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
     })) } catch {}
@@ -159,12 +164,17 @@
   function emit() {
     note.hidden = !state.historyNotice
     note.textContent = state.historyNotice ?? ''
-    for (const listener of listeners) listener(snapshot())
+    // A page rendering failure must not turn a successful refresh into a
+    // false login error or discard the native snapshot.
+    for (const listener of listeners) {
+      try { listener(snapshot()) }
+      catch { note.hidden=false;note.textContent='挂件绘制失败，请切换图表或重新加载' }
+    }
     publish()
   }
   function chart() {
     state.extraCharts = Object.fromEntries(state.extraProviders.map(s => [
-      s.id, s.display.balance || s.display.rate ? extraPlots.get(s.id) ?? [] : []
+      s.id, s.display.balance || s.display.rate ? (extraPlots.get(s.id) ?? []).map(plot=>({...plot,owner:s.id})) : []
     ]))
   }
 
@@ -279,6 +289,7 @@
     const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
     if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
     state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
+    state.preferences.showLastWeek=false
     if(received.showRecommended===false)mode="off"
     else if(received.predictRate===true)mode="advanced"
     else if(mode==="off")mode="daily"
@@ -302,6 +313,9 @@
     if(generation!==sourceGeneration)return
     if(epoch!==liveEpoch||!Array.isArray(sources))return
     knownSources=sources
+    const ids=new Set(sources.map(s=>s.id))
+    for(const id of extraDisplay.keys())if(!ids.has(id))extraDisplay.delete(id)
+    state.extraProviders=state.extraProviders.filter(s=>ids.has(s.id))
     state.preferences=normalizePreferences(saved.preferences && !sourceGeneration && !hasSnapshot && !state.fetchedAt ?
       {...state.preferences,order:saved.preferences.order,visible:saved.preferences.visible,collapsed:saved.preferences.collapsed}:state.preferences,
       sources.map(x=>x.id))
@@ -333,8 +347,27 @@
     else return
     persisted();updatePlots();emit()
   }
+  function weeklyView(value) {
+    if(!['week','untilExpiry'].includes(value)||state.weeklyView===value)return
+    state.weeklyView=value
+    persisted()
+    emit()
+  }
+  function displayOption(key,value) {
+    if(!['balanceBackfill','floatingFooter'].includes(key))return
+    state[key]=value===true
+    persisted()
+    emit()
+  }
+  async function weeklyReport(){
+    if(!hasSnapshot||state.disconnected||state.refreshing)return
+    try {
+      await invoke('open_weekly_report',{intervalMinutes:state.intervalMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+    } catch { state.historyNotice='无法打开上周用量';emit() }
+  }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
+      weeklyView,weeklyReport,displayOption,hasSnapshot,
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
       autoConnect, setAutoConnect(value){autoConnect=value;persisted();emit()},
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
@@ -391,6 +424,7 @@
         emit()
       }
       await loadSources()
+      persisted()
       if(!state.disconnected&&!state.refreshing)await refresh()
       else emit()
     }
@@ -398,6 +432,11 @@
   window.quotaDeck = {
     state: async()=>snapshot(),
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
+    weeklyView,
+    async contextMenu(){
+      const items=controls().model.items.filter(i=>i.id&&i.id!=='inherit')
+      try { await invoke('widget_menu',{items}) } catch { await open() }
+    },
     lock, refresh, preferences:patch, openSettings:()=>open(), onAppearance:()=>{},
     openExtraWebsite(id) {
       if(id==='glm'){void shell('glm');return}

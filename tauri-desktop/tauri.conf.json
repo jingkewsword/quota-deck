@@ -17,7 +17,7 @@
         "width": 390,
         "height": 390,
         "minWidth": 290,
-        "minHeight": 170,
+        "minHeight": 140,
         "decorations": false,
         "skipTaskbar": true,
         "shadow": false,

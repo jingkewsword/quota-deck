@@ -34,7 +34,8 @@ window.quotaControls = function (host) {
     item('refresh','立即刷新',refresh,!s.disconnected&&!s.refreshing),
     group('interval','刷新间隔',radios('interval',Object.fromEntries([1,5,10,30].map(n=>[n,n+' 分钟'])),s.intervalMinutes,id=>interval(Number(id)))),
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
-    group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),toggle('showLastWeek','显示上周用量')]),
+    group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
+      item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
       item('openConfig','打开配置文件',()=>shell('config')),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
@@ -42,7 +43,7 @@ window.quotaControls = function (host) {
         const option=(key,label,fn,enabled)=>({...item(id+':'+key,label,fn,enabled),id:key})
         const view=displayFor(source)
         return group('provider-'+id,name,[
-          option('configure','配置 API',()=>open(id)),
+          option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
           option('test','测试连接',()=>host.test(source),!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
             ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
@@ -54,7 +55,8 @@ window.quotaControls = function (host) {
     ]),
     group('appearance','外观',[choose('theme','主题',THEMES),choose('fontSize','字号',named(FONT_SIZES)),choose('cardOpacity','卡片不透明度',named(CARD_OPACITIES))]),
     group('balanceChart','余额趋势图',[
-      ...radios('balanceChart',CHART_HEIGHTS,p.balanceChart,balanceChart=>patch({balanceChart})),toggle('showForecast','余额预测线')
+      ...radios('balanceChart',CHART_HEIGHTS,p.balanceChart,balanceChart=>patch({balanceChart})),toggle('showForecast','余额预测线'),
+      check('backfill','回溯到 100%',s.balanceBackfill,()=>host.displayOption('balanceBackfill',!s.balanceBackfill))
     ]),
     group('rateChart','消耗速率图',[
       ...radios('rateChart',CHART_HEIGHTS,p.rateChart,rateChart=>patch({rateChart})),
@@ -64,11 +66,12 @@ window.quotaControls = function (host) {
     ]),
     group('window','窗口',[
       check('autoConnect','启动时自动连接',host.autoConnect,()=>host.setAutoConnect(!host.autoConnect)),
+      check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
       check('locked','锁定窗口',s.locked,()=>lock(!s.locked)),
       check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
-    item('addSource','新增供应商',()=>open('new')),
+    item('addSource','新增供应商',()=>open('@new')),
     item('inherit','沿用原版显示设置',host.inherit),
     item('settings','设置…',()=>open()),
     item('hide','隐藏窗口',()=>shell('hide')),

@@ -1,0 +1,32 @@
+/* Both modes reserve the toolbar's real height, even while it fades out. */
+#cards {
+  justify-content: flex-start;
+}
+body.floating-footer #cards {
+  flex: 0 1 auto;
+}
+body.floating-footer #footer {
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+body.floating-footer #surface:hover #footer,
+body.floating-footer #footer:has(:focus-visible) {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  body.floating-footer #footer { transition: none }
+}
+.rust-history-note { flex: none }
+body:not(.floating-footer) #footer { order: 1 }
+.head-summary[data-level='offline'] { color: var(--yellow) }
+.head-summary[data-expiring]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  margin-right: 9px;
+  background: #66aeff;
+  box-shadow: 0 0 0 3px #66aeff30;
+}

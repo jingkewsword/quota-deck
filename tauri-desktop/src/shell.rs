@@ -1,5 +1,7 @@
 use crate::window_layout::Rect;
 use std::{fs, io, path::PathBuf};
+#[cfg(windows)]
+use tauri::Emitter;
 use tauri::{App, AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 fn smoke() -> bool {
@@ -97,7 +99,7 @@ pub(crate) fn restore(window: &WebviewWindow) {
             let (w, h) = if window.label() == "settings" {
                 (360., 320.)
             } else {
-                (290., 170.)
+                (290., 140.)
             };
             (rect, ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32))
         })
@@ -122,7 +124,6 @@ fn tray(app: &App) -> tauri::Result<()> {
     use tauri::{
         menu::{Menu, MenuItem},
         tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-        Emitter,
     };
     let show_item = MenuItem::with_id(app, "show", "显示面板", true, None::<&str>)?;
     let refresh_item = MenuItem::with_id(app, "refresh", "立即刷新", true, None::<&str>)?;
@@ -149,11 +150,6 @@ fn tray(app: &App) -> tauri::Result<()> {
                 }
                 app.exit(0);
             }
-            key if key.starts_with("action:") => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.emit("quota-action", &key[7..]);
-                }
-            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -174,11 +170,44 @@ fn tray(app: &App) -> tauri::Result<()> {
     Ok(())
 }
 
+// Use the same checked actions as the tray, in a native popup that can
+// extend outside the transparent widget and be dismissed by the OS.
+#[tauri::command]
+pub async fn widget_menu(
+    window: tauri::WebviewWindow,
+    items: Vec<serde_json::Value>,
+) -> Result<(), &'static str> {
+    #[cfg(windows)]
+    {
+        use tauri::menu::Menu;
+        if window.label() != "main" {
+            return Err("仅主窗口可打开菜单");
+        }
+        let app = window.app_handle();
+        let menu = Menu::new(app).map_err(|_| "菜单不可用")?;
+        crate::settings::append_actions(app, &menu, &items).map_err(|_| "菜单不可用")?;
+        window.popup_menu(&menu).map_err(|_| "菜单不可用")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, items);
+        Err("请使用设置窗口")
+    }
+}
+
 pub fn setup(app: &mut App) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
     restore(&window);
+    #[cfg(windows)]
+    app.on_menu_event(|app, event| {
+        if let Some(key) = event.id().as_ref().strip_prefix("action:") {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.emit("quota-action", key);
+            }
+        }
+    });
     #[cfg(windows)]
     let can_hide = tray(app).is_ok();
     #[cfg(not(windows))]
