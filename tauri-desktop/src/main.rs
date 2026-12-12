@@ -16,13 +16,13 @@ mod window_layout;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::{charts, legacy_layout};
+    use quota_app::{supplier::Suppliers, Dataset, Options};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
         credentials,
         extra_service::ExtraService,
         providers::{self, env_glm, read_bounded},
     };
-    use quota_model::supplier::SupplierHistory;
     use reqwest::Client;
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
@@ -34,8 +34,8 @@ mod desktop {
     struct AppState {
         busy: AtomicBool,
         client: Client,
-        snapshot: Mutex<Option<Arc<Value>>>,
-        suppliers: Mutex<SupplierHistory>,
+        snapshot: Mutex<Option<Arc<Dataset>>>,
+        suppliers: Mutex<Suppliers>,
     }
     struct Busy<'a>(&'a AtomicBool);
     impl Drop for Busy<'_> {
@@ -144,7 +144,8 @@ mod desktop {
         id: String,
         revision: String,
     ) -> Result<Value, &'static str> {
-        let result = service.refresh(&electron_dir(&app)?, &id, &revision).await;
+        let result =
+            quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
         let state = app.state::<AppState>();
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
@@ -155,14 +156,18 @@ mod desktop {
         }
         let mut source = result["source"].clone();
         source["display"] = json!({"balance":show_balance, "rate":show_rate});
-        cache.record(&source, &result["provider"], interval_minutes.clamp(1, 60));
-        let rows = cache.get(&id).unwrap_or_default();
-        result["charts"] = json!(charts::supplier(
-            &result["provider"]["data"],
-            rows,
-            providers::clock(),
-            smooth_minutes,
-        ));
+        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        drop(cache);
+        result["charts"] = json!(dataset
+            .map(|d| charts::series(d.analyze(
+                providers::clock(),
+                Options {
+                    smooth_minutes,
+                    interval_minutes,
+                    ..Default::default()
+                }
+            )))
+            .unwrap_or_default());
         Ok(result)
     }
     #[tauri::command]
@@ -214,18 +219,42 @@ mod desktop {
         let _guard = Busy(&state.busy);
         let profile = electron_dir(&app);
         *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
-        let data = Arc::new(
-            providers::refresh(
-                &state.client,
-                profile.as_deref().map_err(|e| *e),
-                interval_minutes.clamp(1, 60),
-            )
-            .await,
-        );
-        let response =
-            json!({"providers":data["providers"], "historyNotice":data["historyNotice"]});
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data);
-        Ok(response)
+        let data = quota_app::refresh::builtin(
+            &state.client,
+            profile.as_deref().map_err(|e| *e),
+            interval_minutes,
+        )
+        .await;
+        *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
+        Ok(data.display)
+    }
+
+    #[tauri::command]
+    async fn supplier_charts(
+        state: tauri::State<'_, AppState>,
+        smooth_minutes: u16,
+        interval_minutes: u64,
+    ) -> Result<Value, &'static str> {
+        let sources = state
+            .suppliers
+            .lock()
+            .map_err(|_| "供应商图表不可用")?
+            .datasets();
+        tauri::async_runtime::spawn_blocking(move || {
+            let options = Options {
+                smooth_minutes,
+                interval_minutes,
+                ..Default::default()
+            };
+            let at = providers::clock();
+            let mut output = json!({});
+            for (id, dataset) in sources {
+                output[id] = json!(charts::series(dataset.analyze(at, options)));
+            }
+            output
+        })
+        .await
+        .map_err(|_| "图表计算失败")
     }
 
     #[tauri::command]
@@ -265,7 +294,7 @@ mod desktop {
         if let Some(id) = id {
             suppliers.remove(&id);
         } else {
-            *suppliers = SupplierHistory::default();
+            *suppliers = Suppliers::default();
             *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
         }
         Ok(())
@@ -298,6 +327,7 @@ mod desktop {
             .invoke_handler(tauri::generate_handler![
                 refresh,
                 codex_charts,
+                supplier_charts,
                 clear_charts,
                 smoke_test,
                 renderer_ready,

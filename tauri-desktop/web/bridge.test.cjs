@@ -124,6 +124,7 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
     if(name==='clear_extra_source') {saved=false;return}
     if(name==='refresh') return {providers:{},history:[]}
     if(name==='codex_charts') return []
+    if(name==='supplier_charts') return {example:[{id:'primary',smoothed:args.smoothMinutes}]}
     if(name==='refresh_extra_source') {
       at+=5*60000
       assert.equal(saved,true);assert.equal(args.revision,'rev');assert.ok(!Object.hasOwn(args,'key'))
@@ -148,6 +149,9 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
   await live.events.click()
   assert.ok((await bridge.state()).providers.example.data)
   bridge.preferences({balanceChart:'medium'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal((await bridge.state()).extraCharts.example[0].smoothed,20)
+  assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,1)
   const timer=[...timers.keys()][0]
   await timer()
   const plots=(await bridge.state()).extraCharts.example

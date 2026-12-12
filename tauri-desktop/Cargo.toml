@@ -10,6 +10,7 @@ desktop = ["dep:tauri", "dep:tauri-build"]
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
+quota-app = { path = "../quota-app", features = ["providers"] }
 quota-model = { path = "../quota-model" }
 quota-deck-forecast = { path = "../rust-forecast" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

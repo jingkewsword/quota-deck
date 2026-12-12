@@ -2,10 +2,10 @@ name: Quota Deck Tauri
 on:
   push:
     branches: [main]
-    paths: ['tauri-desktop/**', 'rust-core/**', 'quota-model/**', 'rust-forecast/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-tauri-reference.yml']
+    paths: ['tauri-desktop/**', 'rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-tauri-reference.yml']
   pull_request:
     branches: [main, 'split/rust-core']
-    paths: ['tauri-desktop/**', 'rust-core/**', 'quota-model/**', 'rust-forecast/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-tauri-reference.yml']
+    paths: ['tauri-desktop/**', 'rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-tauri-reference.yml']
 
 permissions:
   contents: read

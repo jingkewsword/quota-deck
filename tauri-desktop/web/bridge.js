@@ -172,9 +172,19 @@
     }
   }
 
+  async function replotSuppliers() {
+    if (state.disconnected || !extraPlots.size) return
+    const version = chartVersion, epoch = liveEpoch
+    const datasets = await invoke('supplier_charts', {smoothMinutes,intervalMinutes:state.intervalMinutes}).catch(()=>null)
+    if (!datasets || version !== chartVersion || epoch !== liveEpoch || state.disconnected) return
+    for (const [id, rows] of Object.entries(datasets)) {
+      if (extraPlots.has(id)) extraPlots.set(id,rows)
+    }
+    chart()
+  }
   function updatePlots() {
     state.charts = []
-    void replot().then(emit)
+    void Promise.all([replot(), replotSuppliers()]).then(emit)
   }
   function doWindow(fn, respectLock=true) {
     if ((!respectLock || !state.locked) && appWindow) void fn(appWindow).catch(()=>{})
@@ -506,8 +516,11 @@
   // This clock never requests fresh quotas.
   window.setInterval?.(() => {
     const p = state.preferences
-    if (!state.disconnected && hasSnapshot && !state.refreshing && !p.showLastWeek &&
-        p.rateChart!=='off' && p.showRecommended && mode!=='off') void replot().then(emit)
+    if (state.disconnected || !hasSnapshot || state.refreshing) return
+    const jobs = []
+    if (!p.showLastWeek && (p.balanceChart!=='off' || (p.rateChart!=='off' && p.showRecommended && mode!=='off'))) jobs.push(replot())
+    if (extraPlots.size && p.rateChart!=='off' && p.showRecommended) jobs.push(replotSuppliers())
+    if (jobs.length) void Promise.all(jobs).then(emit)
   },60000)
   dark.addEventListener('change',emit)
   note.hidden=true
