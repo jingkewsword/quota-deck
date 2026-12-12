@@ -7,6 +7,7 @@ pub fn for_display(bytes: &[u8]) -> Option<Value> {
     let input = value["preferences"].as_object()?;
     let mut prefs = Map::new();
     for (key, options) in [
+        ("dailyUsageMode", &["off", "percent", "rate"][..]),
         ("theme", &["dark", "light", "system"][..]),
         ("fontSize", &["small", "medium", "large"]),
         (
@@ -25,6 +26,7 @@ pub fn for_display(bytes: &[u8]) -> Option<Value> {
         }
     }
     for key in [
+        "showLastWeek",
         "showMcp",
         "codexDaily",
         "showForecast",
@@ -35,6 +37,32 @@ pub fn for_display(bytes: &[u8]) -> Option<Value> {
         if let Some(v) = input.get(key).and_then(Value::as_bool) {
             prefs.insert(key.into(), json!(v));
         }
+    }
+    for (name, min, max) in [("fontSize", 10, 28), ("cardOpacity", 0, 100)] {
+        if let Some(v) = input
+            .get(name)
+            .and_then(Value::as_u64)
+            .filter(|v| (min..=max).contains(v))
+        {
+            prefs.insert(name.into(), v.into());
+        }
+    }
+    if let Some(tuning) = input.get("tuning").and_then(Value::as_object) {
+        let mut safe = Map::new();
+        for name in [
+            "gapFactor",
+            "rateRadius",
+            "smoothMinutes",
+            "forecastHours",
+            "historyDays",
+            "sigmaMinutes",
+            "halfLifeDays",
+        ] {
+            if let Some(v) = tuning.get(name).filter(|v| v.is_number()) {
+                safe.insert(name.to_owned(), v.clone());
+            }
+        }
+        prefs.insert("tuning".into(), safe.into());
     }
     fn supports(id: &str) -> bool {
         matches!(id, "codex" | "glm")

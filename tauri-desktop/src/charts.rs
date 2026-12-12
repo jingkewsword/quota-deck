@@ -62,7 +62,7 @@ pub fn series(analysis: Vec<Analysis>) -> Vec<Value> {
                 "lookbackMs":green.map(|line|line.lookback_ms),
                 "projection":projection, "forecastRate": green.map(|line| line.rate_per_hour),
                 "preliminary":green.is_some_and(|line| line.preliminary),
-                "guide":guide
+                "guide":guide,"creditTarget":a.gold.as_ref().and_then(|p|p.credit_target)
             }))
         })
         .collect()
@@ -112,7 +112,7 @@ mod tests {
         let dataset = Dataset::codex(&snapshot);
         let current = codex(
             &dataset,
-            Mode::Simple,
+            Mode::Advanced,
             false,
             now,
             5,
@@ -135,7 +135,7 @@ mod tests {
         assert_eq!(off[0]["forecastRate"], chart["forecastRate"]);
         let prior = codex(
             &dataset,
-            Mode::Complex,
+            Mode::Adaptive,
             true,
             now,
             5,

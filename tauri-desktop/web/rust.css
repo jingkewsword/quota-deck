@@ -1,16 +1,14 @@
-dialog { background:#23272f; color:#f0f2f5; border:1px solid #536075; border-radius:10px; padding:12px;
-  width:min(305px,calc(100% - 28px)); max-height:calc(100% - 26px); overflow:auto; font:13px system-ui,sans-serif }
-dialog::backdrop { background:#0007 }
-dialog label { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-block:6px }
-dialog small { display:block; margin-block:8px; color:#c2c9d5; line-height:1.35 }
-dialog button { width:auto; padding-inline:10px }
+#tooltip { white-space:pre-line }
 .rust-history-note { color:inherit; text-align:center; font-size:11px; padding:4px }
 #footer .footer-actions button:first-child { min-width:32px }
-dialog nav { display:flex; flex-wrap:wrap; gap:4px; margin-block:10px; position:sticky; top:0; background:#23272f; z-index:1 }
-dialog nav button { flex:1; padding:5px; border:1px solid transparent; border-radius:6px }
-dialog nav button[aria-pressed=true] { background:#33443e; color:#80e9b1; border-color:#487561 }
-dialog [hidden] { display:none }
-dialog section { padding-block:6px; overflow-wrap:anywhere }
-dialog select { max-width:55% }
-dialog section > small { text-align:left }
-#tooltip { white-space:pre-line }
+.settings dialog {
+  color:inherit; background:rgb(var(--panel-rgb)); border:1px solid var(--card-border);
+  border-radius:14px; width:min(410px,calc(100% - 34px)); max-height:calc(100% - 40px);
+  overflow:auto; padding:18px; box-shadow:0 12px 44px #0004
+}
+.settings dialog::backdrop {background:#0004}
+.settings dialog label {display:grid;grid-template-columns:6em minmax(0,1fr);gap:8px;align-items:center;margin-block:9px}
+.settings dialog small {display:block;margin:12px 0;line-height:1.6;overflow-wrap:anywhere}
+.settings dialog input,.settings dialog select {font:inherit;color:inherit;border:1px solid var(--card-border);background:rgb(var(--panel-rgb));border-radius:7px;padding:7px;min-width:0}
+.settings dialog .actions,.settings .choices {flex-wrap:wrap}
+.settings-notice {position:fixed;bottom:12px;left:5%;right:5%;text-align:center;background:rgb(var(--panel-rgb));padding:10px;border:1px solid var(--card-border);border-radius:10px}

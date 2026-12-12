@@ -9,6 +9,8 @@ fn main() {}
 #[cfg(feature = "desktop")]
 mod legacy_layout;
 #[cfg(feature = "desktop")]
+mod settings;
+#[cfg(feature = "desktop")]
 mod shell;
 #[cfg(feature = "desktop")]
 mod window_layout;
@@ -66,7 +68,7 @@ mod desktop {
     fn clear_glm_key() -> Result<(), &'static str> {
         credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除 Windows 凭据")
     }
-    fn electron_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
+    pub(crate) fn electron_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
         match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
             Some(p) if Path::new(&p).is_absolute() => Ok(p.into()),
             Some(_) => Err("旧版数据目录必须为绝对路径"),
@@ -96,6 +98,20 @@ mod desktop {
             .map_err(|_| "供应商图表不可用")?
             .retain(|id| sources.iter().any(|s| s["id"] == id && s["saved"] == true));
         Ok(sources)
+    }
+    #[tauri::command]
+    async fn test_source(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<(), &'static str> {
+        if id == "glm" {
+            return providers::test_glm(&state.client).await;
+        }
+        let dir = electron_dir(&app)?;
+        service.refresh(&dir, &id, &revision).await.map(|_| ())
     }
     #[tauri::command]
     async fn inspect_extra_source(
@@ -136,6 +152,7 @@ mod desktop {
     #[tauri::command]
     async fn refresh_extra_source(
         smooth_minutes: u16,
+        weighted: quota_deck_forecast::WeightedOptions,
         show_balance: bool,
         show_rate: bool,
         interval_minutes: u64,
@@ -163,6 +180,7 @@ mod desktop {
                 providers::clock(),
                 Options {
                     smooth_minutes,
+                    weighted,
                     interval_minutes,
                     ..Default::default()
                 }
@@ -234,6 +252,7 @@ mod desktop {
         state: tauri::State<'_, AppState>,
         smooth_minutes: u16,
         interval_minutes: u64,
+        weighted: quota_deck_forecast::WeightedOptions,
     ) -> Result<Value, &'static str> {
         let sources = state
             .suppliers
@@ -242,6 +261,7 @@ mod desktop {
             .datasets();
         tauri::async_runtime::spawn_blocking(move || {
             let options = Options {
+                weighted,
                 smooth_minutes,
                 interval_minutes,
                 ..Default::default()
@@ -326,6 +346,11 @@ mod desktop {
             })
             .invoke_handler(tauri::generate_handler![
                 refresh,
+                test_source,
+                crate::settings::open_settings,
+                crate::settings::add_source,
+                crate::settings::widget_action,
+                crate::settings::sync_tray,
                 codex_charts,
                 supplier_charts,
                 clear_charts,

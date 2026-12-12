@@ -6,16 +6,22 @@ fn smoke() -> bool {
     std::env::args().any(|arg| arg == "--smoke-test")
 }
 
-fn path(app: &AppHandle) -> Option<PathBuf> {
+fn path(app: &AppHandle, label: &str) -> Option<PathBuf> {
     (!smoke())
         .then(|| app.path().app_local_data_dir().ok())
         .flatten()
-        .map(|dir| dir.join("window-layout-v1.json"))
+        .map(|dir| {
+            dir.join(if label == "settings" {
+                "settings-layout-v1.json"
+            } else {
+                "window-layout-v1.json"
+            })
+        })
 }
 
-fn save(window: &WebviewWindow) -> io::Result<()> {
+pub(crate) fn save(window: &WebviewWindow) -> io::Result<()> {
     use std::io::Write;
-    let Some(path) = path(window.app_handle()) else {
+    let Some(path) = path(window.app_handle(), window.label()) else {
         return Ok(());
     };
     let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) else {
@@ -49,9 +55,9 @@ fn save(window: &WebviewWindow) -> io::Result<()> {
     result
 }
 
-fn restore(window: &WebviewWindow) {
+pub(crate) fn restore(window: &WebviewWindow) {
     use std::io::Read;
-    let Some(path) = path(window.app_handle()) else {
+    let Some(path) = path(window.app_handle(), window.label()) else {
         return;
     };
     let Ok(file) = fs::File::open(path) else {
@@ -88,10 +94,12 @@ fn restore(window: &WebviewWindow) {
                 height: work.size.height,
             };
             let dpi = m.scale_factor();
-            (
-                rect,
-                ((290.0 * dpi).ceil() as u32, (170.0 * dpi).ceil() as u32),
-            )
+            let (w, h) = if window.label() == "settings" {
+                (360., 320.)
+            } else {
+                (290., 170.)
+            };
+            (rect, ((w * dpi).ceil() as u32, (h * dpi).ceil() as u32))
         })
         .collect();
     if let Some(r) = saved.restore(&bounds) {
@@ -141,6 +149,11 @@ fn tray(app: &App) -> tauri::Result<()> {
                 }
                 app.exit(0);
             }
+            key if key.starts_with("action:") => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.emit("quota-action", &key[7..]);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -174,6 +187,9 @@ pub fn setup(app: &mut App) {
     window.on_window_event(move |event| {
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             let _ = save(&observed);
+            if let Some(w) = observed.app_handle().get_webview_window("settings") {
+                let _ = w.close();
+            }
             // If the tray cannot be created, closing must still quit the app.
             if can_hide && observed.hide().is_ok() {
                 api.prevent_close();

@@ -12,20 +12,28 @@ const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
 function mock(response) {
   const calls=[],storage=new Map(),timers=new Map(),native=new Map()
-  const element=()=>({children:[],events:{},dataset:{},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
-    replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
+  const element=()=>({value:"",children:[],events:{},dataset:{},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
+    querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
   const document={body:element(),createElement:element,querySelector:()=>footer,getElementById:()=>surface}
   const events = new Map()
-  const fakeWindow={addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){calls.push([name,args]);return response(name,args)}},
+  const peers=[],messages=[]
+  class BroadcastChannel {
+    constructor(){peers.push(this)}
+    postMessage(data) {
+      messages.push(structuredClone(data))
+      for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
+    }
+  }
+  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(['sync_tray','open_settings'].includes(name))return;calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
     localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
-  for (const file of ['dist/quota-format.js','dist/upstream.js','web/bridge.js']) vm.runInContext(read(file),context)
-  return { events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers,native,dialog:document.body.children[0] }
+  for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
+  return { settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers,native,dialog:document.body.children[0] }
 }
 test('normal startup has neither fabricated quotas nor network activity',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
@@ -79,16 +87,18 @@ test('Windows tray refresh reuses widget refresh without connecting a disconnect
   assert.deepEqual(calls.map(c=>c[0]),['refresh','list_electron_sources','refresh','list_electron_sources'])
 })
 
+const tick=()=>new Promise(resolve=>setImmediate(resolve))
 const all = el => [el,...(el.children??[]).filter(x=>typeof x==='object').flatMap(all)]
 const label = (dialog,text) => all(dialog).find(n=>n.textContent===text)
 test('read-only display inheritance applies safe preferences without connecting',async()=>{
-  const {bridge,calls,dialog}=mock(name=>{
+  const {bridge,calls,settings}=mock(name=>{
     if(name==='glm_key_status') return {supported:true,environment:false,saved:false}
     if(name==='read_electron_display') return {preferences:{theme:'light',order:['codex','glm']},locked:true,intervalMinutes:15}
     assert.fail(name)
   })
-  bridge.menu()
-  await label(dialog,'沿用原版显示设置').events.click()
+  await settings.read()
+  settings.select('inherit')
+  await tick()
   const state=await bridge.state()
   assert.equal(state.disconnected,true)
   assert.equal(state.locked,true)
@@ -98,26 +108,28 @@ test('read-only display inheritance applies safe preferences without connecting'
   assert.ok(!calls.some(c=>c[0]==='refresh'))
 })
 test('GLM key entry is one-way and never appears in widget state or saved layout',async()=>{
-  const {bridge,calls,storage,dialog}=mock(name=>{
+  const {bridge,calls,storage,dialog,settings,messages}=mock(name=>{
     if(name==='glm_key_status') return {supported:true,environment:false,saved:true}
     if(name==='save_glm_key') return undefined
     assert.fail(name)
   })
-  bridge.menu()
-  await Promise.resolve()
+  await settings.read()
+  settings.select('glm:configure')
+  await tick()
   const input=all(dialog).find(n=>n.type==='password')
   input.value='synthetic-only'
   await label(dialog,'保存 GLM Key').events.click()
   assert.equal(input.value,'')
   assert.ok(calls.some(([n,a])=>n==='save_glm_key' && a.key==='synthetic-only'))
+  assert.ok(!JSON.stringify(messages).includes('synthetic-only'))
   assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-only'))
   assert.ok(!JSON.stringify([...storage.values()]).includes('synthetic-only'))
 })
 test('custom source has explicit consent, timed refresh and per-provider in-memory history',async()=>{
   let saved=false, at=Date.now()-HOUR
   const meta={id:'example',name:'Example',url:'https://example.org/usage',revision:'rev',display:{balance:true,rate:true}}
-  const {bridge,calls,dialog,live,storage,timers}=mock((name,args)=>{
-    if(name==='glm_key_status') return {supported:true}
+  const {bridge,calls,dialog,live,storage,timers,settings,events}=mock((name,args)=>{
+    if(name==='smoke_test')return false
     if(name==='list_electron_sources') return [{...meta,saved}]
     if(name==='inspect_extra_source') return {source:meta,addresses:['8.8.8.8'],header:'Authorization',binding:'binding'}
     if(name==='authorize_extra_source') { assert.equal(args.key,'synthetic-extra');assert.equal(args.binding,'binding');saved=true;return }
@@ -136,8 +148,10 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
     }
     assert.fail(name)
   })
-  bridge.menu()
-  await label(dialog,'自定义供应商').events.click()
+  await events.get('DOMContentLoaded')()
+  await settings.read()
+  settings.select('example:configure')
+  await tick()
   assert.equal(calls.filter(([n])=>n==='refresh_extra_source').length,0)
   assert.equal(label(dialog,'保存并授权').disabled,true)
   await label(dialog,'核对地址').events.click()
@@ -158,15 +172,18 @@ test('custom source has explicit consent, timed refresh and per-provider in-memo
   assert.equal(plots[0].balance[0].length,2)
   assert.ok(!JSON.stringify(await bridge.state()).includes('synthetic-extra'))
   assert.ok(!JSON.stringify([...storage.values()]).includes('synthetic-extra'))
+  settings.select('example:configure')
+  await tick()
   await label(dialog,'忘记 Key').events.click()
-  assert.equal((await bridge.state()).providers.example,undefined)
-  assert.equal((await bridge.state()).extraCharts.example,undefined)
+  await tick()
+  assert.equal((await bridge.state()).providers.example.needsAuthorization,true)
+  assert.deepEqual(Array.from((await bridge.state()).extraCharts.example??[]),[])
   assert.equal(saved,false)
 })
 
 test('native chart changes stay offline and stale replies cannot replace a newer view', async()=>{
   let release
-  const {bridge,live,calls,dialog}=mock((name,args)=>{
+  const {bridge,live,calls,settings}=mock((name,args)=>{
     if(name==='refresh') return {providers:{}}
     if(name==='glm_key_status') return {supported:false}
     if(name==='list_electron_sources') return []
@@ -178,20 +195,18 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   })
   bridge.preferences({rateChart:'medium'})
   await live.events.click()
-  bridge.menu()
-  const control=all(dialog).find(row=>row.children?.[0]==='Codex 消耗预测').children[1]
-  control.value='complex'
-  control.events.change()
-  const algo=all(dialog).find(row=>row.children?.[0]==='复杂预测算法').children[1]
-  algo.value='weighted'
-  algo.events.change()
-  assert.equal(calls.at(-1)[1].weighted.enabled,true)
+  const model=await settings.read()
+  const chart=model.items.find(x=>x.id==='rateChart')
+  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['off','daily','advanced','adaptive'])
+  settings.select('rateMode:adaptive')
+  settings.adjust('deadlineMinutes',90)
+  assert.equal(calls.at(-1)[1].weighted.deadlineMinutes,90)
   assert.equal(calls.at(-1)[1].weighted.halfLifeDays,3)
   bridge.preferences({showLastWeek:true})
   bridge.preferences({showLastWeek:false})
   release([{id:'old'}])
   await new Promise(resolve=>setImmediate(resolve))
-  assert.deepEqual((await bridge.state()).charts,[{id:'week',mode:'complex'}])
+  assert.deepEqual((await bridge.state()).charts,[{id:'week',mode:'adaptive'}])
   assert.equal(calls.filter(([n])=>n==='refresh').length,1)
   assert.ok(!read('dist/upstream.js').includes('function hourlyRates('))
   assert.ok(!read('dist/renderer.js').includes('format.predictedRates('))
@@ -206,4 +221,26 @@ test('only the explicit native smoke launch renders synthetic cards', async()=>{
   assert.equal(state.demo,true)
   assert.deepEqual(Object.keys(state.providers).sort(),['codex','glm'])
   assert.deepEqual(calls.map(([name])=>name),['smoke_test','renderer_ready'])
+})
+
+test('upstream pages and new source form stay local until explicitly authorized',async()=>{
+  const {settings,dialog,calls,bridge}=mock((name,args)=>{
+    if(name==='list_electron_sources')return []
+    if(name==='add_source'){ assert.equal(args.draft.used,'data.used');assert.ok(!('key' in args.draft));return {id:'example'} }
+    assert.fail(name)
+  })
+  await settings.read()
+  settings.select('addSource')
+  await tick()
+  const fields=all(dialog).filter(el=>el.type==='text')
+  fields[0].value='Example';fields[1].value='https://example.org/usage';fields[2].value='data.used'
+  await label(dialog,'保存并核对').events.click()
+  await tick()
+  assert.equal(label(dialog,'保存并授权').disabled,true)
+  assert.ok(calls.every(([n])=>['add_source','list_electron_sources'].includes(n)))
+  assert.equal((await bridge.state()).disconnected,true)
+  for(const file of ['dist/settings.js','dist/renderer.js'])new vm.Script(read(file))
+  assert.ok(read('dist/settings.html').includes('settings-bridge.js'))
+  assert.equal(read('dist/quota.css'),read('../desktop/quota.css'))
+  assert.equal(read('dist/settings.css'),read('../desktop/settings.css'))
 })

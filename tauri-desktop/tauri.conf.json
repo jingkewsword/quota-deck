@@ -19,6 +19,8 @@
         "minWidth": 290,
         "minHeight": 170,
         "decorations": false,
+        "skipTaskbar": true,
+        "shadow": false,
         "transparent": true,
         "alwaysOnTop": true
       }
@@ -32,6 +34,7 @@
             "main"
           ],
           "permissions": [
+            "core:app:allow-version",
             "core:event:allow-listen",
             "core:event:allow-unlisten",
             "core:window:allow-close",
@@ -39,7 +42,8 @@
             "core:window:allow-start-resize-dragging",
             "core:window:allow-set-always-on-top"
           ]
-        }
+        },
+        { "identifier":"settings-window", "windows":["settings"], "permissions":["core:window:allow-close","core:window:allow-start-dragging"] }
       ]
     }
   },
