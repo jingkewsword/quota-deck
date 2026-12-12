@@ -12,3 +12,5 @@ dist/
 /rust-forecast/target/
 /gpui-desktop/target/
 /gpui-desktop/preview/
+
+/quota-app/target/

@@ -72,48 +72,33 @@ pub fn series(rows: &[Value], meter: &Meter, codex_only: bool) -> History {
 }
 
 pub fn series_in(rows: &[Value], meter: &Meter, codex_only: bool, span: Span) -> History {
-    let (Some(reset_at), Some(id), Some(period)) =
-        (meter.reset_at, meter.id.as_deref(), meter.period_ms)
+    use crate::observation::{Observations, Source};
+    let input = Observations::parse(
+        rows,
+        if codex_only {
+            Source::Codex
+        } else {
+            Source::Custom
+        },
+        std::slice::from_ref(meter),
+    );
+    if codex_only && meter.period_ms.is_some_and(|p| p > WEEK) {
+        return History::default();
+    }
+    analyze(&input, meter, span)
+}
+
+pub fn analyze(input: &crate::observation::Observations, meter: &Meter, span: Span) -> History {
+    let (Some(id), Some(period), Some(_)) = (meter.id.as_deref(), meter.period_ms, meter.reset_at)
     else {
         return History::default();
     };
-    if codex_only && period > WEEK {
-        return History::default();
-    }
-    let mut samples: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            if codex_only && row["provider"] != "codex" {
-                return None;
-            }
-            let time = row["timestampMs"].as_u64().filter(|t| {
-                *t >= span.start
-                    && if span.previous {
-                        *t < span.end
-                    } else {
-                        *t <= span.end
-                    }
-            })?;
-            let sample = row["data"]["windows"]
-                .as_array()?
-                .iter()
-                .find(|w| w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
-            let reset = match sample["resetAt"].as_u64() {
-                Some(reset) => reset,
-                None if !codex_only => reset_at,
-                None => return None,
-            };
-            if time < reset.saturating_sub(period.saturating_add(1_000))
-                || time > reset.saturating_add(1_000)
-            {
-                return None;
-            }
-            let used = sample["usedPercent"]
-                .as_f64()
-                .filter(|n| (0.0..=100.0).contains(n))?;
-            let interval = row["sampleIntervalMs"].as_u64().unwrap_or(300_000);
-            Some((time, 100. - used, reset, interval))
+    let mut samples: Vec<_> = input
+        .window(id, period)
+        .filter(|p| {
+            p.time >= span.start && (p.time < span.end || (!span.previous && p.time == span.end))
         })
+        .map(|p| (p.time, 100. - p.used, p.reset, p.interval))
         .collect();
     samples.sort_by_key(|sample| sample.0);
     let mut result = History::default();
