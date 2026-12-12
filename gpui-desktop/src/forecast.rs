@@ -10,9 +10,9 @@ impl ModeLabel for Mode {
     fn label(self) -> &'static str {
         match self {
             Self::Off => "关闭预测",
-            Self::Simple => "简单预测",
+            Self::Advanced => "高级预测",
             Self::Daily => "均分预测",
-            Self::Complex => "复杂预测",
+            Self::Adaptive => "自适应预测",
         }
     }
 }
@@ -25,7 +25,7 @@ mod tests {
 
     #[test]
     fn four_modes_preserve_the_scope_of_prediction() {
-        assert_eq!(Mode::default(), Mode::Simple);
+        assert_eq!(Mode::default(), Mode::Advanced);
         let demo = model::demo(NOW);
         for mode in Mode::ALL {
             let plots = calculate(&demo, mode, NOW).expect("synthetic model");
@@ -42,10 +42,10 @@ mod tests {
     #[test]
     fn no_projected_guide_past_reset_and_no_history_no_prediction() {
         let mut demo = model::demo(NOW);
-        let p = calculate(&demo, Mode::Complex, NOW + 25 * 3_600_000).unwrap();
+        let p = calculate(&demo, Mode::Adaptive, NOW + 25 * 3_600_000).unwrap();
         assert!(p.iter().all(|p| p.guide.is_empty()));
         demo["history"] = serde_json::json!([]);
-        let p = calculate(&demo, Mode::Simple, NOW).unwrap();
+        let p = calculate(&demo, Mode::Advanced, NOW).unwrap();
         assert!(p.iter().all(|p| p.guide.is_empty()));
     }
 
@@ -56,11 +56,11 @@ mod tests {
         let mut demo = model::demo(NOW);
         demo["providers"]["codex"]["dataAt"] = json!(NOW);
         demo["history"] = json!([]);
-        for mode in [Mode::Simple, Mode::Daily, Mode::Complex] {
+        for mode in [Mode::Advanced, Mode::Daily, Mode::Adaptive] {
             let plots = calculate(&demo, mode, NOW).unwrap();
             for (id, remaining) in [("primary_window", 71.), ("secondary_window", 44.)] {
                 let plot = plots.iter().find(|p| p.id == id).unwrap();
-                assert_eq!(plot.guide.len(), 2);
+                if mode == Mode::Adaptive { assert!(plot.guide.len() > 2); } else { assert_eq!(plot.guide.len(), 2); }
                 assert!((plot.total - remaining).abs() < 1e-8);
             }
         }
@@ -69,13 +69,13 @@ mod tests {
 
         demo["history"] = model::demo(NOW)["history"].clone();
         demo["providers"]["codex"]["stale"] = json!(true);
-        let stale = calculate(&demo, Mode::Simple, NOW).unwrap();
+        let stale = calculate(&demo, Mode::Advanced, NOW).unwrap();
         assert!(stale.iter().all(|p| p.guide.is_empty()));
 
         demo["providers"]["codex"]["stale"] = json!(false);
         demo["history"] = json!([]);
         demo["providers"]["codex"]["dataAt"] = json!(NOW - 5 * H);
-        let old_cycle = calculate(&demo, Mode::Simple, NOW).unwrap();
+        let old_cycle = calculate(&demo, Mode::Advanced, NOW).unwrap();
         assert!(
             old_cycle
                 .iter()
@@ -104,7 +104,7 @@ mod tests {
             })
             .collect();
         demo["history"] = json!(rows);
-        for mode in [Mode::Daily, Mode::Complex] {
+        for mode in [Mode::Daily, Mode::Advanced] {
             let plots = calculate(&demo, mode, NOW).unwrap();
             let week = plots.iter().find(|p| p.id == "secondary_window").unwrap();
             assert!(week.guide.len() > 2);
@@ -113,7 +113,7 @@ mod tests {
         }
         // Plan changes must not learn the earlier plan's peak.
         demo["providers"]["codex"]["data"]["planType"] = json!("pro");
-        let plots = calculate(&demo, Mode::Complex, NOW).unwrap();
+        let plots = calculate(&demo, Mode::Advanced, NOW).unwrap();
         assert_eq!(
             plots
                 .iter()

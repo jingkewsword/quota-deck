@@ -655,7 +655,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         });
         let mut projected = Vec::new();
         if self.mode != Mode::Off && meter.reset_at.is_some_and(|reset| at < reset) {
-            if let (Some(series), Some(plot)) = (series.as_mut(), analysis.and_then(|a| a.gold.as_ref())) {
+            if let (Some(series), Some(plot)) = (series.as_mut(), analysis.and_then(|a| a.gold.as_ref()).filter(|p|p.credit_target.is_none_or(|t|at<t))) {
                 projected = series.with_projection(plot);
             }
         }
@@ -680,7 +680,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
-                .child(if percent { "消耗 · 日累计（%）" } else { "消耗" })
+                .child(if analysis.and_then(|a|a.gold.as_ref()?.credit_target).is_some_and(|t|at<t) {
+                    if percent { "日累计（%）· 券到期前" } else { "消耗 · 券到期前" }
+                } else if percent { "消耗 · 日累计（%）" } else { "消耗" })
                 .child(caption))
             .child(div().relative().child(self.plot_with_hover(key, "rate", meter, span, runs, Vec::new(), guide,
                 blue, dim.alpha(0.35), gold, maximum, "% / h", self.shell.rate_height.pixels(),

@@ -193,11 +193,8 @@ impl Deck {
                         &[(0,"关闭"),(10,"10 分钟"),(20,"20 分钟"),(60,"60 分钟")],
                         |p,v| p.smooth_minutes=v,cx))
                     .child(self.setting_row("Codex 消耗预测", forecast));
-                if self.mode == Mode::Complex {
+                if matches!(self.mode, Mode::Advanced | Mode::Adaptive) {
                     let w = self.shell.weighted;
-                    options = options.child(self.chart_choices("algorithm","复杂预测算法",w.enabled as u16,
-                        &[(0,"日历周期"),(1,"近期加权")], |p,v| p.weighted.enabled = v == 1,cx));
-                    if w.enabled {
                         options = options
                             .child(self.chart_choices("days","历史回看",w.history_days.into(),
                                 &[(7,"7 天"),(14,"14 天"),(28,"28 天")],|p,v|p.weighted.history_days=v as u8,cx))
@@ -205,6 +202,18 @@ impl Deck {
                                 &[(30,"30 分钟"),(90,"90 分钟"),(180,"180 分钟")],|p,v|p.weighted.sigma_minutes=v,cx))
                             .child(self.chart_choices("decay","权重半衰期",w.half_life_days as u16,
                                 &[(1,"1 天"),(3,"3 天"),(7,"7 天")],|p,v|p.weighted.half_life_days=f64::from(v),cx));
+                    if self.mode == Mode::Adaptive {
+                        options = options
+                            .child(self.chart_choices("rush", "临期加速", w.deadline_minutes,
+                                &[(30,"30 分钟"),(60,"1 小时"),(120,"2 小时")], |p,v| p.weighted.deadline_minutes=v,cx))
+                            .child(Checkbox::new("credit-deadline").label("周额度优先在重置券到期前用完")
+                                .checked(w.credit_deadline)
+                                .on_click(cx.listener(|deck, checked, window, cx| {
+                                    deck.shell.weighted.credit_deadline=*checked;
+                                    deck.rebuild_analysis(cx);
+                                    deck.save_shell();
+                                    window.refresh(); cx.notify();
+                                })));
                     }
                 }
                 options.child(rate_guide)
