@@ -67,6 +67,10 @@ pub fn hourly_rates(run: &[(u64, f64)]) -> Vec<(u64, f64)> {
 }
 
 fn hourly_rates_with_smoothing(run: &[(u64, f64)], minutes: u16) -> Vec<(u64, f64)> {
+    hourly_rates_at(run, minutes, HALF_HOUR)
+}
+
+fn hourly_rates_at(run: &[(u64, f64)], minutes: u16, radius_ms: u64) -> Vec<(u64, f64)> {
     if run.len() < 2 {
         return Vec::new();
     }
@@ -75,11 +79,11 @@ fn hourly_rates_with_smoothing(run: &[(u64, f64)], minutes: u16) -> Vec<(u64, f6
     let rates: Vec<_> = run
         .iter()
         .filter_map(|&(time, _)| {
-            let from = time.checked_sub(HALF_HOUR)?;
+            let from = time.checked_sub(radius_ms)?;
             if from < run[0].0 {
                 return None;
             }
-            let to = time.saturating_add(HALF_HOUR).min(last);
+            let to = time.saturating_add(radius_ms).min(last);
             if to <= from {
                 return None;
             }
@@ -137,6 +141,14 @@ pub fn measured_rates_with_smoothing(
     samples: &[Vec<Sample>],
     minutes: u16,
 ) -> Vec<Vec<(u64, f64)>> {
+    measured_rates_tuned(samples, minutes, 30)
+}
+
+pub fn measured_rates_tuned(
+    samples: &[Vec<Sample>],
+    minutes: u16,
+    radius: u16,
+) -> Vec<Vec<(u64, f64)>> {
     samples
         .iter()
         .filter_map(|run| {
@@ -145,7 +157,7 @@ pub fn measured_rates_with_smoothing(
                 .skip(1)
                 .map(|sample| (sample.time, sample.remaining))
                 .collect();
-            let rates = hourly_rates_with_smoothing(&points, minutes);
+            let rates = hourly_rates_at(&points, minutes, u64::from(radius.clamp(1, 180)) * 60_000);
             (!rates.is_empty()).then_some(rates)
         })
         .collect()
