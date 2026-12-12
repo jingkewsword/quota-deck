@@ -20,8 +20,27 @@ pub async fn builtin(
     snapshot(providers::refresh(client, profile, minutes.clamp(1, 60)).await)
 }
 
-pub fn observe(profile: &Path) -> Snapshot {
-    snapshot(providers::observe(profile))
+pub const FOLLOW_MS: u64 = 30_000;
+
+pub async fn observe(profile: &Path) -> (Snapshot, Vec<Supplier>) {
+    let frame = crate::follow::receive(profile).await;
+    let mut result = snapshot(providers::observe(profile));
+    let now = providers::clock();
+    if let Some(glm) = crate::follow::glm(&frame, now) {
+        result.display["providers"]["glm"] = glm;
+    }
+    result.display["followMs"] = FOLLOW_MS.into();
+    result.display["sampleMinutes"] = frame["minutes"].as_u64().unwrap_or(5).clamp(1, 60).into();
+    let suppliers = quota_deck_core::extra_service::display_sources(profile)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|meta| {
+            let provider = crate::follow::extra(&frame, &meta, now)
+                .unwrap_or_else(|| providers::sample(Err("等待采集端提供数据")));
+            Supplier { meta, provider }
+        })
+        .collect();
+    (result, suppliers)
 }
 
 fn snapshot(mut display: Value) -> Snapshot {
@@ -49,14 +68,19 @@ pub async fn all(
     minutes: u64,
 ) -> Result<(Snapshot, Vec<Supplier>), &'static str> {
     let path = profile.as_deref().map_err(|e| *e)?;
-    let Some(_lease) = collector.acquire(path)? else {
-        return Ok((observe(path), Vec::new()));
+    let Some(lease) = collector.acquire(path)? else {
+        return Ok(observe(path).await);
     };
     let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
-    Ok(tokio::join!(
+    let (snapshot, suppliers) = tokio::join!(
         builtin(&client, profile.as_deref().map_err(|e| *e), minutes),
         approved_sources(service, profile.clone().ok())
-    ))
+    );
+    lease.publish_builtin(path, &snapshot.display["providers"], minutes);
+    for item in &suppliers {
+        lease.publish_extra(&item.meta, &item.provider);
+    }
+    Ok((snapshot, suppliers))
 }
 
 pub struct Supplier {

@@ -82,6 +82,15 @@ mod format {
         }) {
             data["planType"] = json!(plan);
         }
+        // Preserve display fields already in the scoped record, never the raw row.
+        if let Some(n) = record["data"]["credits"].as_u64() {
+            data["credits"] = json!(n);
+            let dates: Vec<_> = record["data"]["creditExpiries"].as_array().into_iter().flatten()
+                .filter(|v| v.as_u64().is_some_and(|t| t <= 8_640_000_000_000_000)
+                    || v.as_str().is_some_and(|s| s.len() <= 35 && chrono::DateTime::parse_from_rfc3339(s).is_ok()))
+                .take(100).collect();
+            data["creditExpiries"] = json!(dates);
+        }
         if record["data"]["windows"].as_array().is_some_and(|items| {
             items.iter().any(|w| {
                 w["periodMs"].as_u64() == Some(18_000_000)
@@ -372,13 +381,14 @@ mod format {
         #[test]
         fn chart_rows_keep_only_sanitized_forecast_metadata() {
             let row = json!({"timestampMs":NOW,"provider":"codex","historyScope":"expected",
-            "data":{"planType":"plus","accountId":"do-not-emit","windows":[
+            "data":{"planType":"plus","accountId":"do-not-emit","credits":2,"creditExpiries":[NOW+1000,"private"],"windows":[
               {"id":"primary_window","periodMs":18_000_000,"usedPercent":100,"resetAt":null},
               {"id":"secondary_window","periodMs":604_800_000,"usedPercent":12,"resetAt":NOW+3600000}
             ]}});
             let out = chart_row(&row, "expected", NOW).unwrap();
             assert_eq!(out["data"]["planType"], "plus");
             assert_eq!(out["data"]["shortCapped"], true);
+            assert_eq!(out["data"]["creditExpiries"],json!([NOW+1000]));
             assert_eq!(out["data"]["windows"].as_array().unwrap().len(), 1);
             assert!(out["data"].get("accountId").is_none());
             let mut bad = row;
