@@ -55,12 +55,22 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    pub duration_ms: u64,
+    pub remaining: f64,
+    pub mean_per_hour: f64,
+    pub pressure: f64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RatePlot {
     pub id: String,
     pub max: f64,
     pub reset_at: u64,
     pub credit_target: Option<u64>,
+    pub budget: Option<Budget>,
     pub guide: Vec<[f32; 2]>,
     pub total: f64,
 }
@@ -527,6 +537,7 @@ pub fn calculate_observed<T: TimeZone>(
         let start = win.start();
         let mut guide = vec![];
         let mut credit_target = None;
+        let mut budget = None;
         if mode != Mode::Off && !provider.stale && (start..win.reset).contains(&now) {
             let recent = rows.iter().rev().find(|s| {
                 s.window.id == win.id
@@ -574,6 +585,15 @@ pub fn calculate_observed<T: TimeZone>(
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
                         let end = credit_target.map_or(win.reset, |t| t as i64);
+                        let duration = end - now;
+                        if remaining > 0. {
+                            budget = Some(Budget {
+                                duration_ms: duration as u64,
+                                remaining,
+                                mean_per_hour: remaining * HOUR as f64 / duration as f64,
+                                pressure: adaptive::pressure(win.period, duration, options),
+                            });
+                        }
                         adaptive::guide(tz, &scoped, win, now, end, remaining, options)
                     }
                 };
@@ -585,6 +605,7 @@ pub fn calculate_observed<T: TimeZone>(
             id: win.id.into(),
             reset_at: win.reset as u64,
             credit_target,
+            budget,
             max,
             total,
             guide: guide
