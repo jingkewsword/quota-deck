@@ -1,16 +1,30 @@
 //! One live collector per data directory. No PID files, timeouts or stale-lock cleanup.
 //! A clone keeps ownership until the last in-flight refresh has also finished.
-use std::{fs::{self, File, OpenOptions}, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+/// The last request owns both the lock and its read-only display channel.
+pub struct Lease {
+    pub(crate) relay: crate::follow::Relay,
+    _file: File,
+}
 
 #[derive(Default)]
-pub struct Collector(Mutex<Option<(PathBuf, Arc<File>)>>);
+pub struct Collector(Mutex<Option<(PathBuf, Arc<Lease>)>>);
 
 impl Collector {
-    pub fn acquire(&self, profile: &Path) -> Result<Option<Arc<File>>, &'static str> {
+    pub fn acquire(&self, profile: &Path) -> Result<Option<Arc<Lease>>, &'static str> {
         const ERROR: &str = "无法锁定采集目录，已暂停查询";
         let mut guard = self.0.lock().map_err(|_| ERROR)?;
         if let Some((path, file)) = guard.as_ref() {
-            return if path == profile { Ok(Some(file.clone())) } else { Err(ERROR) };
+            return if path == profile {
+                Ok(Some(file.clone()))
+            } else {
+                Err(ERROR)
+            };
         }
         fs::create_dir_all(profile).map_err(|_| ERROR)?;
         let mut options = OpenOptions::new();
@@ -34,17 +48,22 @@ impl Collector {
             Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
             Err(_) => return Err(ERROR),
         }
-        let file = Arc::new(file);
+        let file = Arc::new(Lease {
+            relay: crate::follow::Relay::default(),
+            _file: file,
+        });
         *guard = Some((profile.to_owned(), file.clone()));
         Ok(Some(file))
     }
 
-    pub fn active(&self) -> Option<Arc<File>> {
+    pub fn active(&self) -> Option<Arc<Lease>> {
         self.0.lock().ok()?.as_ref().map(|(_, file)| file.clone())
     }
 
     pub fn disconnect(&self) {
-        if let Ok(mut guard) = self.0.lock() { *guard = None; }
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -53,8 +72,14 @@ mod tests {
     use super::*;
     #[test]
     fn duplicate_observes_until_last_request_finishes() {
-        let root = std::env::temp_dir().join(format!("qd-collector-{}-{}", std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "qd-collector-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let a = Collector::default();
         let b = Collector::default();
         let request = a.acquire(&root).unwrap().unwrap();

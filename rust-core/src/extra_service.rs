@@ -44,6 +44,13 @@ fn config(profile: &Path) -> Result<Value, &'static str> {
         .map_err(|_| "未找到可读的自定义供应商配置")?;
     serde_json::from_slice(&bytes).map_err(|_| "自定义供应商配置不是有效 JSON")
 }
+/// Only read the visible display configuration. Followers have no need for
+/// provider credentials, network bindings or the leader's settings.
+pub fn display_sources(profile: &Path) -> Result<Vec<Value>, &'static str> {
+    let config = config(profile)?;
+    Ok(custom_source::visible(&config)?.into_iter().map(|s|s.meta()).collect())
+}
+
 fn source<'a>(config: &'a Value, id: &str) -> Result<Source<'a>, &'static str> {
     custom_source::visible(config)?
         .into_iter()

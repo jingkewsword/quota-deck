@@ -43,6 +43,14 @@ impl SupplierHistory {
         ) else {
             return;
         };
+        // A local follower may read the same sample more often than it was collected.
+        if rows
+            .last()
+            .and_then(|row| row["timestampMs"].as_u64())
+            .is_some_and(|last| t <= last)
+        {
+            return;
+        }
         rows.push(
             json!({"timestampMs": t, "sampleIntervalMs": refresh_minutes.saturating_mul(60_000),
                          "data":{"windows": windows}}),
@@ -82,6 +90,7 @@ mod tests {
         );
         meta["display"]["balance"] = json!(true);
         let provider = json!({"dataAt":6_600_000,"data":{"windows":[{"id":"primary"}]}});
+        history.record(&meta, &provider, 5);
         history.record(&meta, &provider, 5);
         assert_eq!(history.get("example").unwrap().len(), 11);
         meta["display"] = json!({"balance":false,"rate":false});

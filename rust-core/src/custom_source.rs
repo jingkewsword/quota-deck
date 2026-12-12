@@ -445,7 +445,14 @@ impl Source<'_> {
         checked_https(&self.config["website"])
     }
     pub fn meta(&self) -> Value {
-        json!({"id":self.id,"name":self.name,"url":self.url,"revision":self.revision,"hasWebsite":self.website().is_some(),
+        // WebView builds may enable serde_json/preserve_order. Use the same
+        // sorted, compact JSON as Electron for the display-only identity.
+        let mut canonical = self.config.clone();
+        canonical.sort_all_objects();
+        let view = format!("{:x}", Sha256::digest(canonical.to_string()));
+        let slots: Vec<_> = self.config["slots"].as_array().into_iter().flatten()
+            .map(|slot| json!({"id":slot["id"],"label":slot["label"]})).collect();
+        json!({"id":self.id,"name":self.name,"url":self.url,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
         "display":{
             "daily":self.config["display"]["daily"]==true,
             "balance":self.config["display"]["balance"]==true,

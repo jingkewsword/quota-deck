@@ -262,9 +262,18 @@ async fn codex(
         Err(note) => (sample(Ok(data)), vec![], Some(note)),
     }
 }
+/// An ephemeral local pipe name and challenge, unrelated to provider keys.
+#[cfg(windows)]
+pub fn follow_session() -> Option<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|v| format!("{v:02x}")).collect())
+}
+
 /// Secondary clients never contact a provider or initialize a history key.
 pub fn observe(profile: &Path) -> Value {
-    let note = "其他窗口正在采集，本窗口仅显示本机历史";
+    let note = "只读跟随 · 由其他窗口采集";
     #[cfg(windows)]
     let rows = auth().ok().and_then(|login| {
         let member = login.member.as_deref()?;
@@ -284,7 +293,7 @@ pub fn observe(profile: &Path) -> Value {
         }
         codex = json!({"data":data,"dataAt":last["timestampMs"],"stale":true,"error":null});
     }
-    json!({"providers":{"codex":codex,"glm":sample(Err("只读模式，未查询 GLM"))},
+    json!({"providers":{"codex":codex,"glm":sample(Err("等待采集端提供 GLM 数据"))},
         "history":rows,"historyNotice":note,"observer":true})
 }
 
