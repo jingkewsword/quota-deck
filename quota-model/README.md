@@ -12,3 +12,9 @@ Run independently from the repository root:
 ```text
 cargo test --manifest-path quota-model/Cargo.toml --locked
 ```
+
+The centered smoothing pass uses two cumulative trapezoid integrals, following
+[Hanekit's update](https://github.com/Moyf/quota-deck/pull/14). The default is
+20 minutes. A width of zero returns raw measured rates. Balance projections
+expose the actual lookback in milliseconds for hover labels. The weekly
+4/12/24-hour quality gates and five-hour continuity checks remain in effect.
