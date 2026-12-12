@@ -10,5 +10,7 @@ dist/
 /rust-core/target/
 /quota-model/target/
 /rust-forecast/target/
+/gpui-desktop/target/
+/gpui-desktop/preview/
 
 /quota-app/target/
