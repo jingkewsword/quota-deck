@@ -20,11 +20,16 @@ const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
   FONT_SIZES,
+  APPEARANCE_RANGES,
+  TUNING_RANGES,
+  normalizeTuning,
+  appearanceValues,
   CHART_HEIGHTS,
   DAILY_USAGE_MODES,
   THEMES,
   CARD_OPACITIES,
   PROVIDER_IDS,
+  normalizeSettingsView,
   normalizePreferences,
   applyPreferencesPatch,
   effectiveVisible
@@ -64,7 +69,13 @@ const DEFAULT_INTERVAL = 5
 const PROVIDER_LABELS = { glm: 'GLM Coding Plan', codex: 'OpenAI Codex' }
 const TASKBAR_REASSERT_MS = 2000
 
+const settingsFile = path.join(__dirname, 'settings.html')
+const repositoryUrl = 'https://github.com/Moyf/quota-deck'
+const applicationDirectory = () => app.isPackaged ? path.dirname(app.getPath('exe')) : path.resolve(__dirname, '..')
+
 let win
+let settingsWindow
+let settingsView = normalizeSettingsView()
 let keyDialog
 let keyDialogUrl
 let keyDialogProvider = null
@@ -124,7 +135,7 @@ function revokeExtra(id, { persist = true } = {}) {
       const firstFailure = !approvalStorageFailures.has(id)
       approvalStorageFailures.add(id)
       publish()
-      if (firstFailure && win && !win.isDestroyed() && !shutdownStarted) void dialog.showMessageBox(win, { type: 'error', message: '无法保存授权撤销', detail: '本次运行已停止请求，但撤销未写入，重启后可能恢复旧授权。请先修复用户数据目录权限，再重试撤销。' })
+      if (firstFailure && win && !win.isDestroyed() && !shutdownStarted) void dialog.showMessageBox(settingsWindow ?? win, { type: 'error', message: '无法保存授权撤销', detail: '本次运行已停止请求，但撤销未写入，重启后可能恢复旧授权。请先修复用户数据目录权限，再重试撤销。' })
     })
   }
   if (!shutdownStarted && (id === 'glm' || extraProviders.some(config => config.id === id))) {
@@ -190,13 +201,17 @@ function buildContext() {
   }
 }
 
+function resolvedTheme() {
+  return preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme
+}
+
 function state() {
   let charts = []
   if (preferences.showLastWeek || preferences.balanceChart !== 'off' || preferences.rateChart !== 'off') {
     const lastTime = samples.at(-1)?.t
     const windows = providers.codex?.data?.windows || samples.filter((sample) => sample.t === lastTime)
     const predict = !preferences.showLastWeek && preferences.predictRate && preferences.showRecommended && preferences.rateChart !== 'off'
-    charts = windows.map(win => buildSeries(samples, win, predict, preferences.showLastWeek))
+    charts = windows.map(win => buildSeries(samples, win, predict, preferences.showLastWeek, preferences.tuning))
   }
   return {
     charts,
@@ -205,11 +220,12 @@ function state() {
     alwaysOnTop,
     intervalMinutes,
     refreshing,
-    resolvedTheme: preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme,
+    resolvedTheme: resolvedTheme(),
+    appearance: appearanceValues(preferences),
     preferences: { ...preferences, visible: effectiveVisible(preferences.visible, extraProviders) },
     providers,
     extraProviders: [{ id: 'glm', name: 'GLM Coding Plan', hasWebsite: Boolean(glmConfig.website) }, ...extraProviders.filter(config => config.visible !== false).map(config => ({ id: config.id, name: config.name, hasWebsite: Boolean(config.website), display: effectiveDisplay(config, displayOverrides) }))],
-    extraCharts: Object.fromEntries(extraProviders.filter(config => config.visible !== false && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)).map(config => [config.id, (providers[config.id]?.data?.windows || []).map(win => extraHistory.series(config.id, win, preferences.predictRate && preferences.showRecommended)).filter(Boolean)])),
+    extraCharts: Object.fromEntries(extraProviders.filter(config => config.visible !== false && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)).map(config => [config.id, (providers[config.id]?.data?.windows || []).map(win => extraHistory.series(config.id, win, preferences.predictRate && preferences.showRecommended, preferences.tuning)).filter(Boolean)])),
     fetchedAt,
     nextRefreshAt
   }
@@ -242,6 +258,7 @@ function traySummary() {
 
 function publish() {
   if (win && !win.isDestroyed()) win.webContents.send('quota:update', state())
+  if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.webContents.send('settings:update', settingsModel())
   if (tray) tray.setToolTip(traySummary())
 }
 
@@ -287,7 +304,7 @@ function saveLayout() {
 }
 
 function queueLayoutSave() {
-  const data = { bounds: win.getBounds(), alwaysOnTop, locked, intervalMinutes, preferences }
+  const data = { bounds: win.getBounds(), alwaysOnTop, locked, intervalMinutes, preferences, settingsView }
   saving = saving
     .catch(() => {})
     .then(async () => {
@@ -741,7 +758,7 @@ async function loadExtraProviders() {
 
 async function confirmExtraProvider(config, testHooks = {}) {
   const id = providerId(config)
-  const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(win, options))
+  const messageBox = testHooks.messageBox || (options => dialog.showMessageBox(settingsWindow ?? win, options))
   if (shutdownStarted || ((extraConfigError || extraConfigTransition || blockedExtraIds.has(id)) && id !== 'glm') || config.visible === false || !knownConfig(config)) return
   revokeExtra(id)
   const revision = extraRevisions.get(id)
@@ -767,7 +784,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
   }
   if (shutdownStarted || (extraConfigTransition && id !== 'glm') || extraRevisions.get(id) !== revision || !knownConfig(config)) return
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) {
-    await messageBox({ type: 'error', message: '未找到有效的 API Key', detail: `请在右键菜单的额外供应商中配置 API Key，或在启动应用前设置环境变量 ${config.auth.env}。` })
+    await messageBox({ type: 'error', message: '未找到有效的 API Key', detail: `请在「设置 → 供应商」中配置 API Key，或在启动应用前设置环境变量 ${config.auth.env}。` })
     return
   }
   const fingerprint = createHash('sha256').update(credential).digest('hex').slice(0, 12)
@@ -864,16 +881,34 @@ async function updateExtraDisplay(id, key, value) {
     publish()
   } catch {
     displaySettingsError = true
-    await dialog.showMessageBox(win, { type: 'error', message: '无法保存额外供应商视图设置', detail: '请检查用户目录权限；若设置文件被外部更改，请重新打开应用后再试。' })
+    await dialog.showMessageBox(settingsWindow ?? win, { type: 'error', message: '无法保存额外供应商视图设置', detail: '请检查用户目录权限；若设置文件被外部更改，请重新打开应用后再试。' })
   }
 }
 
-function menu() {
-  return Menu.buildFromTemplate([
+function appearanceMenu(id, label, presets) {
+  const value = appearanceValues(preferences)[id]
+  const range = APPEARANCE_RANGES[id]
+  const submenu = Object.entries(presets).map(([name, preset]) => {
+    const amount = appearanceValues({ ...preferences, [id]: name })[id]
+    return {
+      label: `${preset.label}（${amount}${range.unit}）`,
+      type: 'radio',
+      checked: amount === value,
+      click: () => setPreferences({ [id]: name })
+    }
+  })
+  if (!submenu.some(item => item.checked)) {
+    submenu.push({ label: `自定义（${value}${range.unit}）`, type: 'radio', checked: true, enabled: false })
+  }
+  return { id, label, submenu }
+}
+
+function menuTemplate({ forSettings = false } = {}) {
+  return [
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
-    { label: '立即刷新', click: refreshNow },
+    { id: 'refresh', label: '立即刷新', click: refreshNow },
     {
-      label: '刷新间隔',
+      id: 'interval', label: '刷新间隔',
       submenu: INTERVAL_CHOICES.map((minutes) => ({
         label: `${minutes} 分钟`,
         type: 'radio',
@@ -883,9 +918,9 @@ function menu() {
     },
     { type: 'separator' },
     {
-      label: '显示供应商',
+      id: 'visible', label: '显示供应商',
       submenu: [...PROVIDER_IDS, ...extraIds()].map((id) => ({
-        label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
+        id: 'visible-' + id, label: PROVIDER_LABELS[id] || extraProviders.find(config => config.id === id)?.name,
         type: 'checkbox',
         checked: effectiveVisible(preferences.visible, extraProviders).includes(id),
         enabled: !extraProviders.some(config => config.id === id && config.visible === false),
@@ -893,16 +928,16 @@ function menu() {
       }))
     },
     {
-      label: 'Codex', submenu: [
-        { label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
+      id: 'codex', label: 'Codex', submenu: [
+        { id: 'codexVisible', label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
         { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) },
         { label: '显示上周用量', type: 'checkbox', checked: preferences.showLastWeek, click: () => setPreferences({ showLastWeek: !preferences.showLastWeek }) }
       ]
     },
-    ...(!demo || smoke ? [{ label: '额外供应商', submenu: [{ label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
+    ...(!demo || smoke ? [{ id: 'extra', label: '额外供应商', submenu: [{ id: 'openConfig', label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(settingsWindow ?? win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ id: 'provider-' + providerId(config), label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
       ...(config !== glmConfig && blockedExtraIds.has(config.id) ? [{ label: '密钥绑定无法读取，配置未生效，请检查用户目录后刷新', enabled: false }] : []),
-      { label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
-      { label: '测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void testExtraConnection(config) },
+      { id: 'configure', label: '配置 API', enabled: config === glmConfig || !blockedExtraIds.has(config.id), click: () => void openGlmKeyDialog(config) },
+      { id: 'test', label: '测试连接', enabled: config.visible !== false && (config === glmConfig || !blockedExtraIds.has(config.id)), click: () => void testExtraConnection(config) },
       ...(config === glmConfig ? [] : [
         { type: 'separator' },
         ...[['daily', '按天分隔'], ['balance', '余额线'], ['rate', '消耗线']].map(([key, label]) => ({
@@ -910,11 +945,11 @@ function menu() {
           enabled: displaySettingsReady && (key !== 'daily' || hasWeekView(config)),
           click: () => void updateExtraDisplay(config.id, key, !effectiveDisplay(config, displayOverrides)[key])
         })),
-        { label: '恢复视图默认设置', enabled: displaySettingsReady && Object.hasOwn(displayOverrides, config.id), click: () => void updateExtraDisplay(config.id, null) }
+        { id: 'reset', label: '恢复视图默认设置', enabled: displaySettingsReady && Object.hasOwn(displayOverrides, config.id), click: () => void updateExtraDisplay(config.id, null) }
       ])
     ] }))] }] : []),
     { type: 'separator' },
-    { label: '外观和显示', submenu: [
+    { id: 'appearance', label: '外观', submenu: [
     {
       label: '主题',
       submenu: Object.entries(THEMES).map(([id, label]) => ({
@@ -924,50 +959,30 @@ function menu() {
         click: () => setPreferences({ theme: id })
       }))
     },
-    {
-      label: '字号',
-      submenu: Object.entries(FONT_SIZES).map(([size, value]) => ({
-        label: `${value.label}（${value.px}px）`,
-        type: 'radio',
-        checked: preferences.fontSize === size,
-        click: () => setPreferences({ fontSize: size })
-      }))
-    },
-    {
-      label: '卡片不透明度',
-      submenu: Object.entries(CARD_OPACITIES).map(([id, value]) => ({
-        label: `${value.label}（${Math.round(value.alpha * 100)}%）`,
-        type: 'radio',
-        checked: preferences.cardOpacity === id,
-        click: () => setPreferences({ cardOpacity: id })
-      }))
-    },
+    appearanceMenu('fontSize', '字号', FONT_SIZES),
+    appearanceMenu('cardOpacity', '卡片不透明度', CARD_OPACITIES),
     ] },
-    ...[
-      ['balanceChart', '余额趋势图', 'showForecast', '显示预测线'],
-      ['rateChart', '消耗速率图', 'showRecommended', '显示推荐速率线']
-    ].map(([key, label, lineKey, lineLabel]) => ({
-      label,
+    ...[['balanceChart', '余额趋势图'], ['rateChart', '消耗速率图']].map(([key, label]) => ({
+      id: key, label,
       submenu: [
         ...Object.entries(CHART_HEIGHTS).map(([height, text]) => ({
-          label: text,
+          id: height, label: text,
           type: 'radio',
           checked: preferences[key] === height,
           click: () => setPreferences({ [key]: height })
         })),
         { type: 'separator' },
-        {
-          label: lineLabel,
-          type: 'checkbox',
-          checked: preferences[lineKey],
-          click: () => setPreferences({ [lineKey]: !preferences[lineKey] })
-        },
-        ...(key === 'rateChart' ? [{
-          label: '预测速率线',
-          type: 'checkbox',
-          enabled: preferences.showRecommended,
-          checked: preferences.predictRate,
-          click: () => setPreferences({ predictRate: !preferences.predictRate })
+        ...(key === 'balanceChart' ? [{
+          id: 'showForecast', label: '余额预测线', type: 'checkbox',
+          checked: preferences.showForecast,
+          click: () => setPreferences({ showForecast: !preferences.showForecast })
+        }] : [{
+          id: 'rateMode', label: '消耗预测线',
+          submenu: [['off', '关闭'], ['flat', '均摊'], ['advanced', '高级']].map(([mode, label]) => ({
+            id: mode, label, type: 'radio',
+            checked: mode === (!preferences.showRecommended ? 'off' : preferences.predictRate ? 'advanced' : 'flat'),
+            click: () => setPreferences({ showRecommended: mode !== 'off', predictRate: mode === 'advanced' })
+          }))
         }, {
           label: '每日消耗量',
           submenu: Object.entries(DAILY_USAGE_MODES).map(([mode, label]) => ({
@@ -981,12 +996,12 @@ function menu() {
           type: 'checkbox',
           checked: preferences.rateLogScale,
           click: () => setPreferences({ rateLogScale: !preferences.rateLogScale })
-        }] : [])
+        }])
       ]
     })),
-    { label: '窗口', submenu: [
+    { id: 'window', label: '窗口', submenu: [
     {
-      label: '锁定位置和大小',
+      label: '锁定窗口',
       type: 'checkbox',
       checked: locked,
       click: () => {
@@ -1006,7 +1021,7 @@ function menu() {
       }
     },
     {
-      label: '恢复默认布局',
+      label: '重置窗口布局',
       click: () => {
         win.setBounds(restoreBounds(null, [screen.getPrimaryDisplay().workArea]))
         show()
@@ -1017,7 +1032,7 @@ function menu() {
     ] },
     ...(extraConfigError ? [{ label: `额外供应商配置：${extraConfigError}`, enabled: false }] : []),
     ...(blockedExtraIds.size ? [{ label: '部分额外供应商的密钥绑定无法读取，相关配置未生效，请检查用户数据目录', enabled: false }] : []),
-    ...diagnosticsItems(),
+    ...(forSettings ? [] : diagnosticsItems()),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
     ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
     ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
@@ -1027,14 +1042,133 @@ function menu() {
     ...(storageError ? [{ label: '布局保存失败，请检查用户目录权限', enabled: false }] : []),
     { type: 'separator' },
     {
-      label: '隐藏窗口',
+      id: 'hide', label: '隐藏窗口',
       click: () => {
         stopGesture()
         win.hide()
       }
     },
-    { label: '退出', click: () => app.quit() }
-  ])
+    { id: 'quit', label: '退出', click: () => app.quit() }
+  ]
+}
+
+function menu() {
+  return Menu.buildFromTemplate(menuTemplate())
+}
+
+function providerStatus(id, provider) {
+  if (blockedExtraIds.has(id)) return { kind: 'error', text: '密钥绑定读取失败' }
+  if (extraProviders.some(item => item.id === id && item.visible === false))
+    return { kind: 'idle', text: '配置文件已停用' }
+  if (provider?.error) {
+    // 只传递简短分类，不把请求地址、密钥或原始错误送进设置窗口。
+    const reasons = [
+      [/登录信息|重新登录/, '请重新登录 Codex'],
+      [/配置 API Key|未找到有效的 API Key/, '请配置 API Key'],
+      [/无法读取.*密钥|无法读取.*API Key/, '无法读取密钥'],
+      [/认证失败|401/, '认证失败'],
+      [/403|访问被拒绝/, '访问被拒绝'],
+      [/429|请求过于频繁/, '请求过于频繁'],
+      [/域名解析/, '域名解析失败'],
+      [/超时/, '请求超时'],
+      [/HTTP 5[0-9]{2}/, '服务暂不可用'],
+      [/绑定|地址变化|地址变更/, '请检查网络绑定'],
+      [/网络|DNS|连接/, '网络连接失败'],
+      [/格式|JSON|配额数据|映射/, '额度数据异常']
+    ]
+    const reason = reasons.find(([pattern]) => pattern.test(provider.error))
+    return { kind: 'error', text: reason?.[1] ?? '查询失败，请检查配置' }
+  }
+  if (provider?.needsAuthorization) return { kind: 'idle', text: '待配置' }
+  if (provider?.data) return {
+    kind: 'ok', text: demo && !smoke ? '演示数据' : '已连接',
+    updated: Number.isFinite(provider.dataAt) ? QuotaFormat.formatClock(provider.dataAt) : null
+  }
+  return { kind: 'idle', text: refreshing || automaticExtraRefreshes.has(id) ? '连接中…' : '等待刷新' }
+}
+
+// 设置窗口与托盘共用选项和操作。只向页面传递显示字段，执行时重新检查当前选项。
+function settingsModel(actions = new Map()) {
+  function describe(items, parent = []) {
+    return items.filter(item => item.type !== 'separator').map(item => {
+      const path = [...parent, item.id ?? item.label]
+      const key = JSON.stringify(path)
+      if (item.click && item.enabled !== false) actions.set(key, item.click)
+      return {
+        key, id: item.id, label: item.label, type: item.type,
+        enabled: item.enabled !== false, checked: item.checked,
+        children: item.submenu && describe(item.submenu, path)
+      }
+    })
+  }
+  return {
+    theme: resolvedTheme(), refreshing, items: describe(menuTemplate({ forSettings: true })),
+    page: settingsView.page, chartPage: settingsView.chartPage,
+    statuses: Object.fromEntries([...PROVIDER_IDS, ...extraIds()].map(id => [id, providerStatus(id, providers[id])])),
+    version: require('../package.json').version, repositoryUrl,
+    appearance: appearanceValues(preferences), ranges: APPEARANCE_RANGES,
+    tuning: preferences.tuning, tuningRanges: TUNING_RANGES
+  }
+}
+
+function fromSettings(event) {
+  return settingsWindow && !settingsWindow.isDestroyed() &&
+    event.sender === settingsWindow.webContents && event.senderFrame === event.sender.mainFrame &&
+    event.senderFrame.url === pathToFileURL(settingsFile).href
+}
+
+async function openSettings() {
+  if (keyDialog && !keyDialog.isDestroyed()) return keyDialog.focus()
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    if (settingsWindow.isMinimized()) settingsWindow.restore()
+    settingsWindow.focus()
+    return
+  }
+  const bounds = win.getBounds()
+  const saved = settingsView.bounds
+  const area = screen.getDisplayMatching(saved ?? bounds).workArea
+  const width = Math.min(Math.max(360, saved?.width ?? 512), area.width)
+  const height = Math.min(Math.max(320, saved?.height ?? 640), area.height)
+  // 优先放在小组件旁边，调整参数时可直接观察曲线。
+  const left = bounds.x - width - 8
+  const right = bounds.x + bounds.width + 8
+  let x = bounds.x + bounds.width - width - 10
+  if (left >= area.x) x = left
+  else if (right + width <= area.x + area.width) x = right
+  const popup = new BrowserWindow({
+    parent: win, icon: appIconPath, show: false, frame: false, resizable: true,
+    minWidth: Math.min(360, area.width), minHeight: Math.min(320, area.height),
+    maximizable: false, fullscreenable: false, skipTaskbar: true,
+    width, height,
+    x: Math.max(area.x, Math.min(saved?.x ?? x, area.x + area.width - width)),
+    y: Math.max(area.y, Math.min(saved?.y ?? (bounds.y + bounds.height - height - 10), area.y + area.height - height)),
+    backgroundColor: resolvedTheme() === 'light' ? '#f9fafc' : '#111215',
+    webPreferences: {
+      preload: path.join(__dirname, 'settings-preload.cjs'),
+      contextIsolation: true, sandbox: true, nodeIntegration: false, devTools: false
+    }
+  })
+  settingsWindow = popup
+  popup.setMenu(null)
+  popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  popup.webContents.on('will-navigate', event => event.preventDefault())
+  function rememberBounds() {
+    if (popup.isDestroyed() || popup.isMinimized() || shutdownStarted) return
+    settingsView = { ...settingsView, bounds: popup.getBounds() }
+    scheduleSave()
+  }
+  popup.on('resize', rememberBounds)
+  popup.on('move', rememberBounds)
+  popup.on('close', rememberBounds)
+  popup.on('closed', () => { settingsWindow = null })
+  try {
+    await popup.loadFile(settingsFile)
+    if (!popup.isDestroyed() && !smoke) popup.show()
+  } catch {
+    if (popup.isDestroyed()) return
+    popup.destroy()
+    if (!smoke) void dialog.showMessageBox(win, { type: 'error', message: '无法打开设置，请检查应用文件是否完整。' })
+  }
 }
 
 function fromWindow(event) {
@@ -1059,10 +1193,10 @@ async function openGlmKeyDialog(extraConfig = null) {
     return
   }
   if (!smoke && !win.isVisible()) show()
-  const activeTheme = preferences.theme === 'system' ? (nativeTheme.shouldUseDarkColors ? 'dark' : 'light') : preferences.theme
+  const activeTheme = resolvedTheme()
   const dialog = new BrowserWindow({
     icon: appIconPath,
-    parent: win,
+    parent: settingsWindow ?? win,
     modal: true,
     show: false,
     width: 400,
@@ -1124,15 +1258,15 @@ function probeWhen(conditionSource) {
   )
 }
 
-async function captureSmokeOutput(suffix = '') {
+async function captureSmokeOutput(suffix = '', target = win) {
   const output = process.env.QUOTA_DECK_SMOKE_OUTPUT
   if (!output) return
   const file = suffix ? output.replace(/\.png$/, `-${suffix}.png`) : output
   // 隐藏窗口不主动出帧，capturePage 可能返回上一次提交的画面（例如主题切换前的旧样子）：
   // 先请求重绘并等渲染进程跑过帧，再丢弃第一张取第二张。
-  win.webContents.invalidate()
+  target.webContents.invalidate()
   await Promise.race([
-    win.webContents.executeJavaScript(
+    target.webContents.executeJavaScript(
       'new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))'
     ),
     new Promise((resolve) => setTimeout(resolve, 500))
@@ -1143,8 +1277,8 @@ async function captureSmokeOutput(suffix = '') {
   for (let attempt = 0; attempt < 15; attempt++) {
     try {
       // 第一张可能还是重绘前的画面，丢弃。
-      await win.capturePage()
-      const candidate = await win.capturePage()
+      await target.capturePage()
+      const candidate = await target.capturePage()
       if (!candidate.isEmpty()) {
         image = candidate
         break
@@ -1158,6 +1292,238 @@ async function captureSmokeOutput(suffix = '') {
     await fs.mkdir(path.dirname(file), { recursive: true })
     await fs.writeFile(file, image.toPNG())
   } else console.error('smoke capture unavailable')
+}
+
+async function runSettingsSmoke() {
+  await win.webContents.executeJavaScript('document.querySelector("#settings").click()')
+  for (let i = 0; i < 100 && !settingsWindow; i++) await new Promise(resolve => setTimeout(resolve, 25))
+  assert.ok(settingsWindow, 'gear opens settings')
+  const popup = settingsWindow
+  const query = source => popup.webContents.executeJavaScript(source)
+  await query(`new Promise((resolve, reject) => {
+    const timer = setInterval(() => {
+      if (document.querySelector('main .choices')) {
+        clearInterval(timer)
+        resolve()
+      }
+    }, 25)
+    setTimeout(() => { clearInterval(timer); reject(new Error('settings did not load')) }, 5000)
+  })`)
+  await captureSmokeOutput('settings', popup)
+  const values = await query(`(() => {
+    const size = document.querySelector('#fontSize')
+    const opacity = document.querySelector('#cardOpacity')
+    const slider = size.closest('.row').querySelector('[type=range]')
+    slider.value = 19
+    slider.dispatchEvent(new Event('input'))
+    opacity.value = 73
+    opacity.dispatchEvent(new Event('input'))
+    return [size.valueAsNumber, opacity.closest('.row').querySelector('[type=range]').valueAsNumber]
+  })()`)
+  assert.deepEqual(values, [19, 73])
+  const adjusted = await query('window.settings.read()')
+  assert.deepEqual(adjusted.appearance, { fontSize: 19, cardOpacity: 73 })
+  await probeWhen(`p => getComputedStyle(document.body).fontSize === '19px' &&
+    document.body.style.getPropertyValue('--card-alpha') === '0.73'`)
+  assert.equal(await query('document.querySelectorAll(".reset-item:not([hidden])").length'), 2)
+  await query(`document.querySelectorAll('.reset-item').forEach(button => button.click())`)
+  const restored = await query('window.settings.read()')
+  assert.deepEqual(restored.appearance, { fontSize: 15, cardOpacity: 82 })
+  assert.equal(await query('document.querySelectorAll(".reset-item:not([hidden])").length'), 0)
+  setPreferences({ fontSize: 'medium', cardOpacity: 'medium' })
+  await query(`document.querySelector('button[aria-label="浅色"]').click()`)
+  await query('window.settings.read()')
+  assert.equal(preferences.theme, 'light')
+  await captureSmokeOutput('settings-light', popup)
+  await query(`document.querySelector('button[aria-label="深色"]').click()`)
+  await query('window.settings.read()')
+  assert.equal(preferences.theme, 'dark')
+  await query(`document.querySelector('[data-page="charts"]').click()`)
+  assert.equal(await query('document.querySelectorAll("main .panel .choices").length'), 2)
+  await captureSmokeOutput('charts-off', popup)
+  const heights = await query(`Array.from(document.querySelectorAll('main .choices[aria-label="图表高度"]'),
+    row => Array.from(row.children, button => button.textContent))`)
+  assert.deepEqual(heights, [['关闭', '低', '中', '高'], ['关闭', '低', '中', '高']])
+  const clickSetting = async selector => {
+    await query('document.querySelector(' + JSON.stringify(selector) + ').click()')
+    await query('window.settings.read()')
+  }
+  const display = () => clickSetting('.chart-toolbar .option:first-child')
+  const tuning = () => clickSetting('.chart-toolbar .option:last-child')
+  const visibleParameters = () => query(`Array.from(document.querySelectorAll('main .amount'), input => input.id)`)
+  const basicKeys = ['gapFactor', 'forecastHours', 'rateRadius', 'smoothMinutes']
+  await tuning()
+  assert.deepEqual(await visibleParameters(), ['gapFactor'])
+  await display()
+  await clickSetting('main .group:nth-of-type(1) .choices .option:last-child')
+  await clickSetting('main .group:nth-of-type(2) .choices .option:last-child')
+  assert.equal(preferences.balanceChart, 'high')
+  assert.equal(preferences.rateChart, 'high')
+  const modeSelector = '.choices[aria-label="消耗预测线"]'
+  assert.deepEqual(await query(`Array.from(document.querySelectorAll('.choices[aria-label="消耗预测线"] button'), item => item.textContent)`), ['关闭', '均摊', '高级'])
+  await clickSetting('main .group:first-of-type .toggle')
+  await clickSetting(modeSelector + ' button:first-child')
+  assert.equal(preferences.showRecommended, false)
+  await tuning()
+  assert.deepEqual(await visibleParameters(), ['gapFactor', 'rateRadius', 'smoothMinutes'])
+  await display()
+  await clickSetting('main .group:first-of-type .toggle')
+  await clickSetting(modeSelector + ' button:nth-child(2)')
+  await tuning()
+  assert.deepEqual(await visibleParameters(), basicKeys)
+  await captureSmokeOutput('parameters-off', popup)
+  const togglePrediction = async enabled => {
+    await display()
+    await clickSetting(modeSelector + (enabled ? ' button:last-child' : ' button:nth-child(2)'))
+    assert.equal(preferences.predictRate, enabled)
+    assert.equal(preferences.showRecommended, true)
+    await tuning()
+  }
+  await togglePrediction(true)
+  await display()
+  await captureSmokeOutput('charts', popup)
+  await tuning()
+  const categories = await query(`Array.from(document.querySelectorAll('main .group'), section => ({
+    label: section.querySelector('h2').textContent,
+    keys: Array.from(section.querySelectorAll('.amount'), input => input.id)
+  }))`)
+  assert.deepEqual(categories.map(group => group.label), ['通用', '余额预测线', '消耗速率线', '消耗预测线'])
+  assert.deepEqual(categories[0].keys, ['gapFactor'])
+  assert.deepEqual(categories[1].keys, ['forecastHours'])
+  assert.deepEqual(categories[2].keys, ['rateRadius', 'smoothMinutes'])
+  assert.deepEqual(categories[3].keys, ['historyDays', 'sigmaMinutes', 'halfLifeDays'])
+  assert.deepEqual(categories.flatMap(group => group.keys).sort(), Object.keys(TUNING_RANGES).sort())
+  assert.equal(await query('document.querySelectorAll(".reset-item").length'), Object.keys(TUNING_RANGES).length)
+  await captureSmokeOutput('parameters', popup)
+  assert.ok(popup.isResizable(), 'settings supports native edge resizing')
+  const originalBounds = popup.getBounds()
+  popup.setSize(...popup.getMinimumSize())
+  await captureSmokeOutput('settings-compact', popup)
+  const compact = await query(`(() => {
+    const main = document.querySelector('main')
+    return {
+      width: innerWidth, height: innerHeight,
+      scrollable: main.scrollHeight > main.clientHeight,
+      fits: Array.from(document.querySelectorAll('nav, main, .panel, .range-control, .chart-toolbar'))
+        .every(node => node.scrollWidth <= node.clientWidth + 1)
+    }
+  })()`)
+  assert.ok(compact.width < originalBounds.width && compact.height < originalBounds.height)
+  assert.ok(compact.scrollable && compact.fits, 'compact settings keeps controls accessible')
+  popup.setBounds(originalBounds)
+  await query(`document.querySelector('main').scrollTop = 3000`)
+  await captureSmokeOutput('parameters-end', popup)
+  await query(`(() => {
+    const sigma = document.querySelector('#sigmaMinutes')
+    sigma.value = '80'
+    sigma.dispatchEvent(new Event('input'))
+  })()`)
+  await togglePrediction(false)
+  assert.deepEqual(await visibleParameters(), basicKeys)
+  assert.equal(preferences.showRecommended, true)
+  await togglePrediction(true)
+  assert.equal(await query(`document.querySelector('#sigmaMinutes').valueAsNumber`), 80)
+  await togglePrediction(false)
+  await query(`(() => {
+    const gap = document.querySelector('#gapFactor')
+    gap.value = '2.3'
+    gap.dispatchEvent(new Event('input'))
+    const slider = document.querySelector('#smoothMinutes').closest('.row').querySelector('.slider')
+    slider.value = '55'
+    slider.dispatchEvent(new Event('input'))
+  })()`)
+  const changed = await query('window.settings.read()')
+  assert.equal(changed.tuning.gapFactor, 2.3)
+  assert.equal(changed.tuning.smoothMinutes, 55)
+  await probeWhen('p => state.preferences.tuning.smoothMinutes === 55')
+  const resetRow = await query(`(() => {
+    const row = document.querySelector('#gapFactor').closest('.range-control')
+    row.querySelector('.reset-item').click()
+    return Array.from(row.querySelectorAll('input'), input => input.valueAsNumber)
+  })()`)
+  assert.deepEqual(resetRow, [1.5, 1.5])
+  const singleReset = await query('window.settings.read()')
+  assert.equal(singleReset.tuning.gapFactor, TUNING_RANGES.gapFactor.initial)
+  assert.equal(singleReset.tuning.smoothMinutes, 55)
+  await query(`document.querySelector('.chart-toolbar .action').click()`)
+  await query('window.settings.read()')
+  assert.deepEqual(preferences.tuning, normalizeTuning())
+  await display()
+  await clickSetting('main .group:nth-of-type(1) .choices .option:first-child')
+  await clickSetting('main .group:nth-of-type(2) .choices .option:first-child')
+  await tuning()
+  assert.deepEqual(await visibleParameters(), ['gapFactor'])
+  await query(`document.querySelector('[data-page="providers"]').click()`)
+  assert.equal(await query('document.querySelectorAll("main .panel .status").length'), 2)
+  assert.equal(providerStatus('codex', { data: {}, dataAt: Date.now(), error: '请求超时' }).text, '请求超时')
+  assert.equal(providerStatus('glm', { error: 'synthetic secret' }).text.includes('secret'), false)
+  assert.equal(providerStatus('codex', { data: {}, dataAt: Date.now() }).kind, 'ok')
+  const savedProviders = providers
+  try {
+    providers = {
+      ...providers,
+      glm: { error: 'HTTP 401 synthetic-endpoint-fragment' },
+      codex: { error: '请求超时 synthetic-provider-detail' }
+    }
+    const model = settingsModel()
+    assert.equal(model.statuses.glm.text, '认证失败')
+    assert.equal(model.statuses.codex.text, '请求超时')
+    assert.doesNotMatch(JSON.stringify(model), /synthetic-endpoint-fragment|synthetic-provider-detail/)
+  } finally {
+    providers = savedProviders
+  }
+  assert.equal(await query('document.querySelectorAll("main [role=switch]").length'), 2)
+  const statusPreview = settingsModel()
+  const dataAt = new Date(2026, 0, 10, 14, 57).getTime()
+  statusPreview.statuses.codex = providerStatus('codex', { data: {}, dataAt })
+  statusPreview.statuses.glm = providerStatus('glm', { data: {}, dataAt, error: '认证失败（HTTP 401）' })
+  popup.webContents.send('settings:update', statusPreview)
+  assert.equal(await query('document.querySelector(".provider-info .updated").textContent'), '14:57 已更新')
+  assert.equal(await query('document.querySelector(".status.error").textContent'), '认证失败')
+  assert.equal(await query('document.querySelectorAll(".provider-info .updated").length'), 1)
+  await captureSmokeOutput('providers', popup)
+  popup.setSize(...popup.getMinimumSize())
+  await captureSmokeOutput('providers-compact', popup)
+  assert.ok(await query('Array.from(document.querySelectorAll(".provider-info")).every(row => row.scrollWidth <= row.clientWidth)'))
+  popup.setBounds(originalBounds)
+  popup.webContents.send('settings:update', settingsModel())
+  await query(`document.querySelector('.actions button').click()`)
+  await query('window.settings.read()')
+  assert.equal(keyDialog?.getParentWindow(), popup, 'API dialog opens above settings')
+  const keyClosed = new Promise(resolve => keyDialog.once('closed', resolve))
+  keyDialog.close()
+  await keyClosed
+  await query(`document.querySelector('[data-page="about"]').click()`)
+  assert.equal(await query('document.querySelector("#version").textContent'), '版本 ' + require('../package.json').version)
+  await captureSmokeOutput('about', popup)
+  const opened = []
+  const { openPath, openExternal } = shell
+  try {
+    shell.openPath = async directory => { opened.push(directory); return '' }
+    shell.openExternal = async url => { opened.push(url) }
+    await query(`document.querySelectorAll('main [data-destination]').forEach(link => link.click())`)
+    await query('window.settings.read()')
+    assert.deepEqual(opened, [repositoryUrl, applicationDirectory(), app.getPath('userData')])
+  } finally {
+    shell.openPath = openPath
+    shell.openExternal = openExternal
+  }
+  await clickSetting('[data-page="charts"]')
+  popup.setSize(originalBounds.width - 8, originalBounds.height - 12)
+  const remembered = popup.getBounds()
+  const closed = new Promise(resolve => popup.once('closed', resolve))
+  await query('document.querySelector("#close").click()')
+  await closed
+  assert.deepEqual(settingsView, { bounds: remembered, page: 'charts', chartPage: 'tuning' })
+  await openSettings()
+  const reopened = settingsWindow
+  assert.deepEqual(reopened.getBounds(), remembered)
+  await reopened.webContents.executeJavaScript('window.settings.read()')
+  assert.equal(await reopened.webContents.executeJavaScript('document.querySelector("nav [aria-pressed=true]").dataset.page'), 'charts')
+  assert.equal(await reopened.webContents.executeJavaScript('Boolean(document.querySelector("#gapFactor"))'), true)
+  const done = new Promise(resolve => reopened.once('closed', resolve))
+  reopened.close()
+  await done
 }
 
 async function runDragSmoke() {
@@ -1256,6 +1622,7 @@ async function runSmoke() {
   assert.equal(await fs.readFile(extraConfigFile, 'utf8'), duplicateFile, 'deduplication does not rewrite the configuration')
   await fs.writeFile(extraConfigFile, JSON.stringify(initialConfig))
   await reloadExtraProviders()
+  await runSettingsSmoke()
   const items = menu().items
   assert.equal(items.some(item => item.label === '配置 GLM API Key'), false)
   const glmMenu = items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === 'GLM Coding Plan')
@@ -1464,7 +1831,37 @@ async function runSmoke() {
     })
   })()`)
   assert.deepEqual(alignedMarkers, [true, true], 'both chart time markers align with the quota bar')
-  chartMenu('消耗速率图').find(item => item.label === '显示推荐速率线').click()
+  const rateModes = () => chartMenu('消耗速率图').find(item => item.label === '消耗预测线').submenu.items
+  rateModes()[2].click()
+  await probeWhen('p => prefs().predictRate === true')
+  const guideTips = await win.webContents.executeJavaScript(`(() => {
+    const hour = 3600000
+    const now = new Date(2026, 0, 10, 23).getTime()
+    const series = {
+      start: now - hour, end: now + 3 * hour, balance: [[[now, 2]]], gaps: [], resets: [],
+      forecastRate: 1, forecastDurationMs: hour, rate: [], rateProfile: [1, 1]
+    }
+    return ['rate', 'balance'].map(kind => {
+      const chart = historyChart(kind, 'high', series, true, now)
+      surface.append(chart)
+      try {
+        chart.querySelector('svg').getBoundingClientRect = () => ({ left: 0, width: 400 })
+        const hit = chart.querySelector('.chart-guide-hit')
+        return [99, 200, 401].map((clientX, i) => {
+          hit.dispatchEvent(new PointerEvent(i ? 'pointermove' : 'pointerover', { clientX, bubbles: true }))
+          return tooltip.textContent
+        })
+      } finally {
+        hideTooltip()
+        chart.remove()
+      }
+    })
+  })()`)
+  assert.deepEqual(guideTips[0], ['01-10 23:00', '01-11 00:00', '01-11 02:00'].map(t => t + ' · 预测速率 16 % / 天'))
+  assert.ok(guideTips[1][1].startsWith('01-11 00:00 · 预计余额 1%'))
+  assert.ok(guideTips[1][1].includes('预计 01-11 01:00 耗尽'))
+  assert.ok(guideTips[1][2].startsWith('01-11 01:00 · 预计余额 0%'))
+  rateModes()[0].click()
   await probeWhen(`p => prefs().showRecommended === false`)
   const scaleWithoutGuide = await win.webContents.executeJavaScript(`(() => {
     const now = Date.now()
@@ -1475,7 +1872,7 @@ async function runSmoke() {
   })()`)
   assert.deepEqual(scaleWithoutGuide, ['消耗，0–1 % / h', false], 'a hidden recommendation does not change the rate scale')
   const dailyItems = () => chartMenu('消耗速率图').find(item => item.label === '每日消耗量').submenu.items
-  assert.deepEqual(dailyItems().map(item => item.label), ['关闭', '开启（%）', '开启（% / h）'])
+  assert.deepEqual(dailyItems().map(item => item.label), ['关闭', '%', '% / h'])
   dailyItems()[1].click()
   await probeWhen(`p => document.querySelector('[data-kind="rate"] .chart-daily-bar') &&
     !document.querySelector('[data-kind="balance"] .chart-daily-bar')`)
@@ -1511,7 +1908,7 @@ async function runSmoke() {
   chartMenu('消耗速率图')[3].click()
   await probeWhen(`p => !document.querySelector('.history-chart')`)
   assert.deepEqual(menu().items.slice(1, 12).map(item => item.type === 'separator' ? '|' : item.label), [
-    '立即刷新', '刷新间隔', '|', '显示供应商', 'Codex', '额外供应商', '|', '外观和显示', '余额趋势图', '消耗速率图', '窗口'
+    '立即刷新', '刷新间隔', '|', '显示供应商', 'Codex', '额外供应商', '|', '外观', '余额趋势图', '消耗速率图', '窗口'
   ], 'main menu order')
   const visibleCodex = () => menu().items.find(item => item.label === '显示供应商').submenu.items.find(item => item.label === 'OpenAI Codex')
   assert.equal(visibleCodex().checked, true)
@@ -1529,7 +1926,7 @@ async function runSmoke() {
   menu().items.find(item => item.label === 'Codex').submenu.items[1].click()
   assert.equal(preferences.codexDaily, true)
   const selectTheme = (index) => {
-    const item = menu().items.find(({ label }) => label === '外观和显示').submenu.items.find(({ label }) => label === '主题').submenu.items[index]
+    const item = menu().items.find(({ label }) => label === '外观').submenu.items.find(({ label }) => label === '主题').submenu.items[index]
     item.click()
   }
   selectTheme(1)
@@ -1582,7 +1979,7 @@ async function runSmoke() {
     const shown = !tooltip.hidden && tooltip.textContent.includes('1 张')
     line.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
     const creditLine = line.textContent
-    // 两侧同为灰色；虚线下划线只加在「共 N 张可用」上。
+    // 两侧同为灰色；虚线下划线只加在「余 N 张可用」上。
     const [creditLeft, creditRight] = [...line.children].map((node) => getComputedStyle(node))
     const creditStyle = {
       sameColor: creditLeft.color === creditRight.color,
@@ -1606,7 +2003,7 @@ async function runSmoke() {
   expect('refresh button stays still', tooltipAndRefresh.buttonAnimation, 'none')
   expect('refresh icon animation', tooltipAndRefresh.iconAnimation, tooltipAndRefresh.reducedMotion ? 'none' : 'spin')
   expect('no native title tooltips', tooltipAndRefresh.nativeTitles, 0)
-  expect('credit line summary', tooltipAndRefresh.creditLine, '下次重置 1 天后共 2 张可用')
+  expect('credit line summary', tooltipAndRefresh.creditLine, '下一张重置券到期：1 天后余 2 张可用')
   expect('credit sides share one grey', tooltipAndRefresh.creditStyle.sameColor, true)
   expect('credit left side has no underline', tooltipAndRefresh.creditStyle.left, 'none/solid')
   expect('credit right side is dotted', tooltipAndRefresh.creditStyle.right, 'underline/dotted')
@@ -1775,6 +2172,7 @@ async function runSmoke() {
   assert.equal(storageError, false, 'layout can be saved in the user data directory')
   const saved = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
   assert.deepEqual(saved.preferences, preferences)
+  assert.deepEqual(normalizeSettingsView(saved.settingsView), settingsView)
   // 同工作区切换成员即使网络失败也不能沿用旧快照。
   const scopeA = activeHistoryScope
   if (process.platform === 'linux') {
@@ -2148,7 +2546,7 @@ async function runSmoke() {
       const start = Date.now()
       const check = () => {
         const note = document.querySelector('[data-provider="fixture"] .note')
-        if (note && note.textContent === '请先在右键-额外供应商中配置 API。') return resolve()
+        if (note && note.textContent === '请先在「设置 → 供应商」中配置 API。') return resolve()
         if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
         setTimeout(check, 50)
       }
@@ -2426,7 +2824,7 @@ async function runSmoke() {
         const start = Date.now()
         const check = () => {
           const note = document.querySelector('[data-provider="fixture"] .note')
-          if (note && note.textContent === '请先在右键-额外供应商中配置 API。') return resolve()
+          if (note && note.textContent === '请先在「设置 → 供应商」中配置 API。') return resolve()
           if (Date.now() - start > 5000) return reject(new Error('revoked state not rendered'))
           setTimeout(check, 50)
         }
@@ -2620,6 +3018,7 @@ async function start() {
       if (error.code !== 'ENOENT') storageError = true
     }
   }
+  settingsView = normalizeSettingsView(saved?.settingsView)
   alwaysOnTop = saved?.alwaysOnTop !== false
   locked = saved?.locked === true
   preferences = normalizePreferences(duplicateGlmExample && saved?.preferences ? migrateGlmExamplePreferences(saved.preferences) : saved?.preferences, extraIds())
@@ -2691,8 +3090,66 @@ async function start() {
     }
   })
   ipcMain.handle('quota:state', (event) => (fromWindow(event) ? state() : null))
-  ipcMain.on('quota:menu', (event) => {
-    if (fromWindow(event)) menu().popup({ window: win })
+  win.on('hide', () => settingsWindow?.close())
+  ipcMain.on('quota:settings', event => {
+    if (fromWindow(event)) void openSettings()
+  })
+  ipcMain.handle('settings:read', event => fromSettings(event) ? settingsModel() : null)
+  ipcMain.on('settings:navigate', (event, page, chartPage) => {
+    if (!fromSettings(event) || shutdownStarted) return
+    settingsView = normalizeSettingsView({ bounds: settingsView.bounds, page, chartPage })
+    scheduleSave()
+  })
+  ipcMain.on('settings:select', (event, key) => {
+    if (!fromSettings(event) || typeof key !== 'string' || shutdownStarted) return
+    const actions = new Map()
+    settingsModel(actions)
+    actions.get(key)?.()
+  })
+  let chartUpdateTimer
+  ipcMain.on('settings:reset-tuning', event => {
+    if (fromSettings(event) && !shutdownStarted) setPreferences({ tuning: normalizeTuning() })
+  })
+  ipcMain.on('settings:adjust', (event, key, value) => {
+    if (!fromSettings(event) || shutdownStarted || typeof key !== 'string') return
+    if (Object.hasOwn(TUNING_RANGES, key)) {
+      const tuning = normalizeTuning({ [key]: value }, preferences.tuning)
+      if (tuning[key] === preferences.tuning[key]) return
+      preferences = { ...preferences, tuning }
+      scheduleSave()
+      // 合并快速拖动产生的事件，按当前值重绘，保留设置页的输入焦点。
+      chartUpdateTimer ??= setTimeout(() => {
+        chartUpdateTimer = null
+        if (!shutdownStarted && !win.isDestroyed()) win.webContents.send('quota:update', state())
+      }, 40)
+      return
+    }
+    if (!Object.hasOwn(APPEARANCE_RANGES, key) || !Number.isInteger(value)) return
+    preferences = applyPreferencesPatch(preferences, { [key]: value }, extraIds())
+    scheduleSave()
+    // 拖动只更新样式，避免每个像素都重新计算历史曲线和重建弹窗。
+    win.webContents.send('quota:appearance', appearanceValues(preferences))
+  })
+  ipcMain.on('settings:open', async (event, destination) => {
+    if (!fromSettings(event) || shutdownStarted) return
+    try {
+      if (destination === 'github') {
+        await shell.openExternal(repositoryUrl)
+        return
+      }
+      if (destination !== 'app' && destination !== 'data') return
+      const directory = destination === 'data' ? app.getPath('userData') : applicationDirectory()
+      const error = await shell.openPath(directory)
+      if (!error) return
+    } catch {
+      // 系统可能没有关联的浏览器或文件管理器。
+    }
+    await dialog.showMessageBox(settingsWindow ?? win, {
+      type: 'error', message: destination === 'github' ? '无法打开 GitHub 链接' : '无法打开文件夹'
+    })
+  })
+  ipcMain.on('settings:close', event => {
+    if (fromSettings(event)) settingsWindow.close()
   })
   ipcMain.on('quota:lock', (event, enabled) => {
     if (fromWindow(event) && typeof enabled === 'boolean') setLocked(enabled)
@@ -2872,7 +3329,7 @@ app.on('before-quit', (event) => {
       const options = { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' }
       if (win && !win.isDestroyed()) {
         show()
-        await dialog.showMessageBox(win, options)
+        await dialog.showMessageBox(settingsWindow ?? win, options)
         scheduleNextRefresh()
       } else await dialog.showMessageBox(options)
       return

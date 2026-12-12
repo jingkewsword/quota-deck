@@ -41,6 +41,10 @@ async function stageApp() {
   for (const file of [
     'main.cjs',
     'preload.cjs',
+    'settings-preload.cjs',
+    'settings.html',
+    'settings.js',
+    'settings.css',
     'preferences.cjs',
     'bounded-key-file.cjs',
     'glm-key-store.cjs',

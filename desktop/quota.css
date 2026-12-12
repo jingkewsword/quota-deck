@@ -43,25 +43,6 @@ body[data-theme='light'] {
   --bar-marker-outline: rgb(255 255 255 / 0.85);
   --shadow: rgb(21 29 44 / 0.23);
 }
-body[data-size='small'] {
-  --font-base: 13px;
-}
-body[data-size='large'] {
-  --font-base: 17px;
-}
-/* 卡片不透明度档位：控制卡片与页脚底色。 */
-body[data-card-opacity='faint'] {
-  --card-alpha: 0.4;
-}
-body[data-card-opacity='light'] {
-  --card-alpha: 0.6;
-}
-body[data-card-opacity='high'] {
-  --card-alpha: 0.9;
-}
-body[data-card-opacity='solid'] {
-  --card-alpha: 1;
-}
 * {
   box-sizing: border-box;
 }
@@ -567,6 +548,7 @@ body.refreshing .refresh-icon {
 }
 /* 重置券一行两侧同为灰色；只有可悬浮查看明细的总数带虚线下划线。 */
 .credit-line .value {
+  white-space: nowrap;
   color: var(--muted);
 }
 .credit-line[data-tooltip] {
