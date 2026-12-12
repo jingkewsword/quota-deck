@@ -1,10 +1,12 @@
 //! Consumption guidance only: no I/O, Windows API, GUI or scripting runtime.
 //! Ported from the four-mode Quota Deck prototype (see the repository license).
+mod weighted;
 use chrono::{Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
+pub use weighted::WeightedOptions;
 
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
@@ -497,6 +499,7 @@ struct Calendar {
     cadence: Option<Cadence>,
 }
 enum Profile {
+    Weighted(weighted::DailyProfile),
     Harmonic(Harmonic),
     Daily { hour: u32, width: f64 },
     Calendar(Calendar),
@@ -836,27 +839,29 @@ fn project<T: TimeZone>(
     if left == 0. {
         return flat();
     }
+    let sampled = |rate: &dyn Fn(f64) -> f64| {
+        let n = (end - now + BIN - 1) / BIN;
+        let mut points: Vec<_> = (0..=n)
+            .map(|i| {
+                let t = now as f64 + (end - now) as f64 * i as f64 / n as f64;
+                (t, rate(t / HOUR as f64).max(0.))
+            })
+            .collect();
+        let a = area(&points);
+        if a <= 0. || !a.is_finite() {
+            return flat();
+        }
+        for (_, v) in &mut points {
+            *v *= left / a;
+        }
+        points
+    };
     match profile {
         None => flat(),
         Some(Profile::Daily { hour, width }) => daily_rates(tz, hour, width, now, end, left),
         Some(Profile::Calendar(p)) => calendar_rates(tz, &p, now, end, left).unwrap_or_else(flat),
-        Some(Profile::Harmonic(p)) => {
-            let n = (end - now + BIN - 1) / BIN;
-            let mut points: Vec<_> = (0..=n)
-                .map(|i| {
-                    let t = now as f64 + (end - now) as f64 * i as f64 / n as f64;
-                    (t, p.rate(tz, t / HOUR as f64).max(0.))
-                })
-                .collect();
-            let a = area(&points);
-            if a == 0. {
-                return flat();
-            }
-            for (_, v) in &mut points {
-                *v *= left / a;
-            }
-            points
-        }
+        Some(Profile::Harmonic(p)) => sampled(&|hour| p.rate(tz, hour)),
+        Some(Profile::Weighted(p)) => sampled(&|hour| p.at(local_hour(tz, hour))),
     }
 }
 
@@ -872,6 +877,25 @@ pub fn calculate_in<T: TimeZone>(
     mode: Mode,
     now: u64,
     tz: &T,
+) -> Option<Vec<RatePlot>> {
+    calculate_with_options_in(snapshot, mode, now, tz, WeightedOptions::default())
+}
+
+pub fn calculate_with_options(
+    snapshot: &Value,
+    mode: Mode,
+    now: u64,
+    options: WeightedOptions,
+) -> Option<Vec<RatePlot>> {
+    calculate_with_options_in(snapshot, mode, now, &Local, options)
+}
+
+pub fn calculate_with_options_in<T: TimeZone>(
+    snapshot: &Value,
+    mode: Mode,
+    now: u64,
+    tz: &T,
+    options: WeightedOptions,
 ) -> Option<Vec<RatePlot>> {
     let now = i64::try_from(now).ok()?;
     let provider = &snapshot["providers"]["codex"];
@@ -910,6 +934,9 @@ pub fn calculate_in<T: TimeZone>(
                 let profile = match mode {
                     Mode::Simple => simple(tz, &consumption(rows.iter().copied(), win, false))
                         .map(Profile::Harmonic),
+                    Mode::Complex if options.enabled => {
+                        weighted::fit(tz, &rows, win, now, options).map(Profile::Weighted)
+                    }
                     Mode::Daily | Mode::Complex => {
                         calendar(tz, &rows, win, mode, plan(&data["planType"]))
                     }

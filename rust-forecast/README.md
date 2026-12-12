@@ -17,3 +17,15 @@ the view scales the gold guide together with the unchanged actual blue series.
 ```sh
 cargo test --locked --manifest-path rust-forecast/Cargo.toml
 ```
+
+### Optional recency weighting
+
+Adapted from [Hanekit's proposal](https://github.com/Moyf/quota-deck/pull/14)
+at `fa8a265`. Set `WeightedOptions.enabled` when calling
+`calculate_with_options` in complex mode. The default remains calendar-based.
+The optional model groups observed intervals into local five-minute slots,
+weights use and observation time equally with a three-day half-life, and
+smooths across midnight with a circular Gaussian (90 minutes). It uses up
+to 14 days by default. With less than a day of history or no usable decline
+it spreads the budget evenly. Both projections integrate to the remaining
+balance. No synthetic backfill enters the inputs.

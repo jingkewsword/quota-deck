@@ -5,7 +5,7 @@ use crate::{
 };
 const HOUR: u64 = 3_600_000;
 const HALF_HOUR: u64 = HOUR / 2;
-const TEN_MINUTES: u64 = 600_000;
+pub const DEFAULT_SMOOTH_MINUTES: u16 = 20;
 
 pub struct DailyUsage {
     pub start: f32,
@@ -58,6 +58,10 @@ fn interpolate(points: &[(u64, f64)], time: u64, cursor: &mut usize) -> f64 {
 }
 
 pub fn hourly_rates(run: &[(u64, f64)]) -> Vec<(u64, f64)> {
+    hourly_rates_with_smoothing(run, DEFAULT_SMOOTH_MINUTES)
+}
+
+fn hourly_rates_with_smoothing(run: &[(u64, f64)], minutes: u16) -> Vec<(u64, f64)> {
     if run.len() < 2 {
         return Vec::new();
     }
@@ -82,42 +86,52 @@ pub fn hourly_rates(run: &[(u64, f64)]) -> Vec<(u64, f64)> {
             ))
         })
         .collect();
-    // The left edge moves monotonically. Visit only segments intersecting
-    // the smoothing window instead of scanning the entire history per point.
-    let mut first = 0;
+    let radius = u64::from(minutes.min(240)) * 30_000;
+    if radius == 0 || rates.len() < 2 {
+        return rates;
+    }
+    // Each endpoint integrates every complete trapezoid once. Subtract the
+    // cumulative areas to avoid rescanning wide windows of dense samples.
+    let rates = rates.as_slice();
+    let integrate = || {
+        let mut i = 1;
+        let mut area = 0.;
+        move |t: u64| {
+            while i + 1 < rates.len() && rates[i].0 < t {
+                let (t0, v0) = rates[i - 1];
+                let (t1, v1) = rates[i];
+                area += (v0 + v1) * (t1 - t0) as f64 / 2.;
+                i += 1;
+            }
+            let (t0, v0) = rates[i - 1];
+            let (t1, v1) = rates[i];
+            let value = v0 + (v1 - v0) * (t - t0) as f64 / (t1 - t0) as f64;
+            area + (v0 + value) * (t - t0) as f64 / 2.
+        }
+    };
+    let (mut left_area, mut right_area) = (integrate(), integrate());
     rates
         .iter()
-        .map(|&(time, value)| {
-            let from = time.saturating_sub(TEN_MINUTES).max(rates[0].0);
-            let to = time
-                .saturating_add(TEN_MINUTES)
-                .min(rates[rates.len() - 1].0);
-            if from == to {
-                return (time, value);
-            }
-            let mut area = 0.;
-            while first + 1 < rates.len() && rates[first + 1].0 <= from {
-                first += 1;
-            }
-            for pair in rates[first..].windows(2) {
-                let (t0, v0) = pair[0];
-                let (t1, v1) = pair[1];
-                if t0 >= to {
-                    break;
-                }
-                let a = t0.max(from);
-                let b = t1.min(to);
-                let va = v0 + (v1 - v0) * (a - t0) as f64 / (t1 - t0) as f64;
-                let vb = v0 + (v1 - v0) * (b - t0) as f64 / (t1 - t0) as f64;
-                area += (va + vb) * (b - a) as f64 / 2.;
-            }
-            (time, area / (to - from) as f64)
+        .map(|&(time, _)| {
+            let from = time.saturating_sub(radius).max(rates[0].0);
+            let to = time.saturating_add(radius).min(rates[rates.len() - 1].0);
+            (
+                time,
+                (right_area(to) - left_area(from)).max(0.) / (to - from) as f64,
+            )
         })
         .collect()
 }
 
 /// Preserve the renderer's established treatment of the first sample in each run.
 pub fn measured_rates(samples: &[Vec<Sample>]) -> Vec<Vec<(u64, f64)>> {
+    measured_rates_with_smoothing(samples, DEFAULT_SMOOTH_MINUTES)
+}
+
+pub fn measured_rates_with_smoothing(
+    samples: &[Vec<Sample>],
+    minutes: u16,
+) -> Vec<Vec<(u64, f64)>> {
     samples
         .iter()
         .filter_map(|run| {
@@ -126,7 +140,7 @@ pub fn measured_rates(samples: &[Vec<Sample>]) -> Vec<Vec<(u64, f64)>> {
                 .skip(1)
                 .map(|sample| (sample.time, sample.remaining))
                 .collect();
-            let rates = hourly_rates(&points);
+            let rates = hourly_rates_with_smoothing(&points, minutes);
             (!rates.is_empty()).then_some(rates)
         })
         .collect()
@@ -190,6 +204,14 @@ mod history_tests {
         let rates = crate::rate::hourly_rates(&points);
         assert_eq!(rates.len(), 4);
         let raw = [45., 40. * 60. / 55., 40., 30.];
+        for ((_, got), expected) in super::hourly_rates_with_smoothing(&points, 0)
+            .iter()
+            .zip(raw)
+        {
+            assert!((got - expected).abs() < 1e-9);
+        }
+        let wide = super::hourly_rates_with_smoothing(&points, 240);
+        assert!(wide.iter().all(|p| (p.1 - wide[0].1).abs() < 1e-9));
         // Independent integration over clipped segments, including both ends.
         for &(t, value) in &rates {
             let x = t as f64 / 60_000.;
