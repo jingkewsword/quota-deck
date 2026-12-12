@@ -169,6 +169,17 @@ fn glm_credential() -> Result<zeroize::Zeroizing<String>, &'static str> {
         .ok_or("请在设置中配置 GLM API Key，或设置 GLM_API_KEY")
 }
 
+/// Explicit connection probe. Never returns account data or a credential, and
+/// does not sample Codex or append to history.
+pub async fn test_glm(client: &Client) -> Result<(), &'static str> {
+    let (result, _) = glm(client).await;
+    if result["error"].is_null() {
+        Ok(())
+    } else {
+        Err("GLM 连接失败，请核对配置")
+    }
+}
+
 async fn glm(client: &Client) -> (Value, Option<zeroize::Zeroizing<String>>) {
     let key = match glm_credential() {
         Ok(key) => key,
