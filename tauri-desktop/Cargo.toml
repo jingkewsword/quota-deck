@@ -1,0 +1,31 @@
+[package]
+name = "quota-deck-tauri"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:tauri", "dep:tauri-build"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+quota-model = { path = "../quota-model" }
+quota-deck-forecast = { path = "../rust-forecast" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+quota-deck-rust = { package = "quota-deck-core", path = "../rust-core", features = ["providers"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde_json = "1"
+zeroize = "1"
+tauri = { version = "2", optional = true, features = ["tray-icon"] }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
