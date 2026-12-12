@@ -1,4 +1,6 @@
 use super::*;
+mod providers;
+pub(super) use providers::ProviderForm;
 use gpui_kit::component::{checkbox::Checkbox, input::{Input, InputContentType}, scroll::ScrollableElement};
 
 impl Deck {
@@ -241,6 +243,7 @@ pub(super) struct SettingsPanel {
     pub(super) main: AnyWindowHandle,
     pub(super) extras: Arc<ExtraService>,
     pub(super) key: Entity<InputState>,
+    pub(super) form: ProviderForm,
     pub(super) sources: Vec<Value>,
     pub(super) selected: Option<String>,
     pub(super) review: Option<Value>,
@@ -281,7 +284,7 @@ impl SettingsPanel {
             match action {
                 SupplierAction::Inspect => {
                     self.review = Some(serde_json::json!({"source":source,"header":"X-API-Key","addresses":["192.0.2.1"],"binding":"synthetic-binding"}));
-                    self.status = "核对： https://fixture.invalid/quota · X-API-Key · 192.0.2.1（合成）".into();
+                    self.status = "合成测试 · 192.0.2.1 · 不发起网络请求".into();
                 }
                 SupplierAction::Authorize if key.as_deref().is_some_and(|s| !s.is_empty()) => {
                     if let Some(source) = self.sources.iter_mut().find(|source| source["id"] == id) { source["saved"] = true.into(); }
@@ -366,11 +369,21 @@ impl Render for SettingsPanel {
              if deck.light { rgb(0xd9dfe5) } else { rgb(0x383e49) },
              deck.muted(), deck.ink(), deck.green(), deck.shell.settings_page == 2)
         });
-        let suppliers = div().flex().flex_col().gap(px(12.)).p(px(16.))
+        let glm = self.glm_panel(panel_bg, line, muted, accent, cx);
+        let suppliers = div().flex_none().flex().flex_col().gap(px(12.)).p(px(16.))
             .rounded(px(12.)).border_1().border_color(line).bg(panel_bg)
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("自定义供应商"))
-            .child(div().text_size(px(12.)).text_color(muted).child("读取已有 JSON 配置；核对连接目标后再授权。"))
-            .child(div().flex().flex_wrap().gap(px(6.)).children(self.sources.iter().filter_map(|source| {
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(if self.sources.is_empty() {"添加自定义供应商"} else {"自定义供应商"}))
+            .when(!self.sources.is_empty(), |el| el.child(div().flex().child(
+                div().id("new-supplier").role(Role::Button).aria_label("添加供应商").cursor_pointer()
+                    .rounded(px(7.)).border_1().border_color(accent).text_color(accent).px(px(10.)).py(px(5.)).child("＋ 添加供应商")
+                    .on_click(cx.listener(|panel,_,window,cx|{
+                        if panel.pending {return}
+                        panel.selected=None; panel.review=None; panel.status.clear();
+                        panel.key.update(cx,|key,cx| key.set_value("",window,cx));
+                        cx.notify();
+                    }))
+            )))
+            .when(!self.sources.is_empty(), |el| el.child(div().flex().flex_wrap().gap(px(6.)).children(self.sources.iter().filter_map(|source| {
                 let id = source["id"].as_str()?.to_owned();
                 let name = source["name"].as_str().unwrap_or("供应商");
                 let state = if source["saved"] == true { "已授权" } else if source["needsReview"] == true { "需重新核对" } else { "未授权" };
@@ -381,8 +394,13 @@ impl Render for SettingsPanel {
                     .bg(if selected { accent.opacity(0.12) } else { bg })
                     .child(format!("{name} · {state}"))
                     .on_click(cx.listener(move |panel, _, window, cx| panel.select_supplier(id.clone(), window, cx))))
-            })))
-            .when_some(self.selected.clone(), |el, _| el
+            }))))
+            .when(self.selected.is_none(), |el| el.child(self.new_supplier_form(line,muted,accent,cx)))
+            .when_some(self.selected.clone(), |el, id| el
+                .child(div().text_size(px(12.)).text_color(muted).child(self.sources.iter().find(|s|s["id"]==id)
+                    .and_then(|s|s["url"].as_str()).unwrap_or_default().to_string()))
+                .when(self.review.is_none(), |el| el.child(div().text_size(px(12.)).text_color(muted).child("先核对目标地址，再填写或更换 API Key。")))
+                .when(self.review.is_some(), |el| el.child(div().text_size(px(12.)).text_color(accent).child(self.status.clone())))
                 .child(Input::new(&self.key).content_type(InputContentType::Password).disabled(self.pending || self.review.is_none()))
                 .child(div().flex().flex_wrap().gap(px(6.)).children([
                     ("inspect", "核对目标", SupplierAction::Inspect),
@@ -396,7 +414,7 @@ impl Render for SettingsPanel {
                     .rounded(px(7.)).border_1().border_color(line).bg(bg).child(label)
                     .on_click(cx.listener(move |panel, _, window, cx| panel.supplier_action(action, window, cx)))
                 }))))
-            .child(div().text_size(px(12.)).text_color(muted).child(self.status.clone()));
+            .when(self.review.is_none() && !self.status.is_empty(), |el| el.child(div().text_size(px(12.)).text_color(ink).child(self.status.clone())));
         div().id("quota-deck-settings").size_full().flex().flex_col().bg(bg).text_color(ink)
             .child(div().flex().items_center().justify_between().px(px(18.)).py(px(13.))
                 .border_b_1().border_color(line).bg(panel_bg)
@@ -408,7 +426,7 @@ impl Render for SettingsPanel {
                     .hover(move |style| style.bg(line)).child("×")
                     .on_click(|_, window, _| window.remove_window())))
             .child(div().id("settings-scroll").flex_1().min_h(px(0.))
-                .flex().flex_col().gap(px(14.)).p(px(16.)).child(card).when(show_sources, |el| el.child(suppliers)).overflow_y_scrollbar())
+                .flex().flex_col().gap(px(14.)).p(px(16.)).child(card).when(show_sources, |el| el.child(glm).child(suppliers)).overflow_y_scrollbar())
             .child(div().flex_none().px(px(18.)).py(px(6.)).border_t_1().border_color(line)
                 .bg(panel_bg).text_size(px(11.)).text_color(muted).child("滚动查看其他设置  ↕"))
     }

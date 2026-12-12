@@ -871,7 +871,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let display_id = window.display(cx).map(|display| display.id());
         let pinned = self.shell.topmost;
         let extras = self.extras.clone();
-        let fixture = self.fixture;
+        let fixture = self.fixture || smoke;
         let owner = cx.entity();
         // Finish the main-window event before constructing or reading the settings view.
         App::defer(cx, move |app| {
@@ -892,13 +892,18 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("输入 API Key，不回填"));
                     let sources = if fixture {
                         Ok(vec![serde_json::json!({"id":"fixture","name":"合成供应商","url":"https://fixture.invalid/quota","revision":"fixture-revision","saved":false})])
-                    } else { profile().and_then(|path| extras.list(&path)) };
+                    } else { profile().and_then(|path| {
+                        if matches!(path.join("extra-providers.json").try_exists(), Ok(false)) { Ok(Vec::new()) }
+                        else { extras.list(&path) }
+                    }) };
                     let (sources, status) = match sources {
                         Ok(sources) => (sources, String::new()),
                         Err(error) => (Vec::new(), error.to_owned()),
                     };
                     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok();
-                    cx.new(|_| settings::SettingsPanel { deck, main, extras, key, sources, selected: None,
+                    let selected = sources.first().and_then(|s|s["id"].as_str()).map(str::to_owned);
+                    let form = settings::ProviderForm::new(window, cx, fixture);
+                    cx.new(|_| settings::SettingsPanel { deck, main, extras, key, form, sources, selected,
                         review: None, status, pending: false, runtime, fixture })
                 },
             );
