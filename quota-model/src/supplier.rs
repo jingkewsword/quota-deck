@@ -30,9 +30,10 @@ impl SupplierHistory {
             return;
         }
         let (revision, rows) = self.entries.entry(id.to_owned()).or_default();
-        if *revision != meta["revision"] {
+        let session = json!([meta["revision"], meta["followSession"]]);
+        if *revision != session {
             rows.clear();
-            *revision = meta["revision"].clone();
+            *revision = session;
         }
         if meta["display"]["balance"] != true && meta["display"]["rate"] != true {
             return;
@@ -96,6 +97,10 @@ mod tests {
         meta["display"] = json!({"balance":false,"rate":false});
         history.record(&meta, &provider, 5);
         assert_eq!(history.get("example").unwrap().len(), 11);
+        meta["display"]["rate"] = json!(true);
+        meta["followSession"] = json!("new owner");
+        history.record(&meta, &provider, 5);
+        assert_eq!(history.get("example").unwrap().len(), 1);
     }
 
     #[test]
