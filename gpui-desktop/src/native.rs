@@ -34,7 +34,7 @@ actions!(quota_deck, [LockWidget]);
 
 #[derive(Clone)]
 enum QuickAction {
-    Refresh, Interval(u64), Provider(String), Balance, Backfill, RateGuide, RateLog, Footer, DailyUsage(DailyUsageMode), LastWeek, Predict(Mode),
+    Refresh, Interval(u64), Provider(String), Balance, Backfill, RateGuide, RateLog, Footer, DailyUsage(DailyUsageMode), LastWeek, WeeklyView(Zoom), Predict(Mode),
     BalanceSize(Option<ChartHeight>), RateSize(Option<ChartHeight>), Dates, Settings, Pin, Lock, Hide, Quit,
 
 }
@@ -110,7 +110,6 @@ struct Deck {
     reorder_container: Rc<Cell<Option<Bounds<Pixels>>>>,
     reorder_landing: Option<(String, f32)>,
     chart_hover: Option<ChartHover>,
-    zoom: Zoom,
     rate_axes: RefCell<HashMap<String, (u64, f64)>>,
     next_refresh_at: Option<u64>,
     auto_fit_pending: bool,
@@ -317,6 +316,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                                         "qd.lock" => Some(QuickAction::Lock),
                                         "qd.footer" => Some(QuickAction::Footer),
                                         "qd.dates" => Some(QuickAction::Dates),
+                                        "qd.week" => Some(QuickAction::WeeklyView(Zoom::Week)),
+                                        "qd.until-expiry" => Some(QuickAction::WeeklyView(Zoom::UntilExpiry)),
+                                        "qd.report" => Some(QuickAction::LastWeek),
                                         "qd.daily.off" => Some(QuickAction::DailyUsage(DailyUsageMode::Off)),
                                         "qd.daily.percent" => Some(QuickAction::DailyUsage(DailyUsageMode::Percent)),
                                         "qd.daily.rate" => Some(QuickAction::DailyUsage(DailyUsageMode::Rate)),
@@ -435,34 +437,6 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .child(self.meter_bar(m))
     }
 
-    fn credit_heading(&self, meter: &Meter, cx: &mut Context<Self>) -> Div {
-        let mut switches = div().flex().gap(px(2.)).rounded(px(6.)).bg(self.track().opacity(0.45))
-            .p(px(2.)).text_size(px(11.));
-        for (zoom, id, label, help) in [
-            (Zoom::Week, "week", "整周", "本周期开始到自然重置"),
-            (Zoom::UntilExpiry, "expiry", "券前", "本周期开始到最近一张重置券到期"),
-        ] {
-            let selected = self.zoom == zoom;
-            let hover = self.track();
-            switches = switches.child(div().id(id).px(px(6.)).py(px(1.)).rounded(px(4.))
-                .cursor_pointer().role(Role::Button).aria_label(help)
-                .text_color(if selected { self.ink() } else { self.muted() })
-                .when(selected, |el| el.bg(self.track()))
-                .hover(move |s| s.bg(hover))
-                .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |deck, _, _, cx| {
-                    deck.zoom = zoom;
-                    deck.chart_hover = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                })).child(label));
-        }
-        div().flex().items_center().justify_between()
-            .child(meter.label.clone()).child(switches)
-            .child(div().text_color(self.codex_tone(meter)).child(format!("{:.0}%", 100. - meter.remaining)))
-    }
-
     fn meter_calendar(&self, m: &Meter, days: Vec<chart_parity::DaySegment>, at: u64, expiries: &Value, focus: Option<CreditView>) -> Div {
         let ink = if self.light { rgb(0x142030) } else { rgb(0xe4e9f0) };
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
@@ -513,7 +487,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         }).w_full().h(px(14.));
         let mut bar_row = div().relative().w_full().h(px(11.))
             .child(bar.absolute().left(px(0.)).top(px(2.)).w_full());
-        if let Some(view) = focus {
+        if focus.is_some() {
             bar_row = bar_row.child(div().absolute().right(px(-5.)).top(px(0.))
                 .child(Icon::default().data(CREDIT_MARKER_ICON).size(px(11.))));
         } else if let (Some(end), Some(period)) = (m.reset_at, m.period_ms) {
@@ -930,6 +904,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             QuickAction::Predict(mode) => self.change_mode(mode, cx),
             QuickAction::RateGuide => self.shell.show_recommended = !self.shell.show_recommended,
             QuickAction::DailyUsage(mode) => self.shell.daily_usage_mode = mode,
+            QuickAction::WeeklyView(view) => {
+                self.shell.weekly_view = view;
+                self.chart_hover = None;
+                self.auto_fit_pending = true;
+            }
             QuickAction::LastWeek => { self.open_weekly_report(window, cx); return; }
             QuickAction::RateLog => self.shell.rate_log_scale = !self.shell.rate_log_scale,
             QuickAction::Footer => self.shell.footer_floating = !self.shell.footer_floating,
@@ -1126,17 +1105,16 @@ impl Render for Deck {
                 let credit = Span::for_meter(&m, false)
                     .and_then(|s| CreditView::available(s, &codex["data"], at))
                     .filter(|_| self.chart || self.shell.rate_chart);
-                let focus = credit.and_then(|v| v.focus(self.zoom));
-                let days = match (m.reset_at, m.period_ms) {
-                    _ if focus.is_some() => focus.map(|v| v.ticks(at)).unwrap_or_default(),
-                    (Some(end), Some(period)) if period == 5 * 3_600_000 =>
+                let focus = credit.and_then(|v| v.focus(self.shell.weekly_view));
+                let days = match (focus, m.reset_at, m.period_ms) {
+                    (Some(v), _, _) => v.ticks(at),
+                    (_, Some(end), Some(period)) if period == 5 * 3_600_000 =>
                         chart_parity::hour_segments(end, period, at),
-                    (Some(end), Some(period)) if self.shell.codex_daily && period == 7 * 24 * 3_600_000 =>
+                    (_, Some(end), Some(period)) if self.shell.codex_daily && period == 7 * 24 * 3_600_000 =>
                         chart_parity::day_segments(end, period, at),
                     _ => Vec::new(),
                 };
-                cd = cd.child(if credit.is_some() { self.credit_heading(&m, cx) }
-                    else { self.meter_heading(&m, !days.is_empty()) });
+                cd = cd.child(self.meter_heading(&m, !days.is_empty()));
                 if self.chart {
                     cd = cd.child(self.chart(&m, at, false, focus, cx));
                 }
@@ -1368,6 +1346,7 @@ impl Render for Deck {
         let hidden = self.shell.hidden.clone();
         let visible = menu_providers.iter().filter(|(id, _)| !hidden.contains(id)).count();
         let daily = self.shell.codex_daily;
+        let weekly_view = self.shell.weekly_view;
         let chart = self.chart;
         let balance = self.show_balance_forecast;
         let backfill = self.shell.balance_backfill;
@@ -1504,7 +1483,11 @@ impl Render for Deck {
                     })
                     .submenu("Codex", window, cx, {
                         let deck = menu_deck.clone();
-                        move |menu, _, _| menu.item(menu_item(deck.clone(), QuickAction::Dates, "按天显示".into(), daily, true))
+                        move |menu, _, _| menu
+                            .item(menu_item(deck.clone(), QuickAction::WeeklyView(Zoom::Week), "整周视图".into(), weekly_view == Zoom::Week, true))
+                            .item(menu_item(deck.clone(), QuickAction::WeeklyView(Zoom::UntilExpiry), "券前视图".into(), weekly_view == Zoom::UntilExpiry, true))
+                            .separator()
+                            .item(menu_item(deck.clone(), QuickAction::Dates, "按天显示".into(), daily, true))
                             .item(menu_item(deck.clone(), QuickAction::LastWeek, "上周用量与导出…".into(), false, true))
                     })
                     .submenu("余额趋势图", window, cx, {
@@ -1632,7 +1615,6 @@ pub fn run() {
                         reorder_container: Rc::new(Cell::new(None)),
                         reorder_landing: None,
                         chart_hover: None,
-                        zoom: Zoom::Week,
                         rate_axes: RefCell::default(),
                         next_refresh_at: None,
                         auto_fit_pending: smoke || fixture,

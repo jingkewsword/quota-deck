@@ -1,5 +1,5 @@
 //! Keep taskbar/tray lifetime and Win32 window styles out of the quota core.
-use crate::rate_model::DailyUsageMode;
+use crate::{credit_view::Zoom, rate_model::DailyUsageMode};
 use gpui_kit::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
@@ -67,13 +67,19 @@ pub(crate) fn update_tray_menu(tray: &TrayIcon, prefs: &Preferences) {
         let _ = daily.append(&CheckMenuItem::with_id(format!("qd.daily.{key}"), label, true, prefs.daily_usage_mode == mode, None));
     }
     let _ = rates.append(&daily);
+    let codex = Submenu::new("Codex", true);
+    let _ = codex.append(&CheckMenuItem::with_id("qd.week", "整周视图", true, prefs.weekly_view == Zoom::Week, None));
+    let _ = codex.append(&CheckMenuItem::with_id("qd.until-expiry", "券前视图", true, prefs.weekly_view == Zoom::UntilExpiry, None));
+    let _ = codex.append(&PredefinedMenuItem::separator());
+    let _ = codex.append(&CheckMenuItem::with_id("qd.dates", "按天显示", true, prefs.codex_daily, None));
+    let _ = codex.append(&MenuItem::with_id("qd.report", "上周用量与导出…", true, None));
     let window = Submenu::new("窗口", true);
     let _ = window.append(&CheckMenuItem::with_id("qd.pin", "始终置顶", true, prefs.topmost, None));
     let _ = window.append(&CheckMenuItem::with_id("qd.lock", "锁定位置和大小", true, prefs.locked, None));
     let _ = window.append(&CheckMenuItem::with_id("qd.footer", "状态栏悬浮显示", true, prefs.footer_floating, None));
     let _ = menu.append_items(&[&MenuItem::with_id("qd.show", "显示面板", true, None), &refresh, &interval,
         &PredefinedMenuItem::separator(), &providers,
-        &CheckMenuItem::with_id("qd.dates", "Codex 按天显示", true, prefs.codex_daily, None),
+        &codex,
         &charts, &rates, &window, &PredefinedMenuItem::separator(),
         &MenuItem::with_id("qd.settings", "设置…", true, None), &MenuItem::with_id("qd.quit", "退出", true, None)]);
     tray.set_menu(Some(Box::new(menu)));
@@ -342,6 +348,7 @@ pub(crate) struct Preferences {
     pub(crate) balance_backfill: bool,
     pub(crate) card_opacity: CardOpacity,
     pub(crate) codex_daily: bool,
+    pub(crate) weekly_view: Zoom,
     pub(crate) rate_chart: bool,
     pub(crate) show_recommended: bool,
     pub(crate) rate_log_scale: bool,
@@ -369,6 +376,7 @@ impl Default for Preferences {
             balance_backfill: true,
             card_opacity: CardOpacity::default(),
             codex_daily: true,
+            weekly_view: Zoom::Week,
             rate_chart: true,
             show_recommended: true,
             rate_log_scale: false,
@@ -434,6 +442,8 @@ mod tests {
     fn legacy_preferences_preserve_defaults_and_round_trip_independent_card_state() {
         let mut prefs: Preferences = serde_json::from_str(r#"{"locked":true}"#).unwrap();
         assert!(prefs.locked && prefs.codex_daily);
+        assert_eq!(prefs.weekly_view, Zoom::Week);
+        prefs.weekly_view = Zoom::UntilExpiry;
         assert!(prefs.collapsed.is_empty() && prefs.hidden.is_empty() && prefs.expanded_details.is_empty());
         toggle(&mut prefs.collapsed, "codex");
         toggle(&mut prefs.collapsed, "glm");
@@ -442,6 +452,7 @@ mod tests {
         toggle(&mut prefs.expanded_details, "custom-2");
         let saved = serde_json::to_string(&prefs).unwrap();
         let restored: Preferences = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.weekly_view, Zoom::UntilExpiry);
         assert!(!restored.collapsed.contains("codex") && restored.collapsed.contains("glm"));
         assert!(restored.hidden.contains("custom-1") && restored.expanded_details.contains("custom-2"));
         assert!(!restored.hidden.contains("custom-2") && !restored.expanded_details.contains("custom-1"));
