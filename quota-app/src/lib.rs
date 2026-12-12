@@ -177,12 +177,14 @@ impl Dataset {
     pub fn analyze(&self, at: u64, options: Options) -> Vec<Analysis> {
         let facts = self.facts(options.previous, options.weighted.gap_factor);
         let interval = options.interval_minutes.clamp(1, 60);
+        let gap = options.weighted.gap_factor.clamp(1., 5.);
+        let max_age = (interval as f64 * 60_000. * gap) as u64;
         let live = !options.previous
             && !self.provider.stale
             && !self
                 .provider
                 .at
-                .is_some_and(|t| at.saturating_sub(t) > interval * 90_000);
+                .is_some_and(|t| t > at || at.saturating_sub(t) > max_age);
         let mut guides = if live
             && options.mode != Mode::Off
             && facts
@@ -212,6 +214,7 @@ impl Dataset {
                         at,
                         interval,
                         options.weighted.forecast_hours,
+                        gap,
                     )
                 } else {
                     None

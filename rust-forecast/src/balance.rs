@@ -147,7 +147,7 @@ pub fn forecast_from(
     now: u64,
     refresh_minutes: u64,
 ) -> Option<BalanceForecast> {
-    forecast_tuned(input, meter, now, refresh_minutes, None)
+    forecast_tuned(input, meter, now, refresh_minutes, None, 1.5)
 }
 
 pub fn forecast_tuned(
@@ -156,6 +156,7 @@ pub fn forecast_tuned(
     now: u64,
     refresh_minutes: u64,
     hours: Option<u16>,
+    gap_factor: f64,
 ) -> Option<BalanceForecast> {
     let end = meter.reset_at?;
     let period = meter.period_ms?;
@@ -184,7 +185,7 @@ pub fn forecast_tuned(
         now,
         start,
         end,
-        interval.saturating_add(interval / 2),
+        (interval as f64 * gap_factor.clamp(1., 5.)) as u64,
         hours,
     )
 }
