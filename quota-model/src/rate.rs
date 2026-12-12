@@ -7,6 +7,7 @@ const HOUR: u64 = 3_600_000;
 const HALF_HOUR: u64 = HOUR / 2;
 pub const DEFAULT_SMOOTH_MINUTES: u16 = 20;
 
+#[derive(Clone)]
 pub struct DailyUsage {
     pub start: f32,
     pub observed_end: f32,

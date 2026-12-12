@@ -1,11 +1,11 @@
 //! Quota history and measured consumption.
-pub mod balance;
+pub mod observation;
 pub mod calendar;
 pub mod history;
 pub mod rate;
 pub mod supplier;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Meter {
     pub label: String,
     pub remaining: f64,

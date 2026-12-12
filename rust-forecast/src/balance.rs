@@ -1,6 +1,6 @@
 //! Balance projections are read-only. Backfilled geometry never enters a forecast.
 
-use crate::Meter;
+use quota_model::{Meter, observation::Observations};
 use serde_json::Value;
 
 const HOUR: u64 = 3_600_000;
@@ -52,6 +52,10 @@ mod projection_tests {
 
 /// A display-only starting estimate; historical cycles supply a slope, never samples.
 pub fn inferred_start(snapshot: &Value, meter: &Meter, first: (f32, f32)) -> Option<(f32, f32)> {
+    infer_from(&Observations::codex(snapshot), meter, first)
+}
+
+pub fn infer_from(input: &Observations, meter: &Meter, first: (f32, f32)) -> Option<(f32, f32)> {
     if first.1 >= 1. || first.0 < 0. {
         return None;
     }
@@ -61,32 +65,9 @@ pub fn inferred_start(snapshot: &Value, meter: &Meter, first: (f32, f32)) -> Opt
     let (end, period, id) = (meter.reset_at?, meter.period_ms?, meter.id.as_deref()?);
     let start = end.checked_sub(period)?;
     let first_time = start + (first.0 as f64 * period as f64) as u64;
-    let Some(rows) = snapshot["history"].as_array() else {
-        return Some((0., 1.));
-    };
-    let mut samples: Vec<_> = rows
-        .iter()
-        .filter_map(|row| {
-            if row["provider"] != "codex" {
-                return None;
-            }
-            let time = row["timestampMs"].as_u64()?;
-            let window = row["data"]["windows"]
-                .as_array()?
-                .iter()
-                .find(|w| w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
-            let reset = window["resetAt"].as_u64()?;
-            if time < reset.saturating_sub(period.saturating_add(1_000))
-                || time > reset.saturating_add(1_000)
-            {
-                return None;
-            }
-            let used = window["usedPercent"]
-                .as_f64()
-                .filter(|n| (0. ..=100.).contains(n))?;
-            let interval = row["sampleIntervalMs"].as_u64().unwrap_or(300_000);
-            Some((time, used, reset, interval))
-        })
+    let mut samples: Vec<_> = input
+        .window(id, period)
+        .map(|p| (p.time, p.used, p.reset, p.interval))
         .collect();
     samples.sort_by_key(|s| s.0);
     let slope = samples
@@ -124,6 +105,15 @@ pub fn balance_forecast(
     now: u64,
     refresh_minutes: u64,
 ) -> Option<BalanceForecast> {
+    forecast_from(&Observations::codex(snapshot), meter, now, refresh_minutes)
+}
+
+pub fn forecast_from(
+    input: &Observations,
+    meter: &Meter,
+    now: u64,
+    refresh_minutes: u64,
+) -> Option<BalanceForecast> {
     let end = meter.reset_at?;
     let period = meter.period_ms?;
     let short = period == 5 * HOUR;
@@ -132,37 +122,17 @@ pub fn balance_forecast(
     }
     let id = meter.id.as_deref()?;
     let start = end.checked_sub(period)?;
-    let points = snapshot["history"]
-        .as_array()?
-        .iter()
-        .filter_map(|r| {
-            if r["provider"] != "codex" {
-                return None;
-            }
-            let t = r["timestampMs"]
-                .as_u64()
-                .filter(|t| (start..=end).contains(t))?;
-            let w = r["data"]["windows"]
-                .as_array()?
-                .iter()
-                .find(|w| w["id"] == id && w["periodMs"].as_u64() == Some(period))?;
-            let reset = w["resetAt"].as_u64()?;
-            // A weekly reset can drift by one second. Never borrow the previous
-            // cycle's last point to qualify a newly reset window for an early line.
-            if (short && reset != end) || (period == WEEK && reset.abs_diff(end) > 1_000) {
-                return None;
-            }
-            if t < reset.saturating_sub(period + 1000) || t > reset.saturating_add(1000) {
-                return None;
-            }
-            let used = w["usedPercent"]
-                .as_f64()
-                .filter(|v| (0.0..=100.0).contains(v))?;
-            Some(BalanceSample {
-                time: t,
-                balance: 100.0 - used,
-                interval: r["sampleIntervalMs"].as_u64().unwrap_or(300_000).min(HOUR),
-            })
+    let points = input
+        .window(id, period)
+        .filter(|p| {
+            (start..=end).contains(&p.time)
+                && (!short || p.reset == end)
+                && (period != WEEK || p.reset.abs_diff(end) <= 1000)
+        })
+        .map(|p| BalanceSample {
+            time: p.time,
+            balance: 100. - p.used,
+            interval: p.interval.min(HOUR),
         })
         .collect();
     let interval = refresh_minutes.clamp(1, 30).saturating_mul(60_000);
