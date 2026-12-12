@@ -21,6 +21,7 @@ pub fn balance_plot(
     backfill: bool,
     history_boundaries: Vec<f32>,
     projected: Vec<(f32, f32)>,
+    budget_opacity: f32,
 ) -> impl IntoElement {
     let area = tone.alpha(0.17);
     canvas(
@@ -169,6 +170,16 @@ pub fn balance_plot(
                 let mut marker = PathBuilder::stroke(px(1.));
                 marker.move_to(point_for((x, 0.))); marker.line_to(point_for((x, y)));
                 if let Ok(path) = marker.build() { window.paint_path(path, rgba(0xffffffbb)); }
+            }
+            if budget_opacity > 0. && projected.len() >= 2 {
+                // The fill uses the exact guide coordinates (including log scale).
+                // Close at the actual target rather than the right edge of the chart.
+                let mut fill = PathBuilder::fill();
+                fill.move_to(point_for((projected[0].0, 0.)));
+                for &p in &projected { fill.line_to(point_for(p)); }
+                fill.line_to(point_for((projected[projected.len() - 1].0, 0.)));
+                fill.close();
+                if let Ok(path) = fill.build() { window.paint_path(path, guide.alpha(budget_opacity)); }
             }
             if !projected.is_empty() {
                 let mut path = PathBuilder::stroke(px(1.2));

@@ -204,7 +204,7 @@ impl Deck {
                                 &[(1,"1 天"),(3,"3 天"),(7,"7 天")],|p,v|p.weighted.half_life_days=f64::from(v),cx));
                     if self.mode == Mode::Adaptive {
                         options = options
-                            .child(self.chart_choices("rush", "临期加速", w.deadline_minutes,
+                            .child(self.chart_choices("rush", "临期平顶时长", w.deadline_minutes,
                                 &[(30,"30 分钟"),(60,"1 小时"),(120,"2 小时")], |p,v| p.weighted.deadline_minutes=v,cx))
                             .child(Checkbox::new("credit-deadline").label("周额度优先在重置券到期前用完")
                                 .checked(w.credit_deadline)

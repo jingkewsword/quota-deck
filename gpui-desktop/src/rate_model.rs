@@ -193,7 +193,7 @@ mod projection_tests {
         };
         use crate::forecast::RatePlot;
         let mut guide = RatePlot {
-            id: "secondary_window".into(), reset_at: 100, credit_target: None, max: 1000.,
+            id: "secondary_window".into(), reset_at: 100, credit_target: None, budget: None, max: 1000.,
             guide: vec![[0.7, 0.03], [1., 0.]],
             total: 0.,
         };
