@@ -225,8 +225,9 @@ impl Deck {
         let revision = self.forecast_revision;
         let snapshot = self.snapshot.clone();
         let mode = self.mode;
+        let weighted = self.shell.weighted;
         let task = cx.background_executor().spawn(async move {
-            forecast::calculate(&snapshot, mode, at)
+            quota_deck_forecast::calculate_with_options(&snapshot, mode, at, weighted)
         });
         cx.spawn(async move |view, cx| {
             let plots = task.await.unwrap_or_default();
@@ -404,7 +405,18 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let summary = format!("Quota Deck · {} · {}", summarize("glm", "GLM"), summarize("codex", "Codex"));
         let _ = tray.set_tooltip(Some(summary));
     }
+    fn dismiss_chart_hover(&mut self, cx: &mut Context<Self>) {
+        if self.chart_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn start_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(window, |deck, window, cx| {
+            if !window.is_window_active() {
+                deck.dismiss_chart_hover(cx);
+            }
+        }).detach();
         let _ = windows_shell::topmost(window, self.shell.topmost);
         if self.shell.locked {
             let _ = windows_shell::set_resizable(window, false);
@@ -648,7 +660,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child("余额").child(caption))
-            .child(div().relative().child(self.plot_with_hover("balance", m, span, data.runs, data.breaks, forecast,
+            .child(div().relative().child(self.plot_with_hover(key, "balance", m, span, data.runs, data.breaks, forecast,
                 self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels(),
                 false, vec![], false, vec![], Vec::new(), cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
@@ -663,12 +675,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, fallback, self.shell.balance_backfill, Vec::new(), Vec::new())
     }
     fn plot_with_hover(
-        &self, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
+        &self, id: String, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
         breaks: Vec<model::PlotBreak>, forecast: Option<chart_parity::BalanceForecast>,
         tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32, logarithmic: bool,
         daily_bars: Vec<(f32, f32, f32)>, daily_percentage: bool, daily_labels: Vec<(f32, f32, f32, String)>, projected: Vec<(f32, f32)>, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = chart_id(kind, meter, span.is_some_and(|s| s.previous));
         let shared = Rc::new(series);
         let estimated_start = if kind == "balance" && !span.is_some_and(|span| span.previous) {
             shared.first().and_then(|run| run.first()).and_then(|&first| model::inferred_start(&self.snapshot, meter, first))
@@ -722,17 +733,26 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                         if (y - screen_y(value)).abs() > 7. { return None; }
                         if kind == "balance" {
                             let span = span?;
-                            chart_parity::balance_forecast_label(f, span.start, span.end)
+                            let time = span.start + (f64::from(x.clamp(f.from.0, f.to.0)) * span.duration() as f64).round() as u64;
+                            let stamp = chart_parity::local_reset_label(time)?;
+                            let result = chart_parity::balance_forecast_label(f, span.start, span.end)?;
+                            let minutes = f.lookback_ms / 60_000;
+                            let basis = if minutes % 60 == 0 { format!("{}h", minutes / 60) }
+                                else { format!("{}h{:02}m", minutes / 60, minutes % 60) };
+                            Some(format!("{stamp} · 预计余额 {:.1}%\n{result} · 近{basis}", value * 100.))
                         } else {
                             Some(format!("推荐速率 {:.2} % / 天（均摊）", f.from.1 as f64 * value_scale * 24.))
                         }
                     });
                     let projected_tip = tooltip_projection.windows(2)
                         .find(|p| x >= p[0].0 && x <= p[1].0 && p[1].0 > p[0].0)
-                        .map(|p| {
+                        .and_then(|p| {
+                            let span = span?;
+                            let t = span.start + (f64::from(x) * span.duration() as f64).round() as u64;
+                            let stamp = chart_parity::local_reset_label(t)?;
                             let fraction = (x - p[0].0) / (p[1].0 - p[0].0);
                             let value = p[0].1 + (p[1].1 - p[0].1) * fraction;
-                            (value, format!("预测消耗 {:.2} % / h", value as f64 * value_scale))
+                            Some((value, format!("{stamp} · 预测 {:.2}%/h", value as f64 * value_scale)))
                         });
                     let daily_tip = tooltip_bars.iter().enumerate().find_map(|(i, (left, right, top))| {
                         let top = if daily_percentage { height * (0.94 - 0.88 * top) } else { screen_y(*top) };
@@ -747,38 +767,41 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                         .or_else(|| measured.clone())
                         .or_else(|| projected_tip.map(|(_, tip)| tip))
                         .unwrap_or_else(|| "该位置没有连续采样".into());
-                    let left = (at_x - 86.).clamp(0., (width - 172.).max(0.)) as i32;
+                    let tip_width = if tooltip.contains('\n') { 206. } else { 178. };
+                    let left = (at_x - tip_width / 2.).clamp(0., (width - tip_width).max(0.)) as i32;
                     Some(ChartHover { id: move_id.clone(), measured, tooltip, left })
                 });
                 if deck.chart_hover != next { deck.chart_hover = next; cx.notify(); }
             }))
-            .on_mouse_exit(cx.listener(move |deck, _: &MouseExitEvent, _, cx| {
-                if deck.chart_hover.as_ref().is_some_and(|hover| hover.id == exit_id) {
-                    deck.chart_hover = None;
-                    cx.notify();
+            .on_hover(cx.listener(move |deck, hovered: &bool, _, cx| {
+                // The next chart may already own the readout when this exit arrives.
+                if !*hovered && deck.chart_hover.as_ref().is_some_and(|hover| hover.id == exit_id) {
+                    deck.dismiss_chart_hover(cx);
                 }
             }))
             .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
                 logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), Self::history_boundaries(span, now()), projected))
             .when_some(tip, |el, (left, text)| el.child(
-                div().absolute().top(px(1.)).left(px(left as f32)).rounded(px(5.))
+                div().absolute().top(px(if text.contains('\n') { -15. } else { 1. })).left(px(left as f32)).rounded(px(5.))
                     .px(px(5.)).py(px(2.)).text_size(px(10.))
                     .bg(if light { rgba(0xf6f7f9f5) } else { rgba(0x252a32f5) })
                     .text_color(if light { rgb(0x202630) } else { rgb(0xf0f2f7) })
                     .child(text)
             ))
     }
-    fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<(&str, &[Value])>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
-        let codex = rows.is_none();
-        let rows = rows.or_else(|| self.snapshot["history"].as_array().map(Vec::as_slice)).unwrap_or_default();
+        let codex = supplier.is_none();
+        let (provider_id, rows) = supplier.unwrap_or_else(|| {
+            ("codex", self.snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default())
+        });
         let span = Span::for_meter(meter, previous);
         let mode = if codex { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
         let mut days = Vec::new();
         let mut series = span.map(|span| {
             let history = history_model::series_in(rows, meter, codex, span);
-            let mut series = rate_model::chart_runs(&history.runs, span, at, !codex && self.shell.show_recommended);
+            let mut series = rate_model::chart_runs_smoothed(&history.runs, span, at, !codex && self.shell.show_recommended, self.shell.smooth_minutes);
             if mode != DailyUsageMode::Off {
                 days = rate_model::daily_usage(&history.runs, span,
                     &chart_parity::day_segments(span.end, span.duration(), at));
@@ -807,19 +830,19 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let bars = labels.iter().map(|(start, end, value, _)| (*start, *end, *value)).collect();
         let (runs, guide) = match series {
             Some(series) => (series.runs, series.recommendation.map(|(x, y)| chart_parity::BalanceForecast {
-                from: (x, y), to: (1., y), depleted: false, preliminary: false, rate_per_hour: y as f64 * maximum,
+                from: (x, y), to: (1., y), depleted: false, preliminary: false, lookback_ms: 0, rate_per_hour: y as f64 * maximum,
             })),
             None => (Vec::new(), None),
         };
         let empty = runs.is_empty() && projected.is_empty() && guide.is_none();
         let gold = if self.light { rgba(0x976219e0) } else { rgba(0xe5bd72dc) };
-        let key = chart_id("rate", meter, previous);
+        let key = format!("{provider_id}:{}", chart_id("rate", meter, previous));
         let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child(if percent { "消耗 · 日累计（%）" } else { "消耗" })
                 .child(caption))
-            .child(div().relative().child(self.plot_with_hover("rate", meter, span, runs, Vec::new(), guide,
+            .child(div().relative().child(self.plot_with_hover(key, "rate", meter, span, runs, Vec::new(), guide,
                 blue, dim.alpha(0.35), gold, maximum, "% / h", self.shell.rate_height.pixels(),
                 self.shell.rate_log_scale, bars, percent, labels, projected, cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
@@ -1095,6 +1118,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
 
 impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // On Windows, WM_MOUSELEAVE updates GPUI's hover flag and refreshes the
+        // window without necessarily dispatching a final move or MouseExitEvent.
+        if !window.is_window_hovered() {
+            self.chart_hover = None;
+        }
         let auto_fit = std::mem::take(&mut self.auto_fit_pending);
         let measured_footer = Rc::new(Cell::new(32.0_f32));
         if self.smoke {
@@ -1166,7 +1194,7 @@ impl Render for Deck {
             if let Some(n) = codex["data"]["credits"].as_f64() {
                 let label = if n > 0. {
                     status_model::credit_expiry_label(&codex["data"]["creditExpiries"], at)
-                } else { "暂无重置".into() };
+                } else { "重置券".into() };
                 let details = status_model::credit_details(&codex["data"]["creditExpiries"],
                     n.max(0.) as usize, chart_parity::local_date_label);
                 cd = cd.child(div().id("codex-credits").flex().justify_between().gap(px(8.))
@@ -1240,7 +1268,7 @@ impl Render for Deck {
                     }
                     if self.shell.rate_chart && item.meta["display"]["rate"] == true {
                         if let Some(history) = item.meta["id"].as_str().and_then(|id| self.extra_history.get(id)) {
-                            card = card.child(self.rate_chart(&m, now(), Some(history), false, cx));
+                            card = card.child(self.rate_chart(&m, now(), Some((id, history)), false, cx));
                         }
                     }
                 }
@@ -1416,6 +1444,12 @@ impl Render for Deck {
             .group("widget-resize")
             .key_context("QuotaDeck")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|deck, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "f10" && event.keystroke.modifiers.shift {
+                    deck.open_settings(window, cx, false);
+                    cx.stop_propagation();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()

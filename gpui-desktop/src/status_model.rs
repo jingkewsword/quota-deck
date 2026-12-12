@@ -38,11 +38,11 @@ pub fn credit_expiring_soon(expiries: &Value, now: u64) -> bool {
 
 pub fn credit_expiry_label(expiries: &Value, now: u64) -> String {
     let next = expiry_values(expiries).min();
-    let Some(next) = next else { return "下次重置时间未知".into() };
+    let Some(next) = next else { return "重置券到期时间未知".into() };
     let left = next.saturating_sub(now);
     if left == 0 { "重置券即将到期".into() }
-    else if left >= DAY { format!("下次重置 {} 天后", left / DAY) }
-    else if left >= HOUR { format!("下次重置 {} 小时后", left / HOUR) }
+    else if left >= DAY { format!("重置券到期 · {} 天后", left / DAY) }
+    else if left >= HOUR { format!("重置券到期 · {} 小时后", left / HOUR) }
     else { "重置券 1 小时内到期".into() }
 }
 
@@ -95,9 +95,9 @@ mod tests {
     #[test]
     fn credit_summary_matches_original_and_handles_core_date_formats() {
         let now = 1_893_456_000_000;
-        assert_eq!(credit_expiry_label(&serde_json::json!([null, "bad"]), now), "下次重置时间未知");
-        assert_eq!(credit_expiry_label(&serde_json::json!(["2030-01-03T00:00:00Z"]), now), "下次重置 2 天后");
-        assert_eq!(credit_expiry_label(&serde_json::json!([now + 2 * HOUR, now + 3 * DAY]), now), "下次重置 2 小时后");
+        assert_eq!(credit_expiry_label(&serde_json::json!([null, "bad"]), now), "重置券到期时间未知");
+        assert_eq!(credit_expiry_label(&serde_json::json!(["2030-01-03T00:00:00Z"]), now), "重置券到期 · 2 天后");
+        assert_eq!(credit_expiry_label(&serde_json::json!([now + 2 * HOUR, now + 3 * DAY]), now), "重置券到期 · 2 小时后");
         assert_eq!(credit_expiry_label(&serde_json::json!([now + 5_000]), now), "重置券 1 小时内到期");
         assert_eq!(credit_expiry_label(&serde_json::json!([now]), now), "重置券即将到期");
     }

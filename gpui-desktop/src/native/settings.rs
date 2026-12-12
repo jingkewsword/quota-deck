@@ -12,6 +12,21 @@ impl Deck {
             .child(div().text_size(px(12.)).text_color(self.muted()).child(label))
             .child(values.flex().flex_wrap().gap(px(4.)))
     }
+    fn chart_choices(&self, key: &'static str, label: &'static str, current: u16,
+        choices: &'static [(u16,&'static str)], change: fn(&mut windows_shell::Preferences,u16), cx: &mut Context<Self>) -> Div {
+        self.setting_row(label, div().children(choices.iter().map(|&(value, text)| {
+            self.setting_button(SharedString::from(format!("{key}-{value}")), text, current == value)
+                .on_click(cx.listener(move |deck, _, window, cx| {
+                    change(&mut deck.shell, value);
+                    deck.plots.clear();
+                    deck.rebuild_forecast(cx);
+                    deck.save_shell();
+                    window.refresh();
+                    cx.notify();
+                }))
+        })))
+    }
+
     fn settings(&self, main: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
         let theme = div().children(
             [("theme-dark", "深色", false), ("theme-light", "浅色", true)]
@@ -149,20 +164,76 @@ impl Deck {
                     s.shell.footer_floating = floating; s.save_shell(); settings.refresh(); cx.notify();
                 }))
         }));
-        self.card("额度与外观")
-            .child(self.setting_row("主题", theme))
-            .child(self.setting_row("卡片不透明度", opacity))
-            .child(self.setting_row("刷新间隔", interval))
-            .child(self.setting_row("余额趋势图", charts))
-            .child(balance)
-            .child(backfill)
-            .child(self.setting_row("消耗速率", consumption))
-            .child(self.setting_row("Codex 消耗预测", forecast))
-            .child(rate_guide)
-            .child(self.setting_row("Codex 每日消耗量", daily_mode))
-            .child(self.setting_row("Codex 历史视图", last_week))
-            .child(self.setting_row("窗口", desktop))
-            .child(self.setting_row("状态栏", footer_mode))
+        let page = self.shell.settings_page.min(3);
+        let tabs = div().flex().flex_wrap().gap(px(5.)).children(
+            ["通用","图表","供应商","关于"].into_iter().enumerate().map(|(i,title)| {
+                self.setting_button(SharedString::from(format!("tab-{i}")), title, page == i)
+                    .on_click(cx.listener(move |deck, _, window, cx| {
+                        deck.shell.settings_page = i;
+                        deck.save_shell();
+                        window.refresh();
+                        cx.notify();
+                    }))
+            }));
+        let body = match page {
+            0 => self.card("通用")
+                .child(self.setting_row("主题", theme))
+                .child(self.setting_row("卡片不透明度", opacity))
+                .child(self.setting_row("刷新间隔", interval))
+                .child(self.setting_row("窗口", desktop))
+                .child(self.setting_row("状态栏", footer_mode)),
+            1 => {
+                let mut options = self.card("图表")
+                    .child(self.setting_row("余额趋势图", charts))
+                    .child(balance).child(backfill)
+                    .child(self.setting_row("消耗速率", consumption))
+                    .child(self.chart_choices("smooth","蓝线平滑",self.shell.smooth_minutes,
+                        &[(0,"关闭"),(10,"10 分钟"),(20,"20 分钟"),(60,"60 分钟")],
+                        |p,v| p.smooth_minutes=v,cx))
+                    .child(self.setting_row("Codex 消耗预测", forecast));
+                if self.mode == Mode::Complex {
+                    let w = self.shell.weighted;
+                    options = options.child(self.chart_choices("algorithm","复杂预测算法",w.enabled as u16,
+                        &[(0,"日历周期"),(1,"近期加权")], |p,v| p.weighted.enabled = v == 1,cx));
+                    if w.enabled {
+                        options = options
+                            .child(self.chart_choices("days","历史回看",w.history_days.into(),
+                                &[(7,"7 天"),(14,"14 天"),(28,"28 天")],|p,v|p.weighted.history_days=v as u8,cx))
+                            .child(self.chart_choices("sigma","时段平滑半径",w.sigma_minutes,
+                                &[(30,"30 分钟"),(90,"90 分钟"),(180,"180 分钟")],|p,v|p.weighted.sigma_minutes=v,cx))
+                            .child(self.chart_choices("decay","权重半衰期",w.half_life_days as u16,
+                                &[(1,"1 天"),(3,"3 天"),(7,"7 天")],|p,v|p.weighted.half_life_days=f64::from(v),cx));
+                    }
+                }
+                options.child(rate_guide)
+                    .child(self.setting_row("Codex 每日消耗量", daily_mode))
+                    .child(self.setting_row("Codex 历史视图", last_week))
+                    .child(self.setting_button("chart-defaults", "重置计算参数",false)
+                        .on_click(cx.listener(|deck, _, window,cx| {
+                            deck.shell.weighted = Default::default();
+                            deck.shell.smooth_minutes = quota_model::rate::DEFAULT_SMOOTH_MINUTES;
+                            deck.plots.clear();
+                            deck.rebuild_forecast(cx);
+                            deck.save_shell();
+                            window.refresh(); cx.notify();
+                        })))
+            }
+            2 => {
+                let mut status = self.card("最近查询");
+                let sources = [("Codex",&self.snapshot["providers"]["codex"]),
+                               ("GLM",&self.snapshot["providers"]["glm"])];
+                for (name,p) in sources.into_iter().chain(self.suppliers.iter().filter_map(|s|
+                    Some((s.meta["name"].as_str()?, &s.provider)))) {
+                    let stamp = p["dataAt"].as_u64().and_then(chart_parity::local_reset_label).unwrap_or_default();
+                    let note = p["error"].as_str().unwrap_or_else(|| if stamp.is_empty() { "等待查询" } else { "已更新" });
+                    status = status.child(div().text_size(px(12.)).child(format!("{name}  {stamp}  {note}")));
+                }
+                status
+            }
+            _ => self.card("关于").child(format!("Quota Deck · GPUI {}",env!("CARGO_PKG_VERSION")))
+                .child("Windows x64 · MIT").child("Shift + F10 打开设置"),
+        };
+        div().flex().flex_col().gap(px(12.)).child(tabs).child(body)
     }
 }
 
@@ -288,12 +359,12 @@ impl Render for SettingsPanel {
         let Some(deck) = self.deck.upgrade() else {
             return div().id("quota-deck-settings").child("Quota Deck 未运行");
         };
-        let (card, bg, panel_bg, line, muted, ink, accent) = deck.update(cx, |deck, cx| {
+        let (card, bg, panel_bg, line, muted, ink, accent, show_sources) = deck.update(cx, |deck, cx| {
             (deck.settings(main, cx),
              if deck.light { rgb(0xf0f3f6) } else { rgb(0x181b22) },
              if deck.light { rgb(0xffffff) } else { rgb(0x20242b) },
              if deck.light { rgb(0xd9dfe5) } else { rgb(0x383e49) },
-             deck.muted(), deck.ink(), deck.green())
+             deck.muted(), deck.ink(), deck.green(), deck.shell.settings_page == 2)
         });
         let suppliers = div().flex().flex_col().gap(px(12.)).p(px(16.))
             .rounded(px(12.)).border_1().border_color(line).bg(panel_bg)
@@ -337,7 +408,7 @@ impl Render for SettingsPanel {
                     .hover(move |style| style.bg(line)).child("×")
                     .on_click(|_, window, _| window.remove_window())))
             .child(div().id("settings-scroll").flex_1().min_h(px(0.))
-                .flex().flex_col().gap(px(14.)).p(px(16.)).child(card).child(suppliers).overflow_y_scrollbar())
+                .flex().flex_col().gap(px(14.)).p(px(16.)).child(card).when(show_sources, |el| el.child(suppliers)).overflow_y_scrollbar())
             .child(div().flex_none().px(px(18.)).py(px(6.)).border_t_1().border_color(line)
                 .bg(panel_bg).text_size(px(11.)).text_color(muted).child("滚动查看其他设置  ↕"))
     }

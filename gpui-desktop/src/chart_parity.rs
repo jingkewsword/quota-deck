@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn short_estimate_is_labeled_only_on_hover() {
         let line = BalanceForecast {
-            from: (0., 0.7), to: (1., 0.62), depleted: false, preliminary: true, rate_per_hour: 2.,
+            from: (0., 0.7), to: (1., 0.62), depleted: false, preliminary: true, lookback_ms: 12 * HOUR, rate_per_hour: 2.,
         };
         assert_eq!(balance_forecast_label(line, 0, 24 * HOUR).unwrap(), "初估重置时剩余 62.0%");
     }

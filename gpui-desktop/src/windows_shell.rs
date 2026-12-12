@@ -330,6 +330,9 @@ impl ChartHeight {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Preferences {
+    pub(crate) weighted: quota_deck_forecast::WeightedOptions,
+    pub(crate) smooth_minutes: u16,
+    pub(crate) settings_page: usize,
     pub(crate) daily_usage_mode: crate::rate_model::DailyUsageMode,
     pub(crate) show_last_week: bool,
     pub(crate) topmost: bool,
@@ -355,6 +358,9 @@ pub(crate) struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            weighted: Default::default(),
+            smooth_minutes: quota_model::rate::DEFAULT_SMOOTH_MINUTES,
+            settings_page: 0,
             topmost: true,
             daily_usage_mode: crate::rate_model::DailyUsageMode::Off,
             show_last_week: false,

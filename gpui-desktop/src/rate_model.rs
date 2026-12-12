@@ -30,7 +30,7 @@ impl DailyUsageMode {
 }
 
 pub use quota_model::rate::{DailyUsage, daily_usage};
-use quota_model::rate::measured_rates;
+use quota_model::rate::{measured_rates_with_smoothing, DEFAULT_SMOOTH_MINUTES};
 
 impl RateChart {
     pub fn include_daily_rates(&mut self, days: &[DailyUsage]) {
@@ -53,10 +53,14 @@ pub fn chart_rows(rows: &[Value], meter: &Meter, now: u64, show_recommendation: 
 }
 
 pub fn chart_runs(samples: &[Vec<Sample>], span: Span, now: u64, show_recommendation: bool) -> RateChart {
+    chart_runs_smoothed(samples,span,now,show_recommendation,DEFAULT_SMOOTH_MINUTES)
+}
+
+pub fn chart_runs_smoothed(samples: &[Vec<Sample>], span: Span, now: u64, show_recommendation: bool, smooth_minutes: u16) -> RateChart {
     let start = span.start;
     let end = span.end;
     let period = span.duration();
-    let rates = measured_rates(samples);
+    let rates = measured_rates_with_smoothing(samples,smooth_minutes);
     let recommendation = samples.last().and_then(|run| run.last()).and_then(|p| {
         (show_recommendation && !span.previous && (start..end).contains(&now))
             .then(|| (p.remaining.max(0.) * HOUR as f64 / (end - now) as f64, now))
