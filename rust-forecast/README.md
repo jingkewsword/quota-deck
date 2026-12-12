@@ -2,8 +2,8 @@
 
 Pure Rust consumption guidance shared by host applications. The caller supplies
 already account-scoped samples, the current quota windows and time. The library
-returns only the gold guide; it does not read files, handle credentials, make
-requests or calculate the blue/green charts. Call `calculate_in` with an explicit
+computes balance, depletion, backfill, recommended rates and the four-mode guide.
+It never writes inferred points into observations. Call `calculate_in` with an explicit
 timezone when reproducing results; `calculate` uses the host's local timezone.
 All desktop hosts can call the same API without a JavaScript runtime.
 

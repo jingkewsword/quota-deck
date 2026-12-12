@@ -1,6 +1,22 @@
-//! Consumption guidance only: no I/O, Windows API, GUI or scripting runtime.
+//! Read-only projections: no I/O, Windows API, GUI or scripting runtime.
 //! Ported from the four-mode Quota Deck prototype (see the repository license).
+pub mod balance;
 mod weighted;
+use quota_model::observation::{LiveQuota, Observations};
+
+/// Flat recommendation, in percentage points per hour.
+pub fn recommended(
+    remaining: f64,
+    span: quota_model::history::Span,
+    now: u64,
+) -> Option<(f64, u64)> {
+    (!span.previous && (span.start..span.end).contains(&now)).then(|| {
+        (
+            remaining.max(0.) * HOUR as f64 / (span.end - now) as f64,
+            now,
+        )
+    })
+}
 use chrono::{Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,7 +29,6 @@ const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
 const BIN: i64 = HOUR / 4;
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
-const JS_SAFE: i64 = 9_007_199_254_740_991;
 type Point = (f64, f64); // epoch milliseconds, percentage points per hour
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +73,6 @@ impl Window<'_> {
     fn start(self) -> i64 {
         self.reset - self.period
     }
-    fn contains(self, t: i64) -> bool {
-        self.start() - 1000 <= t && t <= self.reset + 1000
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -73,96 +85,29 @@ struct Sample<'a> {
     capped: bool,
 }
 
-fn epoch(v: &Value) -> Option<i64> {
-    // JSON number 1 and 1.0 are both integers in the source JS contract.
-    let n = v.as_f64()?;
-    (n.fract() == 0. && n.abs() <= JS_SAFE as f64).then_some(n as i64)
-}
-
-fn plan(v: &Value) -> Option<&str> {
-    v.as_str().filter(|p| {
-        (1..=32).contains(&p.len())
-            && p.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-    })
-}
-
-fn window(v: &Value) -> Option<Window<'_>> {
-    let id = v["id"].as_str().filter(|s| !s.is_empty())?;
-    let reset = epoch(&v["resetAt"])?;
-    let period = epoch(&v["periodMs"]).filter(|p| (1..=WEEK).contains(p))?;
-    Some(Window { id, reset, period })
-}
-
-fn samples(snapshot: &Value) -> Vec<Sample<'_>> {
-    let Some(history) = snapshot["history"].as_array() else {
-        return vec![];
-    };
-    let mut out = Vec::new();
-    // Collect backwards to bound allocation, then restore stable input ordering
-    // before sorting (an equal-time duplicate must keep its original order).
-    'rows: for row in history.iter().rev() {
-        if row["provider"] != "codex" {
-            continue;
-        }
-        let Some(t) = epoch(&row["timestampMs"]) else {
-            continue;
-        };
-        let Some(windows) = row["data"]["windows"].as_array() else {
-            continue;
-        };
-        let interval = if row["sampleIntervalMs"].is_null() {
-            300_000
-        } else {
-            let Some(i) = epoch(&row["sampleIntervalMs"]).filter(|i| (1..=HOUR).contains(i)) else {
-                continue;
-            };
-            i
-        };
-        let capped = row["data"]["shortCapped"] == true
-            || windows.iter().any(|w| {
-                w["periodMs"].as_f64() == Some((5 * HOUR) as f64)
-                    && w["usedPercent"].as_f64() == Some(100.)
-            });
-        let mut accepted = [None, None];
-        let mut count = 0;
-        for v in windows {
-            let Some(w) = window(v) else { continue };
-            if !matches!(w.id, "primary_window" | "secondary_window")
-                || !w.contains(t)
-                || accepted
-                    .iter()
-                    .flatten()
-                    .any(|s: &Sample<'_>| s.window.id == w.id)
-            {
-                continue;
-            }
-            let Some(used) = v["usedPercent"]
-                .as_f64()
-                .filter(|x| (0. ..=100.).contains(x))
-            else {
-                continue;
-            };
-            accepted[count] = Some(Sample {
-                window: w,
-                t,
-                remaining: 100. - used,
-                interval,
-                plan: plan(&row["data"]["planType"]),
-                capped: capped && w.period == WEEK,
-            });
-            count += 1;
-            if count == 2 {
-                break;
-            }
-        }
-        for s in accepted.into_iter().rev().flatten() {
-            if out.len() == MAX_SAMPLES {
-                break 'rows;
-            }
-            out.push(s);
-        }
-    }
+fn samples(input: &Observations) -> Vec<Sample<'_>> {
+    let mut out: Vec<_> = input
+        .iter()
+        .rev()
+        .filter(|p| {
+            p.valid_interval
+                && p.period <= WEEK as u64
+                && matches!(p.id.as_str(), "primary_window" | "secondary_window")
+        })
+        .take(MAX_SAMPLES)
+        .map(|p| Sample {
+            window: Window {
+                id: &p.id,
+                reset: p.reset as i64,
+                period: p.period as i64,
+            },
+            t: p.time as i64,
+            remaining: 100. - p.used,
+            interval: p.interval as i64,
+            plan: p.plan.as_deref(),
+            capped: p.short_capped && p.period == WEEK as u64,
+        })
+        .collect();
     out.reverse();
     out.sort_by_key(|p| p.t);
     out
@@ -897,25 +842,40 @@ pub fn calculate_with_options_in<T: TimeZone>(
     tz: &T,
     options: WeightedOptions,
 ) -> Option<Vec<RatePlot>> {
+    calculate_observed(
+        &Observations::codex(snapshot),
+        &LiveQuota::parse(&snapshot["providers"]["codex"]),
+        mode,
+        now,
+        tz,
+        options,
+    )
+}
+
+pub fn calculate_observed<T: TimeZone>(
+    input: &Observations,
+    provider: &LiveQuota,
+    mode: Mode,
+    now: u64,
+    tz: &T,
+    options: WeightedOptions,
+) -> Option<Vec<RatePlot>> {
     let now = i64::try_from(now).ok()?;
-    let provider = &snapshot["providers"]["codex"];
-    let data = &provider["data"];
-    let Some(windows) = data["windows"].as_array() else {
-        return Some(vec![]);
-    };
     let rows = if mode == Mode::Off {
         vec![]
     } else {
-        samples(snapshot)
+        samples(input)
     };
     let mut result = vec![];
-    for (value, win) in windows.iter().filter_map(|v| Some((v, window(v)?))) {
-        if win.reset < 0 {
-            continue;
-        }
+    for value in &provider.windows {
+        let win = Window {
+            id: &value.id,
+            reset: value.reset as i64,
+            period: value.period as i64,
+        };
         let start = win.start();
         let mut guide = vec![];
-        if mode != Mode::Off && provider["stale"] != true && (start..win.reset).contains(&now) {
+        if mode != Mode::Off && !provider.stale && (start..win.reset).contains(&now) {
             let recent = rows.iter().rev().find(|s| {
                 s.window.id == win.id
                     && s.window.period == win.period
@@ -925,11 +885,11 @@ pub fn calculate_with_options_in<T: TimeZone>(
             // Successful live replies are sufficient for a flat budget guide
             // at rollover or when scoped history cannot be written. History
             // still supplies the learned shape, never another cycle's balance.
-            let live = epoch(&provider["dataAt"])
+            let live = provider
+                .at
+                .map(|at| at as i64)
                 .filter(|t| (start..=now).contains(t) && recent.is_none_or(|s| *t >= s.t))
-                .and_then(|_| value["usedPercent"].as_f64())
-                .filter(|used| (0. ..=100.).contains(used))
-                .map(|used| 100. - used);
+                .and(value.remaining);
             if let Some(remaining) = live.or_else(|| recent.map(|s| s.remaining)) {
                 let profile = match mode {
                     Mode::Simple => simple(tz, &consumption(rows.iter().copied(), win, false))
@@ -938,7 +898,7 @@ pub fn calculate_with_options_in<T: TimeZone>(
                         weighted::fit(tz, &rows, win, now, options).map(Profile::Weighted)
                     }
                     Mode::Daily | Mode::Complex => {
-                        calendar(tz, &rows, win, mode, plan(&data["planType"]))
+                        calendar(tz, &rows, win, mode, provider.plan.as_deref())
                     }
                     Mode::Off => None,
                 };

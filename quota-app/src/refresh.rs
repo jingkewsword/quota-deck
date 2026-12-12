@@ -1,0 +1,101 @@
+//! One authoritative request path per source. The host owns connection policy.
+use crate::Dataset;
+use quota_deck_core::{extra_service::ExtraService, providers};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub struct Snapshot {
+    pub display: Value,
+    pub dataset: Arc<Dataset>,
+}
+
+pub async fn builtin(
+    client: &reqwest::Client,
+    profile: Result<&Path, &'static str>,
+    minutes: u64,
+) -> Snapshot {
+    let mut display = providers::refresh(client, profile, minutes.clamp(1, 60)).await;
+    let dataset = Arc::new(Dataset::codex(&display));
+    // Keep scoped observations native. No raw history in display or IPC data.
+    if let Some(obj) = display.as_object_mut() {
+        obj.remove("history");
+    }
+    Snapshot { display, dataset }
+}
+
+pub async fn custom(
+    service: &ExtraService,
+    profile: &Path,
+    id: &str,
+    revision: &str,
+) -> Result<Value, &'static str> {
+    service.refresh(profile, id, revision).await
+}
+
+pub async fn all(
+    service: Arc<ExtraService>,
+    profile: Result<PathBuf, &'static str>,
+    minutes: u64,
+) -> Result<(Snapshot, Vec<Supplier>), &'static str> {
+    let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
+    Ok(tokio::join!(
+        builtin(&client, profile.as_deref().map_err(|e| *e), minutes),
+        approved_sources(service, profile.clone().ok())
+    ))
+}
+
+pub struct Supplier {
+    pub meta: Value,
+    pub provider: Value,
+}
+
+pub async fn approved_sources(
+    service: Arc<ExtraService>,
+    profile: Option<PathBuf>,
+) -> Vec<Supplier> {
+    let Some(profile) = profile else {
+        return Vec::new();
+    };
+    let sources = service.list(&profile).unwrap_or_default();
+    let mut result = Vec::new();
+    // The core re-checks each approval before sending a request. The frontend
+    // never looks up a Key or authorizes an unapproved provider.
+    for group in sources.chunks(4) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for meta in group.iter().cloned() {
+            let service = service.clone();
+            let path = profile.clone();
+            tasks.spawn(async move {
+                let (Some(id), Some(rev)) = (meta["id"].as_str(), meta["revision"].as_str()) else {
+                    return None;
+                };
+                if meta["saved"] != true {
+                    let message = if meta["needsReview"] == true {
+                        "授权需要重新核对，请在设置中处理"
+                    } else {
+                        "尚未授权，请在设置中配置"
+                    };
+                    return Some(Supplier {
+                        meta,
+                        provider: serde_json::json!({"data":null,"error":message}),
+                    });
+                }
+                let provider = match custom(&service, &path, id, rev).await {
+                    Ok(row) => row["provider"].clone(),
+                    Err(error) => serde_json::json!({"data":null,"error":error}),
+                };
+                Some(Supplier { meta, provider })
+            });
+        }
+        while let Some(item) = tasks.join_next().await {
+            if let Ok(Some(item)) = item {
+                result.push(item);
+            }
+        }
+    }
+    result.sort_by(|a, b| a.meta["id"].as_str().cmp(&b.meta["id"].as_str()));
+    result
+}

@@ -12,3 +12,5 @@ dist/
 /rust-core/target/
 /quota-model/target/
 /rust-forecast/target/
+
+/quota-app/target/
