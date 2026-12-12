@@ -1,11 +1,15 @@
 name: Quota Deck core
 on:
   push:
-    branches: [main, 'split/rust-core']
+    branches: [main]
     paths: ['rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', '.github/workflows/quota-deck-core.yml']
   pull_request:
     branches: [main, 'split/rust-core']
     paths: ['rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', '.github/workflows/quota-deck-core.yml']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
