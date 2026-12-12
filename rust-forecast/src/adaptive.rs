@@ -1,6 +1,6 @@
 //! Guidance for spending a budget, not an observation or a redemption.
-//! Learn clock-time profiles per kind of day and reserve a growing share
-//! of the remaining area for the last session before the deadline.
+//! Deadline pressure is determined once per refresh. It never grows just
+//! because a plotted point is farther to the right in the same forecast.
 use super::{
     BIN, DAY, HOUR, Point, Sample, WEEK, WeightedOptions, Window, area, date, local_hour, ord,
     weekend, weighted,
@@ -29,6 +29,18 @@ pub(super) fn target(
         .filter(|&t| now < t && t < win.reset)
         .min()
         .map(|v| v as u64)
+}
+
+/// A single mixture coefficient for the WHOLE projection. The default weekly
+/// transition starts at 8 h, with a broad sustained effort by the final hour.
+/// Shorter meters keep their learned shape for the first half of the cycle.
+pub(super) fn pressure(period: i64, remaining_ms: i64, opts: WeightedOptions) -> f64 {
+    let full = i64::from(opts.deadline_minutes.clamp(5, 360)) * 60_000;
+    let begin = (8 * full).min(period / 2).max(2 * full);
+    let x = ((remaining_ms - full) as f64 / (begin - full) as f64)
+        .clamp(0., 1.)
+        .powi(2);
+    1. - x * x * (3. - 2. * x)
 }
 
 pub(super) fn guide<T: TimeZone>(
@@ -77,42 +89,32 @@ pub(super) fn guide<T: TimeZone>(
         }
     });
     let span = end - now;
-    let rush = i64::from(opts.deadline_minutes.clamp(5, 360)) * 60_000;
-    // Include the shoulder explicitly. A very short remaining span still
-    // gets a curved ending rather than a single straight segment.
-    let shoulder = (end - rush).max(now);
-    let mut times = vec![now];
-    let mut t = now + BIN;
-    while t < shoulder {
-        times.push(t);
-        t += BIN;
-    }
-    if shoulder > now {
-        times.push(shoulder);
-    }
-    for i in 1..=32 {
-        times.push(shoulder + (end - shoulder) * i / 32);
-    }
-    times.dedup();
-    let mut base: Vec<_> = times
-        .iter()
-        .map(|&t| (t as f64, learned.as_ref().map_or(1., |f| f(t as f64))))
-        .collect();
-    let terminal: Vec<_> = times
-        .iter()
-        .map(|&t| {
-            let x = (t - shoulder).max(0) as f64 / (end - shoulder) as f64;
-            (t as f64, x.powi(3))
+    let mix = pressure(win.period, span, opts);
+    // Sample even the last few minutes with enough resolution for the outline.
+    let count = ((span + BIN - 1) / BIN).max(32).min(span);
+    let mut base: Vec<_> = (0..=count)
+        .map(|i| {
+            let t = (now + span * i / count) as f64;
+            (t, learned.as_ref().map_or(1., |f| f(t)))
         })
         .collect();
-    // Close to reset the same outstanding balance buys a much taller peak.
-    // Preserve total area exactly. No historical-rate ceiling or fictitious refill.
-    let share = 0.80 * (rush as f64 / span as f64).min(1.);
-    let a = area(&base);
-    let b = area(&terminal);
-    for ((_, v), (_, tail)) in base.iter_mut().zip(terminal) {
-        *v = left * ((1. - share) * *v / a + share * tail / b);
+    let mean = area(&base) * HOUR as f64 / span as f64;
+    for (t, v) in &mut base {
+        // Symmetric shoulders: start working now, with no preferential weight
+        // for the last minute. Soften isolated historical spikes as time runs out.
+        let x = (*t - now as f64) / span as f64;
+        let sustained = 1. - 0.55 * (2. * x - 1.).powi(4);
+        let relative = *v / mean;
+        let habit = relative / (1. + mix * (relative - 1.).max(0.));
+        *v = (1. - mix) * habit + mix * sustained;
     }
+    // An idle user sees the entire band rise on the next refresh. When usage
+    // tracks the target, remaining budget and duration fall together instead.
+    let scale = left / area(&base);
+    for (_, v) in &mut base {
+        *v *= scale;
+    }
+
     base
 }
 
@@ -146,7 +148,7 @@ mod tests {
             if mode == Mode::Adaptive {
                 assert_eq!(p.credit_target, Some(credit as u64));
                 assert!(p.guide.last().unwrap()[0] < 1.);
-                assert!(p.max > 100.);
+                assert!(p.max > 36. && p.max < 50.);
             } else {
                 assert_eq!(p.credit_target, None);
                 assert_eq!(p.guide.last().unwrap()[0], 1.);
@@ -194,7 +196,48 @@ mod tests {
             40.,
             Default::default(),
         );
-        assert!(late.last().unwrap().1 > late[0].1 * 3.);
+        assert_eq!(late.last().unwrap().1, late[0].1);
+        assert!(late[late.len() / 2].1 > 2400.);
         assert!((area(&late) - 40.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn urgency_changes_between_snapshots_not_along_the_time_axis() {
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: WEEK,
+        };
+        let snapshot = |hours: i64, left: f64| {
+            let rows = guide(
+                &Utc,
+                &[],
+                win,
+                WEEK - hours * HOUR,
+                WEEK,
+                left,
+                Default::default(),
+            );
+            assert!((area(&rows) - left).abs() < 1e-8);
+            assert!(rows.windows(2).all(|p| p[0].0 < p[1].0));
+            for (a, b) in rows.iter().zip(rows.iter().rev()) {
+                assert!((a.1 - b.1).abs() < 1e-8);
+            }
+            rows
+        };
+        let early = snapshot(8, 40.);
+        let idle = snapshot(4, 40.);
+        let on_track = snapshot(4, 20.);
+        let fast = snapshot(4, 10.);
+        assert!(idle.iter().all(|p| p.1 > early[0].1));
+        assert!(fast.iter().all(|p| p.1 < early[0].1));
+        for (a, b) in idle.iter().zip(on_track.iter()) {
+            assert!((a.1 - 2. * b.1).abs() < 1e-8);
+        }
+        let peak = idle.iter().map(|p| p.1).fold(0., f64::max);
+        assert!(idle.iter().filter(|p| p.1 > 0.8 * peak).count() > idle.len() / 2);
+        assert!(idle.last().unwrap().1 < peak);
+        assert_eq!(pressure(WEEK, 8 * HOUR, Default::default()), 0.);
+        assert_eq!(pressure(WEEK, HOUR, Default::default()), 1.);
     }
 }
