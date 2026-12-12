@@ -1,6 +1,6 @@
-pub use quota_model::balance::{BalanceForecast, balance_forecast, balance_start_projection};
+pub use quota_deck_forecast::balance::{BalanceForecast, balance_forecast};
 #[cfg(windows)]
-use quota_model::balance::balance_depletion_time;
+use quota_deck_forecast::balance::balance_depletion_time;
 
 const HOUR: u64 = 3_600_000;
 

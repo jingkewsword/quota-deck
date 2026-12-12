@@ -121,18 +121,7 @@ pub fn balance_plot(
             }
             if is_balance {
                 if let Some(first) = series.first().and_then(|run| run.first()) {
-                    let mut projection_samples = Vec::new();
-                    for (i, run) in series.iter().enumerate() {
-                        if i > 0 {
-                            let previous = series[i - 1].last();
-                            let next = run.first();
-                            let linked_gap = previous.zip(next).is_some_and(|(a, b)| breaks.iter().any(|gap|
-                                matches!(gap.kind, BreakKind::Gap) && gap.from == *a && gap.to == *b));
-                            if !linked_gap { break; }
-                        }
-                        projection_samples.extend(run.iter().copied());
-                    }
-                    let estimated = backfill.then(|| crate::chart_parity::balance_start_projection(&projection_samples).or(estimated_start)).flatten();
+                    let estimated = backfill.then_some(estimated_start).flatten();
                     let origin = estimated.unwrap_or(*first);
                     let a = point_for((origin.0, 0.));
                     let b = point_for(origin);

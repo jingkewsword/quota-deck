@@ -18,8 +18,7 @@ impl Deck {
             self.setting_button(SharedString::from(format!("{key}-{value}")), text, current == value)
                 .on_click(cx.listener(move |deck, _, window, cx| {
                     change(&mut deck.shell, value);
-                    deck.plots.clear();
-                    deck.rebuild_forecast(cx);
+                    deck.rebuild_analysis(cx);
                     deck.save_shell();
                     window.refresh();
                     cx.notify();
@@ -64,6 +63,7 @@ impl Deck {
                     self.setting_button(id, label, self.shell.refresh_minutes == minutes)
                         .on_click(cx.listener(move |deck, _, settings, cx| {
                             deck.set_refresh_interval(minutes);
+                            deck.rebuild_analysis(cx);
                             deck.save_shell(); settings.refresh(); cx.notify();
                         }))
                 }),
@@ -103,7 +103,7 @@ impl Deck {
         let last_week = div().child(self.setting_button("previous-week", "显示上周用量", self.shell.show_last_week)
             .on_click(cx.listener(|deck, _, settings, cx| {
                 deck.shell.show_last_week = !deck.shell.show_last_week;
-                deck.rebuild_forecast(cx);
+                deck.rebuild_analysis(cx);
                 deck.save_shell(); settings.refresh(); cx.notify();
             })));
         let consumption = div().children(sizes.into_iter().enumerate().map(|(index, (label, height))| {
@@ -112,7 +112,7 @@ impl Deck {
                 .on_click(cx.listener(move |s, _, settings, cx| {
                     s.shell.rate_chart = height.is_some();
                     if let Some(height) = height { s.shell.rate_height = height; }
-                    s.rebuild_forecast(cx);
+                    s.rebuild_analysis(cx);
                     s.save_shell(); settings.refresh(); cx.notify();
                 }))
         }));
@@ -212,8 +212,7 @@ impl Deck {
                         .on_click(cx.listener(|deck, _, window,cx| {
                             deck.shell.weighted = Default::default();
                             deck.shell.smooth_minutes = quota_model::rate::DEFAULT_SMOOTH_MINUTES;
-                            deck.plots.clear();
-                            deck.rebuild_forecast(cx);
+                            deck.rebuild_analysis(cx);
                             deck.save_shell();
                             window.refresh(); cx.notify();
                         })))
@@ -302,6 +301,7 @@ impl SettingsPanel {
         let service = self.extras.clone();
         self.pending = true;
         self.status = "处理中…".into();
+        let changed_id = id.clone();
         let task = runtime.spawn(async move {
             let result: Result<(Option<Value>, &'static str), &'static str> = match action {
                 SupplierAction::Inspect => service.inspect(&path, &id).await.and_then(|review| {
@@ -332,7 +332,7 @@ impl SettingsPanel {
                         } else { message.into() };
                         if let Ok(sources) = sources { panel.sources = sources; }
                         if matches!(action, SupplierAction::Authorize | SupplierAction::Revoke) {
-                            if let Some(deck) = panel.deck.upgrade() { deck.update(cx, |deck, cx| deck.request_refresh(cx)); }
+                            if let Some(deck) = panel.deck.upgrade() { deck.update(cx, |deck, cx| deck.invalidate_supplier(&changed_id, cx)); }
                         }
                     }
                     Ok((Err(error), sources)) => {

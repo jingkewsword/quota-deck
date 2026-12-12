@@ -45,9 +45,10 @@ cargo build --locked --release --manifest-path gpui-desktop/Cargo.toml
 | 目录 | 职责 | 从仓库根目录单独验证 |
 | --- | --- | --- |
 | [rust-core](../rust-core/) | 采集、认证、账号归属、历史读写 | `cargo test --locked --manifest-path rust-core/Cargo.toml --features providers` |
-| [quota-model](../quota-model/) | 分段、实测速率、每日消耗、上周区间、供应商采样、余额预测与回溯 | `cargo test --locked --manifest-path quota-model/Cargo.toml` |
-| [rust-forecast](../rust-forecast/) | Codex 四档消耗预测 | `cargo test --locked --manifest-path rust-forecast/Cargo.toml` |
-| [gpui-desktop](./) | 原生窗口、设置、绘制、命中检测和刷新调度 | `cargo test --locked --manifest-path gpui-desktop/Cargo.toml` |
+| [quota-model](../quota-model/) | 分段、实测速率、每日消耗、上周区间、供应商采样、窗口能力声明 | `cargo test --locked --manifest-path quota-model/Cargo.toml` |
+| [rust-forecast](../rust-forecast/) | 余额预测、回溯、推荐速率和四档消耗预测 | `cargo test --locked --manifest-path rust-forecast/Cargo.toml` |
+| [quota-app](../quota-app/) | 刷新、窗口分析和缓存 | `cargo test --locked --manifest-path quota-app/Cargo.toml --features providers` |
+| [gpui-desktop](./) | 原生窗口、设置、绘制、命中检测、定时器和后台任务 | `cargo test --locked --manifest-path gpui-desktop/Cargo.toml` |
 
 每个目录独立锁定依赖。改动库的依赖时也要检查调用方的锁文件。修改共享数据或业务规则时，按[双端对照清单](../docs/quota-deck-gpui-parity.md)核对两个客户端。Windows 构建和开窗检查不能代替桌面交互验收。
 

@@ -13,6 +13,7 @@ serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
+quota-app = { path = "../quota-app", features = ["providers"] }
 gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 quota-deck-core = { path = "../rust-core", default-features = false, features = ["providers"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }

@@ -46,5 +46,5 @@
 ## 源码和历史记录
 
 - Electron 的[窗口与菜单](../desktop/main.cjs)、[手势与图表](../desktop/renderer.js)、[采样和预测](../desktop/quota-history.cjs)、[样式](../desktop/quota.css)。
-- GPUI 的[挂件](../gpui-desktop/src/native.rs)、[设置](../gpui-desktop/src/native/settings.rs)、[绘制](../gpui-desktop/src/chart_view.rs)、[时间轴](../gpui-desktop/src/chart_parity.rs)、[余额外推](../quota-model/src/balance.rs)。
+- GPUI 的[挂件](../gpui-desktop/src/native.rs)、[设置](../gpui-desktop/src/native/settings.rs)、[绘制](../gpui-desktop/src/chart_view.rs)、[时间轴](../gpui-desktop/src/chart_parity.rs)、[余额外推](../rust-forecast/src/balance.rs)。
 - [2026-12-10 至 12-11 的迁移审计与截图差异记录](https://github.com/jingkewsword/quota-deck/blob/d30b047c2906c5dfbfdd9cb5c9a47a922e7bd58b/docs/quota-deck-gpui-parity.md)保留了当时的分支状态和原始验收项。

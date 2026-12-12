@@ -2,6 +2,7 @@
 use crate::{history_model::{self, Sample, Span}, model::Meter};
 use serde_json::Value;
 
+#[cfg(test)]
 const HOUR: u64 = 3_600_000;
 
 pub struct RateChart {
@@ -29,7 +30,9 @@ impl DailyUsageMode {
     ];
 }
 
-pub use quota_model::rate::{DailyUsage, daily_usage};
+pub use quota_model::rate::DailyUsage;
+#[cfg(test)]
+use quota_model::rate::daily_usage;
 use quota_model::rate::{measured_rates_with_smoothing, DEFAULT_SMOOTH_MINUTES};
 
 impl RateChart {
@@ -57,18 +60,19 @@ pub fn chart_runs(samples: &[Vec<Sample>], span: Span, now: u64, show_recommenda
 }
 
 pub fn chart_runs_smoothed(samples: &[Vec<Sample>], span: Span, now: u64, show_recommendation: bool, smooth_minutes: u16) -> RateChart {
-    let start = span.start;
-    let end = span.end;
-    let period = span.duration();
     let rates = measured_rates_with_smoothing(samples,smooth_minutes);
-    let recommendation = samples.last().and_then(|run| run.last()).and_then(|p| {
-        (show_recommendation && !span.previous && (start..end).contains(&now))
-            .then(|| (p.remaining.max(0.) * HOUR as f64 / (end - now) as f64, now))
-    });
+    let recommendation = samples.last().and_then(|run| run.last()).filter(|_| show_recommendation)
+        .and_then(|p| quota_deck_forecast::recommended(p.remaining, span, now));
+    from_rates(&rates, span, recommendation)
+}
+
+pub fn from_rates(rates: &[Vec<(u64, f64)>], span: Span, recommendation: Option<(f64,u64)>) -> RateChart {
+    let start = span.start;
+    let period = span.duration();
     let max = rates.iter().flatten().fold(1.0_f64, |m, p| m.max(p.1.ceil()))
         .max(recommendation.map_or(1., |(value, _)| value.ceil()));
     RateChart {
-        runs: rates.into_iter().map(|run| run.into_iter().map(|(t, rate)|
+        runs: rates.iter().map(|run| run.iter().map(|&(t, rate)|
             (((t - start) as f64 / period as f64) as f32, (rate / max) as f32)).collect()).collect(),
         max_per_hour: max,
         recommendation: recommendation.map(|(rate, time)|
@@ -147,7 +151,7 @@ mod history_tests {
     fn daily_rates_share_scale_without_changing_measured_values() {
         let mut data = RateChart { runs: vec![vec![(0.5, 0.5)]], max_per_hour: 10.,
             recommendation: Some((0.8, 0.4)) };
-        data.include_daily_rates(&[DailyUsage { start: 0., observed_end: 0.5,
+        data.include_daily_rates(&[DailyUsage { start_ms: 0, end_ms: HOUR, start: 0., observed_end: 0.5,
             used: 10., rate: 20., date: "12-11".into() }]);
         assert_eq!(data.max_per_hour, 20.);
         assert_eq!(data.runs[0][0], (0.5, 0.25));

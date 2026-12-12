@@ -2,7 +2,7 @@
 
 ## 当前规则
 
-[Electron](../desktop/quota-history.cjs) 的 `forecastRate` 和 [共享 Rust 模型](../quota-model/src/balance.rs) 的 `forecast_points` 都按余额降幅计算周窗口的绿色虚线。Electron 需要覆盖 24 小时，GPUI 在历史较短时可给出初估。相同时间戳取最后一条，余额回升后重新累计。GPUI 还为 5 小时窗口提供单独的外推。
+[Electron](../desktop/quota-history.cjs) 的 `forecastRate` 和 [共享 Rust 模型](../rust-forecast/src/balance.rs) 的 `forecast_points` 都按余额降幅计算周窗口的绿色虚线。Electron 需要覆盖 24 小时，GPUI 在历史较短时可给出初估。相同时间戳取最后一条，余额回升后重新累计。GPUI 还为 5 小时窗口提供单独的外推。
 
 | GPUI 窗口 | 取样范围 | 断档和重置 |
 | --- | --- | --- |

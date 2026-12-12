@@ -4908,6 +4908,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quota-app"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "quota-deck-core",
+ "quota-deck-forecast",
+ "quota-model",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "quota-deck-core"
 version = "0.1.0"
 dependencies = [
@@ -4927,6 +4940,7 @@ name = "quota-deck-forecast"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "quota-model",
  "serde",
  "serde_json",
 ]
@@ -4939,6 +4953,7 @@ dependencies = [
  "embed-resource",
  "gpui-kit",
  "image",
+ "quota-app",
  "quota-deck-core",
  "quota-deck-forecast",
  "quota-model",

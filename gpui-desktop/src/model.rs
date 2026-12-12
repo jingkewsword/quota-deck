@@ -1,5 +1,7 @@
 use serde_json::{Value, json};
-pub use quota_model::{Meter, meters, balance::inferred_start};
+pub use quota_model::{Meter, meters};
+#[cfg(test)]
+use quota_deck_forecast::balance::inferred_start;
 
 pub struct PlotBreak {
     pub from: (f32, f32),
@@ -24,19 +26,25 @@ pub fn balance_chart_in(snapshot: &Value, meter: &Meter, span: Option<crate::his
     let Some(span) = span else { return BalanceChart { runs: Vec::new(), breaks: Vec::new() } };
     let rows = snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default();
     let history = crate::history_model::series_in(rows, meter, true, span);
+    from_history(&history, span)
+}
+
+pub fn from_history(history: &crate::history_model::History, span: crate::history_model::Span) -> BalanceChart {
     let point = |sample: crate::history_model::Sample| (span.x(sample.time), (sample.remaining / 100.) as f32);
     BalanceChart {
-        runs: history.runs.into_iter().map(|run| run.into_iter().map(point).collect()).collect(),
-        breaks: history.breaks.into_iter().map(|gap| PlotBreak {
+        runs: history.runs.iter().map(|run| run.iter().copied().map(point).collect()).collect(),
+        breaks: history.breaks.iter().map(|gap| PlotBreak {
             from: point(gap.from), to: point(gap.to), kind: gap.kind,
         }).collect(),
     }
 }
 
+#[cfg(test)]
 pub fn balance_history(rows: &[Value], meter: &Meter) -> Vec<Vec<(f32, f32)>> {
     normalized_balance(rows, meter, false)
 }
 
+#[cfg(test)]
 fn normalized_balance(rows: &[Value], meter: &Meter, codex_only: bool) -> Vec<Vec<(f32, f32)>> {
     let (Some(end), Some(period)) = (meter.reset_at, meter.period_ms) else { return Vec::new() };
     let Some(start) = end.checked_sub(period).filter(|_| period > 0) else { return Vec::new() };

@@ -1,9 +1,11 @@
 mod settings;
+mod analysis;
+use quota_app::{Analysis, Dataset, Options, refresh::Supplier, supplier::Suppliers};
 use crate::{
     chart_parity,
     chart_view,
-    forecast::{self, Mode, ModeLabel, RatePlot},
-    history_model::{self, Span},
+    forecast::{self, Mode, ModeLabel},
+    history_model::Span,
     interaction_model::WindowGesture,
     model::{self, Meter},
     rate_model::{self, DailyUsageMode},
@@ -14,7 +16,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{Icon, menu::{ContextMenuExt, PopupMenuItem}, theme::{Theme, ThemeMode}, tooltip::Tooltip};
 use gpui_kit::component::input::InputState;
-use quota_deck_core::{extra_service::ExtraService, providers};
+use quota_deck_core::extra_service::ExtraService;
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -71,14 +73,16 @@ struct Deck {
     focus: FocusHandle,
     snapshot: Arc<Value>,
     mode: Mode,
-    forecast_revision: u64,
-    plots: Vec<RatePlot>,
+    analysis_revision: u64,
+    supplier_revision: u64,
+    dataset: Arc<Dataset>,
+    analysis: HashMap<String, Vec<Analysis>>,
     runtime: Option<tokio::runtime::Runtime>,
     shell: windows_shell::Preferences,
     tray: Option<tray_icon::TrayIcon>,
     extras: Arc<ExtraService>,
     suppliers: Vec<Supplier>,
-    extra_history: quota_model::supplier::SupplierHistory,
+    extra_history: Suppliers,
     busy: bool,
     refresh_queued: bool,
     gesture: WindowGesture,
@@ -105,52 +109,6 @@ struct Deck {
     smoke: bool,
     fixture: bool,
     issue: Option<&'static str>,
-}
-struct Supplier {
-    meta: Value,
-    provider: Value,
-}
-
-async fn approved_sources(service: Arc<ExtraService>, profile: Option<PathBuf>) -> Vec<Supplier> {
-    let Some(profile) = profile else {
-        return Vec::new();
-    };
-    let sources = service.list(&profile).unwrap_or_default();
-    let mut result = Vec::new();
-    // The core re-checks each approval before sending a request. The frontend
-    // never looks up a Key or authorizes an unapproved provider.
-    for group in sources.chunks(4) {
-        let mut tasks = tokio::task::JoinSet::new();
-        for meta in group.iter().cloned() {
-            let service = service.clone();
-            let path = profile.clone();
-            tasks.spawn(async move {
-                let (Some(id), Some(rev)) = (meta["id"].as_str(), meta["revision"].as_str()) else {
-                    return None;
-                };
-                if meta["saved"] != true {
-                    let message = if meta["needsReview"] == true {
-                        "授权需要重新核对，请在设置中处理"
-                    } else {
-                        "尚未授权，请在设置中配置"
-                    };
-                    return Some(Supplier { meta, provider: serde_json::json!({"data":null,"error":message}) });
-                }
-                let provider = match service.refresh(&path, id, rev).await {
-                    Ok(row) => row["provider"].clone(),
-                    Err(error) => serde_json::json!({"data":null,"error":error}),
-                };
-                Some(Supplier { meta, provider })
-            });
-        }
-        while let Some(item) = tasks.join_next().await {
-            if let Ok(Some(item)) = item {
-                result.push(item);
-            }
-        }
-    }
-    result.sort_by(|a, b| a.meta["id"].as_str().cmp(&b.meta["id"].as_str()));
-    result
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -212,51 +170,10 @@ fn save_mode(file: &Path, mode: Mode) -> std::io::Result<()> {
 }
 
 impl Deck {
-    fn rebuild_forecast(&mut self, cx: &mut Context<Self>) {
-        self.forecast_revision = self.forecast_revision.wrapping_add(1);
-        let at = now();
-        let live_at = self.snapshot["providers"]["codex"]["dataAt"].as_u64();
-        let expired = live_at.is_some_and(|t| at.saturating_sub(t) > self.shell.refresh_minutes * 90_000);
-        if self.shell.show_last_week || !self.shell.rate_chart || self.mode == Mode::Off || expired
-        {
-            self.plots.clear();
-            return;
-        }
-        let revision = self.forecast_revision;
-        let snapshot = self.snapshot.clone();
-        let mode = self.mode;
-        let weighted = self.shell.weighted;
-        let task = cx.background_executor().spawn(async move {
-            quota_deck_forecast::calculate_with_options(&snapshot, mode, at, weighted)
-        });
-        cx.spawn(async move |view, cx| {
-            let plots = task.await.unwrap_or_default();
-            let _ = view.update(cx, |view, cx| {
-                if view.forecast_revision == revision {
-                    view.plots = plots;
-                    cx.notify();
-                }
-            });
-        }).detach();
-    }
-
-    fn start_forecast_clock(&self, cx: &mut Context<Self>) {
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |view, cx| {
-            loop {
-                executor.timer(Duration::from_secs(60)).await;
-                if view.update(cx, |view, cx| {
-                    if !view.busy { view.rebuild_forecast(cx); }
-                }).is_err() { break; }
-            }
-        }).detach();
-    }
-
     fn change_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if self.mode == mode { return; }
         self.mode = mode;
-        self.plots.clear();
-        self.rebuild_forecast(cx);
+        self.rebuild_analysis(cx);
         if !self.fixture && !self.smoke {
             if let Some(path) = settings_path() {
                 if save_mode(&path, mode).is_err() {
@@ -312,72 +229,6 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
     }
     fn refresh(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.request_refresh(cx);
-    }
-    fn apply_suppliers(&mut self, items: Vec<Supplier>) {
-        self.extra_history.retain(|id| items.iter().any(|item| item.meta["id"] == id));
-        for item in &items {
-            self.extra_history.record(&item.meta, &item.provider, self.shell.refresh_minutes);
-        }
-        self.suppliers = items;
-    }
-    fn request_refresh(&mut self, cx: &mut Context<Self>) {
-        if self.smoke || self.fixture { return; }
-        if self.busy { self.refresh_queued = true; return; }
-        if self.runtime.is_none() {
-            self.runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .ok();
-        }
-        let Some(rt) = &self.runtime else {
-            self.issue = Some("无法启动额度查询");
-            cx.notify();
-            return;
-        };
-        self.busy = true;
-        self.next_refresh_at = None;
-        self.issue = None;
-        let extras = self.extras.clone();
-        let interval = self.shell.refresh_minutes;
-        let task = rt.spawn(async move {
-            let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
-            let profile = profile();
-            let approved = profile.as_ref().ok().cloned();
-            Ok::<_, &'static str>(tokio::join!(
-                providers::refresh(&client, profile.as_deref().map_err(|e| *e), interval),
-                approved_sources(extras, approved)
-            ))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await.unwrap_or(Err("额度查询已中止"));
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                if !this.initial_fit_done {
-                    this.initial_fit_done = true;
-                    this.auto_fit_pending = true;
-                }
-                match result {
-                    Ok((snapshot, suppliers)) => {
-                        this.apply_suppliers(suppliers);
-                        this.snapshot = Arc::new(snapshot);
-                        this.plots.clear();
-                        this.rebuild_forecast(cx);
-                    }
-                    Err(e) => this.issue = Some(e),
-                }
-                this.update_tray_tooltip();
-                if this.refresh_queued {
-                    this.refresh_queued = false;
-                    this.request_refresh(cx);
-                } else {
-                    this.next_refresh_at = Some(now().saturating_add(this.shell.refresh_minutes * 60_000));
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
     fn save_shell(&mut self) {
         if self.fixture { return; }
@@ -648,11 +499,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
 
     fn chart(&self, m: &Meter, at: u64, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let span = Span::for_meter(m, previous);
-        let forecast = (self.show_balance_forecast && !previous)
-            .then(|| chart_parity::balance_forecast(&self.snapshot, m, at, self.shell.refresh_minutes))
-            .flatten();
+        let analysis = self.analyzed("codex", m, previous);
+        let forecast = analysis.filter(|a| self.show_balance_forecast && at < a.facts.span.end).and_then(|a| a.green);
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
-        let data = model::balance_chart_in(&self.snapshot, m, span);
+        let data = analysis.map(|a| model::from_history(&a.facts.history, a.facts.span))
+            .unwrap_or(model::BalanceChart {runs:vec![],breaks:vec![]});
         let empty = data.runs.is_empty();
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
         let key = chart_id("balance", m, previous);
@@ -667,12 +518,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .text_size(px(10.)).text_color(dim).child(if previous { "上周暂无记录" } else { "暂无连续有效采样" }))))
     }
 
-    fn balance_plot(
-        &self, series: Vec<Vec<(f32, f32)>>, forecast: Option<chart_parity::BalanceForecast>,
-    ) -> impl IntoElement {
+    fn balance_plot(&self, analysis: &Analysis) -> impl IntoElement {
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
-        let fallback = series.first().and_then(|run| run.first()).filter(|point| point.1 < 1.).map(|_| (0., 1.));
-        chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, fallback, self.shell.balance_backfill, Vec::new(), Vec::new())
+        let chart = model::from_history(&analysis.facts.history, analysis.facts.span);
+        chart_view::balance_plot(Rc::new(chart.runs), chart.breaks, None, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, analysis.facts.backfill, self.shell.balance_backfill, Vec::new(), Vec::new())
     }
     fn plot_with_hover(
         &self, id: String, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
@@ -681,8 +530,8 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         daily_bars: Vec<(f32, f32, f32)>, daily_percentage: bool, daily_labels: Vec<(f32, f32, f32, String)>, projected: Vec<(f32, f32)>, cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let shared = Rc::new(series);
-        let estimated_start = if kind == "balance" && !span.is_some_and(|span| span.previous) {
-            shared.first().and_then(|run| run.first()).and_then(|&first| model::inferred_start(&self.snapshot, meter, first))
+        let estimated_start = if kind == "balance" && !span.is_some_and(|s| s.previous) {
+            self.analyzed("codex", meter, false).and_then(|a| a.facts.backfill)
         } else { None };
         let now_marker = span.filter(|s| !s.previous).map(|s| (s.start, s.duration())).and_then(|(start, period)| {
             let at = now();
@@ -789,33 +638,24 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .child(text)
             ))
     }
-    fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<(&str, &[Value])>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<&str>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
-        let codex = supplier.is_none();
-        let (provider_id, rows) = supplier.unwrap_or_else(|| {
-            ("codex", self.snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default())
-        });
+        let provider_id = supplier.unwrap_or("codex");
         let span = Span::for_meter(meter, previous);
-        let mode = if codex { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
-        let mut days = Vec::new();
-        let mut series = span.map(|span| {
-            let history = history_model::series_in(rows, meter, codex, span);
-            let mut series = rate_model::chart_runs_smoothed(&history.runs, span, at, !codex && self.shell.show_recommended, self.shell.smooth_minutes);
-            if mode != DailyUsageMode::Off {
-                days = rate_model::daily_usage(&history.runs, span,
-                    &chart_parity::day_segments(span.end, span.duration(), at));
-                if mode == DailyUsageMode::Rate { series.include_daily_rates(&days); }
-            }
+        let analysis = self.analyzed(provider_id, meter, previous);
+        let mode = if analysis.is_some_and(|a| a.facts.capabilities.daily) { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
+        let days = analysis.filter(|_| mode != DailyUsageMode::Off)
+            .map(|a| a.facts.daily.as_slice()).unwrap_or_default();
+        let mut series = analysis.map(|a| {
+            let recommendation = a.recommended.filter(|_| self.shell.show_recommended && at < a.facts.span.end);
+            let mut series = rate_model::from_rates(&a.rates, a.facts.span, recommendation);
+            if mode == DailyUsageMode::Rate { series.include_daily_rates(days); }
             series
         });
         let mut projected = Vec::new();
-        if codex && !previous && self.mode != Mode::Off &&
-            meter.reset_at.is_some_and(|reset| at < reset)
-        {
-            if let (Some(series), Some(plot)) = (series.as_mut(), self.plots.iter().find(|plot|
-                Some(plot.id.as_str()) == meter.id.as_deref() && Some(plot.reset_at) == meter.reset_at))
-            {
+        if self.mode != Mode::Off && meter.reset_at.is_some_and(|reset| at < reset) {
+            if let (Some(series), Some(plot)) = (series.as_mut(), analysis.and_then(|a| a.gold.as_ref())) {
                 projected = series.with_projection(plot);
             }
         }
@@ -860,9 +700,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         if self.chart { block = block.child(self.chart(meter, at, true, cx)); }
         if self.shell.rate_chart { block = block.child(self.rate_chart(meter, at, None, true, cx)); }
         if !self.chart && !self.shell.rate_chart {
-            let rows = self.snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let history = history_model::series_in(rows, meter, true, span);
-            let days = rate_model::daily_usage(&history.runs, span, &chart_parity::day_segments(span.end, span.duration(), at));
+            let days = self.analyzed("codex", meter, true).map(|a| a.facts.daily.as_slice()).unwrap_or_default();
             let label = if days.is_empty() { "上周暂无连续有效采样".into() } else {
                 format!("已记录消耗 {:.2}%", days.iter().map(|day| day.used).sum::<f64>())
             };
@@ -970,7 +808,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         cx.notify();
         match action {
             QuickAction::Refresh => { self.request_refresh(cx); return; }
-            QuickAction::Interval(minutes) => self.set_refresh_interval(minutes),
+            QuickAction::Interval(minutes) => { self.set_refresh_interval(minutes); self.rebuild_analysis(cx); }
             QuickAction::Settings => { self.open_settings(window, cx, false); return; }
             QuickAction::Hide => { let _ = windows_shell::hide(window); return; }
             QuickAction::Quit => { cx.quit(); return; }
@@ -982,7 +820,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             QuickAction::DailyUsage(mode) => self.shell.daily_usage_mode = mode,
             QuickAction::LastWeek => {
                 self.shell.show_last_week = !self.shell.show_last_week;
-                self.rebuild_forecast(cx);
+                self.rebuild_analysis(cx);
             }
             QuickAction::RateLog => self.shell.rate_log_scale = !self.shell.rate_log_scale,
             QuickAction::Footer => self.shell.footer_floating = !self.shell.footer_floating,
@@ -993,7 +831,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             QuickAction::RateSize(height) => {
                 self.shell.rate_chart = height.is_some();
                 if let Some(height) = height { self.shell.rate_height = height; }
-                self.rebuild_forecast(cx);
+                self.rebuild_analysis(cx);
             }
             QuickAction::Dates => self.shell.codex_daily = !self.shell.codex_daily,
             QuickAction::Pin => {
@@ -1255,20 +1093,14 @@ impl Render for Deck {
                 }
                 for m in model::meters(data).take(if open { 3 } else { 1 }) {
                     card = card.child(self.meter(&m));
-                    if self.chart && item.meta["display"]["balance"] == true {
-                        if let Some(history) = item.meta["id"]
-                            .as_str()
-                            .and_then(|id| self.extra_history.get(id))
-                        {
-                            let runs = model::balance_history(history, &m);
-                            if !runs.is_empty() {
-                                card = card.child(self.balance_plot(runs, None));
+                    if let Some(id) = item.meta["id"].as_str() {
+                        if self.chart && item.meta["display"]["balance"] == true {
+                            if let Some(a) = self.analyzed(id,&m,false).filter(|a| !a.facts.history.runs.is_empty()) {
+                                card = card.child(self.balance_plot(a));
                             }
                         }
-                    }
-                    if self.shell.rate_chart && item.meta["display"]["rate"] == true {
-                        if let Some(history) = item.meta["id"].as_str().and_then(|id| self.extra_history.get(id)) {
-                            card = card.child(self.rate_chart(&m, now(), Some((id, history)), false, cx));
+                        if self.shell.rate_chart && item.meta["display"]["rate"] == true {
+                            card = card.child(self.rate_chart(&m, now(), Some(id), false, cx));
                         }
                     }
                 }
@@ -1654,12 +1486,15 @@ pub fn run() {
                     };
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);
+                    let snapshot = Arc::new(model::startup_snapshot(smoke || fixture, now()));
                     let mut view = Deck {
                         focus,
-                        snapshot: Arc::new(model::startup_snapshot(smoke || fixture, now())),
+                        dataset: Arc::new(Dataset::codex(&snapshot)),
+                        snapshot,
                         mode,
-                        forecast_revision: 0,
-                        plots: Vec::new(),
+                        analysis_revision: 0,
+                        supplier_revision: 0,
+                        analysis: HashMap::new(),
                         runtime: None,
                         shell: shell.clone(),
                         tray: None,
@@ -1697,8 +1532,8 @@ pub fn run() {
                         view.request_refresh(cx);
                     }
                     view.start_shell(window, cx);
-                    if fixture { view.rebuild_forecast(cx); }
-                    if !smoke { view.start_forecast_clock(cx); }
+                    if fixture || smoke { view.rebuild_analysis(cx); }
+                    if !smoke { view.start_analysis_clock(cx); }
                     view
                 })
             },
