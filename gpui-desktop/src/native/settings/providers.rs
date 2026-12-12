@@ -2,18 +2,17 @@
 use super::*;
 use quota_deck_core::{
     credentials,
-    extra_service::{AuthHeader, SupplierDraft},
+    extra_service::{AuthHeader, SlotDraft, SupplierDraft},
 };
 
 pub(in crate::native) struct ProviderForm {
     name: Entity<InputState>,
     url: Entity<InputState>,
-    used: Entity<InputState>,
-    limit: Entity<InputState>,
-    reset: Entity<InputState>,
-    hours: Entity<InputState>,
+    slots: [WindowFields; 3],
     header: AuthHeader,
-    chart: bool,
+    pub(super) editing: bool,
+    pub(super) deleting: bool,
+    fixtures: std::collections::HashMap<String, SupplierDraft>,
     glm_key: Entity<InputState>,
     glm_status: String,
     glm_env: bool,
@@ -40,12 +39,27 @@ impl ProviderForm {
         Self {
             name: field(window, cx, "例如 My Provider"),
             url: field(window, cx, "https://api.example.com/quota"),
-            used: field(window, cx, "data.used_percent 或 data.used"),
-            limit: field(window, cx, "百分比留空，计数填 data.total"),
-            reset: field(window, cx, "data.reset_at"),
-            hours: field(window, cx, "5 或 168"),
+            slots: std::array::from_fn(|i| WindowFields::new(i == 0, window, cx)),
             header: AuthHeader::Bearer,
-            chart: false,
+            editing: false,
+            deleting: false,
+            fixtures: if fixture {
+                std::collections::HashMap::from([(
+                    "fixture".into(),
+                    SupplierDraft {
+                        name: "合成供应商".into(),
+                        url: "https://fixture.invalid/quota".into(),
+                        header: AuthHeader::ApiKey,
+                        primary: SlotDraft {
+                            used: "data.used_percent".into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )])
+            } else {
+                Default::default()
+            },
             glm_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
@@ -55,68 +69,273 @@ impl ProviderForm {
             glm_env,
         }
     }
+
+    pub(super) fn reset_editor(&mut self, window: &mut Window, cx: &mut App) {
+        self.editing = false;
+        self.deleting = false;
+        self.load(Default::default(), window, cx);
+    }
+    pub(super) fn fixture_header(&self, id: &str) -> &'static str {
+        match self.fixtures.get(id).map(|d| d.header) {
+            Some(AuthHeader::Bearer) => "Authorization (Bearer)",
+            Some(AuthHeader::Authorization) => "Authorization",
+            _ => "X-API-Key",
+        }
+    }
+    fn load(&mut self, draft: SupplierDraft, window: &mut Window, cx: &mut App) {
+        self.name
+            .update(cx, |s, cx| s.set_value(draft.name, window, cx));
+        self.url
+            .update(cx, |s, cx| s.set_value(draft.url, window, cx));
+        self.header = draft.header;
+        for (fields, slot) in
+            self.slots
+                .iter_mut()
+                .zip([Some(draft.primary), draft.weekly, draft.monthly])
+        {
+            fields.enabled = slot.is_some();
+            let slot = slot.unwrap_or_default();
+            for (input, value) in [
+                (&fields.used, slot.used),
+                (&fields.limit, slot.limit),
+                (&fields.reset, slot.reset),
+                (&fields.hours, slot.hours),
+            ] {
+                input.update(cx, |s, cx| s.set_value(value, window, cx));
+            }
+        }
+    }
     fn draft(&self, cx: &App) -> SupplierDraft {
-        let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let [primary, weekly, monthly] = &self.slots;
         SupplierDraft {
-            name: value(&self.name),
-            url: value(&self.url),
-            used: value(&self.used),
-            limit: value(&self.limit),
+            name: self.name.read(cx).value().to_string(),
+            url: self.url.read(cx).value().to_string(),
             header: self.header,
-            reset: if self.chart {
-                value(&self.reset)
-            } else {
-                String::new()
-            },
-            hours: if self.chart {
-                value(&self.hours)
-            } else {
-                String::new()
-            },
+            primary: primary.draft(cx),
+            weekly: weekly.enabled.then(|| weekly.draft(cx)),
+            monthly: monthly.enabled.then(|| monthly.draft(cx)),
         }
     }
 }
 
+struct WindowFields {
+    enabled: bool,
+    used: Entity<InputState>,
+    limit: Entity<InputState>,
+    reset: Entity<InputState>,
+    hours: Entity<InputState>,
+}
+impl WindowFields {
+    fn new(enabled: bool, window: &mut Window, cx: &mut App) -> Self {
+        Self {
+            enabled,
+            used: field(window, cx, "data.used_percent 或 data.used"),
+            limit: field(window, cx, "百分比留空，计数填 data.total"),
+            reset: field(window, cx, "data.reset_at"),
+            hours: field(window, cx, "例如 5、168 或 720"),
+        }
+    }
+    fn draft(&self, cx: &App) -> SlotDraft {
+        let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        SlotDraft {
+            used: value(&self.used),
+            limit: value(&self.limit),
+            reset: value(&self.reset),
+            hours: value(&self.hours),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Manage {
+    Edit,
+    Delete,
+    Confirm,
+    Cancel,
+}
+
 impl SettingsPanel {
-    fn add_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn active_source(&self) -> Option<(&str, &str)> {
+        let id = self.selected.as_deref()?;
+        let row = self.sources.iter().find(|s| s["id"] == id)?;
+        Some((id, row["revision"].as_str()?))
+    }
+    fn manage(&mut self, action: Manage, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending {
             return;
         }
-        let draft = self.form.draft(cx);
-        if self.form.chart && (draft.hours.trim().is_empty() || draft.reset.trim().is_empty()) {
-            self.status = "请填写周期和重置时间字段，或关闭周期图表".into();
-            cx.notify();
+        let Some((id, revision)) = self.active_source() else {
+            return;
+        };
+        let (id, revision) = (id.to_owned(), revision.to_owned());
+        self.review = None;
+        self.status.clear();
+        self.key.update(cx, |s, cx| s.set_value("", window, cx));
+        match action {
+            Manage::Cancel => self.select_supplier(id, window, cx),
+            Manage::Edit => {
+                let result = if self.fixture {
+                    self.form
+                        .fixtures
+                        .get(&id)
+                        .cloned()
+                        .ok_or("此演示来源没有可编辑的配置，请先添加供应商")
+                } else {
+                    profile().and_then(|path| self.extras.source_draft(&path, &id, &revision))
+                };
+                match result {
+                    Ok(draft) => {
+                        self.form.load(draft, window, cx);
+                        self.form.editing = true;
+                    }
+                    Err(error) => self.status = error.into(),
+                }
+            }
+            Manage::Delete => self.form.deleting = true,
+            Manage::Confirm if self.form.deleting => {
+                self.form.deleting = false;
+                let result = if self.fixture {
+                    self.form.fixtures.remove(&id);
+                    Ok(())
+                } else {
+                    profile().and_then(|path| self.extras.delete_source(&path, &id, &revision))
+                };
+                match result {
+                    Ok(()) => {
+                        self.sources.retain(|s| s["id"] != id);
+                        self.selected = None;
+                        self.form.reset_editor(window, cx);
+                        self.status = "已删除供应商并撤销本机授权".into();
+                        self.refresh_after_edit(&id, cx);
+                    }
+                    Err(error) => self.status = error.into(),
+                }
+            }
+            Manage::Confirm => return,
+        }
+        cx.notify();
+    }
+    fn refresh_after_edit(&self, id: &str, cx: &mut Context<Self>) {
+        if !self.fixture {
+            if let Some(deck) = self.deck.upgrade() {
+                deck.update(cx, |deck, cx| deck.invalidate_supplier(id, cx));
+            }
+        }
+    }
+
+    pub(super) fn manage_supplier(&self, line: Rgba, muted: Rgba, cx: &mut Context<Self>) -> Div {
+        let actions = if self.form.deleting {
+            [
+                ("cancel-delete", "取消", Manage::Cancel),
+                ("confirm-delete", "确认删除并忘记 Key", Manage::Confirm),
+            ]
+        } else {
+            [
+                ("edit-source", "编辑配置", Manage::Edit),
+                ("delete-source", "删除供应商", Manage::Delete),
+            ]
+        };
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s["id"].as_str() == self.selected.as_deref());
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(self.form.deleting, |el| {
+                el.child(div().text_color(muted).text_size(px(13.)).child(format!(
+                    "删除「{}」及其本机授权？此操作无法撤销。{}",
+                    source.and_then(|s| s["name"].as_str()).unwrap_or_default(),
+                    source.and_then(|s| s["url"].as_str()).unwrap_or_default()
+                )))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(actions.into_iter().map(|(id, label, action)| {
+                        div()
+                            .id(id)
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(line)
+                            .child(label)
+                            .on_click(cx.listener(move |panel, _, window, cx| {
+                                panel.manage(action, window, cx)
+                            }))
+                    })),
+            )
+    }
+
+    fn save_draft(&mut self, draft: SupplierDraft) -> Result<Value, &'static str> {
+        let active = self
+            .active_source()
+            .map(|(id, rev)| (id.to_owned(), rev.to_owned()));
+        if self.fixture {
+            let mut meta = draft.preview()?;
+            if let Some((id, _)) = active {
+                if let Some(old) = self.form.fixtures.get(&id) {
+                    if old.url.trim() == draft.url.trim() && old.header == draft.header {
+                        meta["saved"] = self
+                            .sources
+                            .iter()
+                            .any(|s| s["id"] == id && s["saved"] == true)
+                            .into();
+                    }
+                }
+                meta["id"] = id.into();
+            }
+            self.form
+                .fixtures
+                .insert(meta["id"].as_str().unwrap().to_owned(), draft);
+            return Ok(meta);
+        }
+        let path = profile()?;
+        if let Some((id, revision)) = active {
+            self.extras.edit_source(&path, &id, &revision, &draft)?;
+            return self
+                .extras
+                .list(&path)?
+                .into_iter()
+                .find(|s| s["id"] == id)
+                .ok_or("已保存，请重新打开设置查看最新配置");
+        }
+        self.extras.add_source(&path, &draft)
+    }
+    fn add_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending || self.selected.is_some() != self.form.editing {
             return;
         }
-        let added = if self.fixture {
-            draft.preview()
-        } else {
-            profile().and_then(|path| self.extras.add_source(&path, &draft))
-        };
-        match added {
+        let draft = self.form.draft(cx);
+        match self.save_draft(draft) {
             Ok(meta) => {
                 let id = meta["id"].as_str().unwrap().to_owned();
-                self.sources.push(meta);
-                self.select_supplier(id, window, cx);
-                for input in [
-                    &self.form.name,
-                    &self.form.url,
-                    &self.form.used,
-                    &self.form.limit,
-                    &self.form.reset,
-                    &self.form.hours,
-                ] {
-                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                let saved = meta["saved"] == true;
+                if let Some(source) = self.sources.iter_mut().find(|s| s["id"] == id) {
+                    *source = meta;
+                    self.refresh_after_edit(&id, cx);
+                } else {
+                    self.sources.push(meta);
                 }
-                self.form.chart = false;
-                self.form.header = AuthHeader::Bearer;
-                self.status = "已添加配置，尚未授权。请点击「核对目标」。".into();
+                self.select_supplier(id, window, cx);
+                self.status = if saved {
+                    "配置已更新，原授权仍有效"
+                } else {
+                    "配置已保存，尚未授权。请点击「核对目标」。"
+                }
+                .into();
             }
             Err(error) => self.status = error.into(),
         }
         cx.notify();
     }
-
     pub(super) fn new_supplier_form(
         &self,
         line: Rgba,
@@ -142,7 +361,11 @@ impl SettingsPanel {
                 div()
                     .text_size(px(12.))
                     .text_color(muted)
-                    .child("添加额度查询接口 · HTTPS GET"),
+                    .child(if self.form.editing {
+                        "编辑额度查询接口 · 更换地址或认证方式会清除原授权"
+                    } else {
+                        "添加额度查询接口 · HTTPS GET"
+                    }),
             )
             .child(labeled("供应商名称", &self.form.name))
             .child(labeled("额度接口地址（请勿填写密钥）", &self.form.url))
@@ -179,26 +402,57 @@ impl SettingsPanel {
                     }),
                 ),
             )
-            .child(labeled("已用字段路径", &self.form.used))
-            .child(labeled("总量字段路径（可选）", &self.form.limit))
-            .child(
+            .child(div().text_size(px(12.)).text_color(muted).child(
+                "百分比为 0–100 时总量留空。填写周期需提供重置时间，最多 168 小时的周期可绘图。",
+            ))
+            .children(self.form.slots.iter().enumerate().map(|(i, fields)| {
+                let (id, label) = [
+                    ("primary", "主额度"),
+                    ("weekly", "周额度"),
+                    ("monthly", "月额度"),
+                ][i];
                 div()
-                    .text_size(px(12.))
-                    .text_color(muted)
-                    .child("填写响应中的字段名。已用值为 0–100 的百分比时，总量留空。"),
-            )
-            .child(
-                Checkbox::new("custom-chart")
-                    .label("显示周期余额与消耗图")
-                    .checked(self.form.chart)
-                    .on_click(cx.listener(|panel, checked, _, cx| {
-                        panel.form.chart = *checked;
-                        cx.notify();
-                    })),
-            )
-            .when(self.form.chart, |el| {
-                el.child(labeled("重置时间字段（Unix 秒或毫秒）", &self.form.reset))
-                    .child(labeled("周期小时数（1–168）", &self.form.hours))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .when(i == 0, |el| el.child(label))
+                    .when(i != 0, |el| {
+                        el.child(
+                            Checkbox::new(id)
+                                .label(label)
+                                .checked(fields.enabled)
+                                .on_click(cx.listener(move |panel, checked, _, cx| {
+                                    panel.form.slots[i].enabled = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(fields.enabled, |el| {
+                        el.child(labeled("已用字段路径", &fields.used))
+                            .child(labeled("总量字段路径（可选）", &fields.limit))
+                            .child(labeled(
+                                "重置时间字段（可选，Unix 秒或毫秒）",
+                                &fields.reset,
+                            ))
+                            .child(labeled("固定周期小时数（可选，1–8784）", &fields.hours))
+                    })
+            }))
+            .when(self.form.editing, |el| {
+                el.child(
+                    div().flex().child(
+                        div()
+                            .id("cancel-edit")
+                            .role(Role::Button)
+                            .aria_label("取消编辑")
+                            .cursor_pointer()
+                            .text_color(muted)
+                            .child("取消编辑")
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.manage(Manage::Cancel, window, cx)
+                            })),
+                    ),
+                )
             })
             .child(
                 div().flex().child(
@@ -212,7 +466,11 @@ impl SettingsPanel {
                         .rounded(px(7.))
                         .bg(accent.opacity(0.14))
                         .text_color(accent)
-                        .child("保存配置，下一步核对目标")
+                        .child(if self.form.editing {
+                            "保存修改"
+                        } else {
+                            "保存配置，下一步核对目标"
+                        })
                         .on_click(cx.listener(|panel, _, window, cx| panel.add_source(window, cx))),
                 ),
             )
