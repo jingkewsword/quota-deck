@@ -330,3 +330,20 @@ test('widget and tray select the same week range without refreshing or replacing
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
 })
+
+test('generated green forecast updates independently of the gold band',()=>{
+  const renderer=read('dist/renderer.js')
+  const start=renderer.indexOf('section.updateForecast = now =>')
+  const end=renderer.indexOf('section.updateForecast(renderTime)', start)
+  assert.ok(start>=0 && end>start)
+  const attrs={}
+  const path={setAttribute:(k,v)=>attrs[k]=v,getAttribute:k=>attrs[k],removeAttribute:()=>{},dataset:{}}
+  const section={}
+  vm.runInNewContext(renderer.slice(start,end),{section,diamond:{},forecast:path,guideHit:path,
+    series:{start:0,end:5*HOUR,coupon:true,projection:{start:HOUR,end:5*HOUR,remaining:10,depleted:false}},
+    px:t=>t,py:v=>v,latestBalance:[HOUR,30],format:{formatNumber:String},basis:'',
+    prefs:()=>({tuning:{gapFactor:1.5}}),state:{intervalMinutes:5}})
+  section.updateForecast(HOUR)
+  assert.match(path.dataset.tooltip,/券到期时剩余 10%/)
+  assert.equal(attrs.d,'M'+HOUR+' 30 L'+5*HOUR+' 10')
+})
