@@ -4,6 +4,7 @@ use quota_app::{Analysis, Dataset, Options, refresh::Supplier, supplier::Supplie
 use crate::{
     chart_parity,
     chart_view,
+    credit_view::{CreditView, Zoom},
     forecast::{self, Mode, ModeLabel},
     history_model::Span,
     interaction_model::WindowGesture,
@@ -64,6 +65,15 @@ struct ChartHover {
     left: i32,
 }
 
+fn credit_balance_label(f: chart_parity::BalanceForecast, span: Span) -> String {
+    if f.depleted {
+        chart_parity::balance_forecast_label(f, span.start, span.end).unwrap_or_default()
+    } else {
+        let prefix = if f.preliminary { "初估" } else { "预计" };
+        format!("{prefix}券到期时剩 {:.1}%", f.to.1 * 100.)
+    }
+}
+
 fn chart_id(kind: &str, meter: &Meter, previous: bool) -> String {
     format!("{kind}-plot-{}-{}", meter.id.as_deref().unwrap_or("window"),
         if previous { "previous" } else { "current" })
@@ -98,6 +108,8 @@ struct Deck {
     reorder_container: Rc<Cell<Option<Bounds<Pixels>>>>,
     reorder_landing: Option<(String, f32)>,
     chart_hover: Option<ChartHover>,
+    zoom: Zoom,
+    rate_axes: RefCell<HashMap<String, (u64, f64)>>,
     next_refresh_at: Option<u64>,
     auto_fit_pending: bool,
     initial_fit_done: bool,
@@ -421,14 +433,39 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .child(self.meter_bar(m))
     }
 
-    fn meter_calendar(&self, m: &Meter, days: Vec<chart_parity::DaySegment>, at: u64, expiries: &Value) -> Div {
+    fn credit_heading(&self, meter: &Meter, cx: &mut Context<Self>) -> Div {
+        let mut switches = div().flex().gap(px(2.)).rounded(px(6.)).bg(self.track().opacity(0.45))
+            .p(px(2.)).text_size(px(11.));
+        for (zoom, id, label, help) in [
+            (Zoom::Week, "week", "整周", "本周期开始到自然重置"),
+            (Zoom::UntilExpiry, "expiry", "券前", "本周期开始到最近一张重置券到期"),
+        ] {
+            let selected = self.zoom == zoom;
+            let hover = self.track();
+            switches = switches.child(div().id(id).px(px(6.)).py(px(1.)).rounded(px(4.))
+                .cursor_pointer().role(Role::Button).aria_label(help)
+                .text_color(if selected { self.ink() } else { self.muted() })
+                .when(selected, |el| el.bg(self.track()))
+                .hover(move |s| s.bg(hover))
+                .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |deck, _, _, cx| {
+                    deck.zoom = zoom;
+                    deck.chart_hover = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                })).child(label));
+        }
+        div().flex().items_center().justify_between()
+            .child(meter.label.clone()).child(switches)
+            .child(div().text_color(self.codex_tone(meter)).child(format!("{:.0}%", 100. - meter.remaining)))
+    }
+
+    fn meter_calendar(&self, m: &Meter, days: Vec<chart_parity::DaySegment>, at: u64, expiries: &Value, focus: Option<CreditView>) -> Div {
         let ink = if self.light { rgb(0x142030) } else { rgb(0xe4e9f0) };
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
-        let elapsed = match (m.reset_at, m.period_ms) {
-            (Some(end), Some(period)) if period > 0 =>
-                ((at.saturating_sub(end.saturating_sub(period))) as f64 / period as f64).clamp(0., 1.) as f32,
-            _ => 0.,
-        };
+        let axis = focus.map(|v| v.visible).or_else(|| Span::for_meter(m, false));
+        let elapsed = axis.map_or(0., |s| s.x(at.clamp(s.start, s.end)));
         let expected_tint = if self.light { rgba(0x151d2c75) } else { rgba(0xffffff6e) };
         let mut bar = div().relative().h(px(7.)).rounded(px(4.)).overflow_hidden().bg(self.track())
             .child(div().absolute().left(px(0.)).top(px(0.)).h_full()
@@ -441,7 +478,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .w(px(1.)).h_full().bg(self.panel()));
             }
         }
-        if m.reset_at.zip(m.period_ms).is_some_and(|(end, period)| period > 0 && at >= end.saturating_sub(period) && at <= end) {
+        if axis.is_some_and(|s| (s.start..=s.end).contains(&at)) {
             bar = bar.child(div().absolute().left(relative(elapsed)).ml(px(-2.))
                 .top(px(0.)).w(px(4.)).h_full().bg(rgba(0x15191fdd))
                 .child(div().ml(px(1.)).w(px(2.)).h_full().bg(rgb(0xf5f6f7))));
@@ -474,7 +511,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         }).w_full().h(px(14.));
         let mut bar_row = div().relative().w_full().h(px(11.))
             .child(bar.absolute().left(px(0.)).top(px(2.)).w_full());
-        if let (Some(end), Some(period)) = (m.reset_at, m.period_ms) {
+        if let Some(view) = focus {
+            bar_row = bar_row.child(div().absolute().right(px(-5.)).top(px(0.))
+                .child(Icon::default().data(CREDIT_MARKER_ICON).size(px(11.))));
+        } else if let (Some(end), Some(period)) = (m.reset_at, m.period_ms) {
             if let Some(start) = end.checked_sub(period) {
                 for (index, (position, time)) in status_model::credit_markers(expiries, at, start, end).into_iter().enumerate() {
                     let label = format!("本周期内有重置券可用：{} 到期", chart_parity::local_reset_label(time).unwrap_or_default());
@@ -490,28 +530,45 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         if has_days { timeline = timeline.child(labels); }
         if let Some(end) = m.reset_at {
             let countdown = status_model::reset_countdown(end, at);
-            let label = chart_parity::local_reset_label(end).unwrap_or_default();
+            let label = match focus {
+                Some(view) => format!("券到期 {}", chart_parity::local_reset_label(view.visible.end).unwrap_or_default()),
+                None => chart_parity::local_reset_label(end).unwrap_or_default(),
+            };
             timeline = timeline.child(div().flex().justify_between().text_size(px(10.))
                 .text_color(dim).child(countdown).child(label));
         }
         timeline
     }
 
-    fn chart(&self, m: &Meter, at: u64, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let span = Span::for_meter(m, previous);
+    fn chart(&self, m: &Meter, at: u64, previous: bool, focus: Option<CreditView>, cx: &mut Context<Self>) -> impl IntoElement {
+        let span = focus.map(|v| v.visible).or_else(|| Span::for_meter(m, previous));
         let analysis = self.analyzed("codex", m, previous);
-        let forecast = analysis.filter(|a| self.show_balance_forecast && at < a.facts.span.end).and_then(|a| a.green);
+        let forecast = analysis.filter(|a| self.show_balance_forecast && at < a.facts.span.end).and_then(|a| a.green)
+            .and_then(|f| match focus { Some(v) => v.balance(f), None => Some(f) });
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
-        let data = analysis.map(|a| model::from_history(&a.facts.history, a.facts.span))
+        let mut data = analysis.map(|a| model::from_history(&a.facts.history, a.facts.span))
             .unwrap_or(model::BalanceChart {runs:vec![],breaks:vec![]});
-        let empty = data.runs.is_empty();
+        if let Some(v) = focus {
+            v.runs(&mut data.runs);
+            data.breaks.retain_mut(|gap| {
+                if matches!(gap.kind, crate::history_model::BreakKind::Reset) && gap.to.0 > v.week.x(v.visible.end) { return false; }
+                let Some((a, b)) = v.segment(gap.from, gap.to) else { return false; };
+                gap.from = a;
+                gap.to = b;
+                true
+            });
+        }
+        let empty = data.runs.is_empty() && forecast.is_none();
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
         let key = chart_id("balance", m, previous);
-        let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| "0–100%".into());
+        let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| match (focus, forecast) {
+            (Some(_), Some(f)) => credit_balance_label(f, span.unwrap()),
+            _ => "0–100%".into(),
+        });
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child("余额").child(caption))
-            .child(div().relative().child(self.plot_with_hover(key, "balance", m, span, data.runs, data.breaks, forecast,
+            .child(div().relative().child(self.plot_with_hover(key, "balance", m, span, focus, data.runs, data.breaks, forecast,
                 self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels(),
                 false, vec![], false, vec![], Vec::new(), None, cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
@@ -521,10 +578,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
     fn balance_plot(&self, analysis: &Analysis) -> impl IntoElement {
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
         let chart = model::from_history(&analysis.facts.history, analysis.facts.span);
-        chart_view::balance_plot(Rc::new(chart.runs), chart.breaks, None, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, analysis.facts.backfill, self.shell.balance_backfill, Vec::new(), Vec::new(), 0.)
+        chart_view::balance_plot(Rc::new(chart.runs), chart.breaks, None, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, analysis.facts.backfill, self.shell.balance_backfill, Vec::new(), Vec::new(), 0., None)
     }
     fn plot_with_hover(
-        &self, id: String, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
+        &self, id: String, kind: &'static str, meter: &Meter, span: Option<Span>, focus: Option<CreditView>, series: Vec<Vec<(f32, f32)>>,
         breaks: Vec<model::PlotBreak>, forecast: Option<chart_parity::BalanceForecast>,
         tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32, logarithmic: bool,
         daily_bars: Vec<(f32, f32, f32)>, daily_percentage: bool, daily_labels: Vec<(f32, f32, f32, String)>, projected: Vec<(f32, f32)>,
@@ -533,6 +590,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let shared = Rc::new(series);
         let estimated_start = if kind == "balance" && !span.is_some_and(|s| s.previous) {
             self.analyzed("codex", meter, false).and_then(|a| a.facts.backfill)
+                .and_then(|p| match focus {
+                    Some(v) => Some(v.point(p)),
+                    None => Some(p),
+                })
         } else { None };
         let now_marker = span.filter(|s| !s.previous).map(|s| (s.start, s.duration())).and_then(|(start, period)| {
             let at = now();
@@ -557,6 +618,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             };
             format!("{duration} 用 {:.1}% · 均 {:.2}%/h", b.remaining, b.mean_per_hour)
         });
+        let mean = budget.filter(|_| focus.is_some()).map(|b| (b.mean_per_hour / value_scale) as f32);
         let tooltip_projection = projected.clone();
         let tooltip_bars = daily_bars.clone();
         let tip = self.chart_hover.as_ref().filter(|hover| hover.id == id)
@@ -595,7 +657,8 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                             let span = span?;
                             let time = span.start + (f64::from(x.clamp(f.from.0, f.to.0)) * span.duration() as f64).round() as u64;
                             let stamp = chart_parity::local_reset_label(time)?;
-                            let result = chart_parity::balance_forecast_label(f, span.start, span.end)?;
+                            let result = if focus.is_some() { credit_balance_label(f, span) }
+                                else { chart_parity::balance_forecast_label(f, span.start, span.end)? };
                             let minutes = f.lookback_ms / 60_000;
                             let basis = if minutes % 60 == 0 { format!("{}h", minutes / 60) }
                                 else { format!("{}h{:02}m", minutes / 60, minutes % 60) };
@@ -634,7 +697,15 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                         .or(daily_tip)
                         .or_else(|| measured.clone())
                         .or_else(|| projected_tip.map(|(_, tip)| tip))
-                        .unwrap_or_else(|| "该位置没有连续采样".into());
+                        .unwrap_or_else(|| {
+                            if let Some(v) = focus {
+                                let t = v.visible.start + (f64::from(x) * v.visible.duration() as f64).round() as u64;
+                                if t > now() {
+                                    return format!("距券到期 {} 分钟", (v.visible.end - t).div_ceil(60_000));
+                                }
+                            }
+                            "该位置没有连续采样".into()
+                        });
                     let tip_width = if tooltip.contains('\n') { 206. } else { 178. };
                     // Keep the short gold interval visible while reading its total.
                     let mut anchor = at_x - tip_width / 2.;
@@ -658,7 +729,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 }
             }))
             .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
-                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), Self::history_boundaries(span, now()), projected, opacity))
+                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), Self::history_boundaries(span, now()), projected, opacity, mean))
             .when_some(tip, |el, (left, text)| el.child(
                 div().absolute().top(px(if text.contains('\n') { -15. } else { 1. })).left(px(left as f32)).rounded(px(5.))
                     .px(px(5.)).py(px(2.)).text_size(px(10.))
@@ -667,13 +738,13 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .child(text)
             ))
     }
-    fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<&str>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<&str>, previous: bool, focus: Option<CreditView>, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
         let provider_id = supplier.unwrap_or("codex");
-        let span = Span::for_meter(meter, previous);
+        let span = focus.map(|v| v.visible).or_else(|| Span::for_meter(meter, previous));
         let analysis = self.analyzed(provider_id, meter, previous);
-        let mode = if analysis.is_some_and(|a| a.facts.capabilities.daily) { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
+        let mode = if focus.is_none() && analysis.is_some_and(|a| a.facts.capabilities.daily) { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
         let days = analysis.filter(|_| mode != DailyUsageMode::Off)
             .map(|a| a.facts.daily.as_slice()).unwrap_or_default();
         let mut series = analysis.map(|a| {
@@ -684,11 +755,27 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         });
         let gold_plot = analysis.and_then(|a| a.gold.as_ref()).filter(|p|
             self.mode != Mode::Off && at < p.credit_target.unwrap_or(p.reset_at));
-        let projected = match (series.as_mut(), gold_plot) {
+        let mut projected = match (series.as_mut(), gold_plot) {
             (Some(series), Some(plot)) => series.with_projection(plot),
             _ => Vec::new(),
         };
-        let budget = gold_plot.and_then(|p| p.budget);
+        if let (Some(v), Some(s)) = (focus, series.as_mut()) {
+            v.runs(&mut s.runs);
+            v.guide(&mut projected);
+        }
+        let budget = gold_plot.filter(|p| focus.is_none_or(|v| p.credit_target == Some(v.visible.end)))
+            .and_then(|p| p.budget);
+        let latest = analysis.and_then(|a| a.rates.last()?.last()).filter(|(t, _)| {
+            at >= *t && at - *t <= self.shell.refresh_minutes * 90_000 && span.is_some_and(|s| *t >= s.start)
+        });
+        let key = format!("{provider_id}:{}", chart_id("rate", meter, previous));
+        if let (Some(series), Some(axis)) = (series.as_mut(), span) {
+            let mut axes = self.rate_axes.borrow_mut();
+            let entry = axes.entry(key.clone()).or_insert((axis.end, 0.));
+            let prior = (entry.0 == axis.end).then_some(entry.1);
+            series.stabilize(&mut projected, prior, focus.is_some());
+            *entry = (axis.end, series.max_per_hour);
+        }
         let maximum = series.as_ref().map_or(1., |s| s.max_per_hour);
         let percent = mode == DailyUsageMode::Percent;
         let ceiling = if percent { days.iter().fold(100.0_f64, |max, day| max.max(day.used.ceil())) } else { maximum };
@@ -706,11 +793,16 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         };
         let empty = runs.is_empty() && projected.is_empty() && guide.is_none();
         let gold = if self.light { rgba(0x976219e0) } else { rgba(0xe5bd72dc) };
-        let key = format!("{provider_id}:{}", chart_id("rate", meter, previous));
         let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
-                .child({
+                .when_some(focus, |el, _| {
+                    let live = latest.map_or_else(|| "实测 —".into(), |(_, rate)| format!("实测 {rate:.1}"));
+                    el.child(div().flex().gap(px(6.)).child(div().text_color(blue).child(live))
+                        .when_some(budget, |el, b| el.child(div().text_color(gold)
+                            .child(format!("目标均速 {:.1}", b.mean_per_hour)))))
+                })
+                .when(focus.is_none(), |el| el.child({
                     let label = if percent { "日累计（%）" } else { "消耗" };
                     let credit = gold_plot.is_some_and(|p| p.credit_target.is_some());
                     match budget {
@@ -720,9 +812,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                         }
                         _ => label.to_string(),
                     }
-                })
+                }))
                 .child(caption))
-            .child(div().relative().child(self.plot_with_hover(key, "rate", meter, span, runs, Vec::new(), guide,
+            .child(div().relative().child(self.plot_with_hover(key, "rate", meter, span, focus, runs, Vec::new(), guide,
                 blue, dim.alpha(0.35), gold, maximum, "% / h", self.shell.rate_height.pixels(),
                 self.shell.rate_log_scale, bars, percent, labels, projected, budget, cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
@@ -737,8 +829,8 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let Some(span) = span else {
             return block.child(div().text_size(px(10.)).text_color(dim).child("缺少当前窗口时间，无法定位上周"));
         };
-        if self.chart { block = block.child(self.chart(meter, at, true, cx)); }
-        if self.shell.rate_chart { block = block.child(self.rate_chart(meter, at, None, true, cx)); }
+        if self.chart { block = block.child(self.chart(meter, at, true, None, cx)); }
+        if self.shell.rate_chart { block = block.child(self.rate_chart(meter, at, None, true, None, cx)); }
         if !self.chart && !self.shell.rate_chart {
             let days = self.analyzed("codex", meter, true).map(|a| a.facts.daily.as_slice()).unwrap_or_default();
             let label = if days.is_empty() { "上周暂无连续有效采样".into() } else {
@@ -1058,21 +1150,27 @@ impl Render for Deck {
                     cd = cd.child(self.previous_window(&m, at, cx));
                     continue;
                 }
+                let credit = Span::for_meter(&m, false)
+                    .and_then(|s| CreditView::available(s, &codex["data"], at))
+                    .filter(|_| self.chart || self.shell.rate_chart);
+                let focus = credit.and_then(|v| v.focus(self.zoom));
                 let days = match (m.reset_at, m.period_ms) {
+                    _ if focus.is_some() => focus.unwrap().ticks(at),
                     (Some(end), Some(period)) if period == 5 * 3_600_000 =>
                         chart_parity::hour_segments(end, period, at),
                     (Some(end), Some(period)) if self.shell.codex_daily && period == 7 * 24 * 3_600_000 =>
                         chart_parity::day_segments(end, period, at),
                     _ => Vec::new(),
                 };
-                cd = cd.child(self.meter_heading(&m, !days.is_empty()));
+                cd = cd.child(if credit.is_some() { self.credit_heading(&m, cx) }
+                    else { self.meter_heading(&m, !days.is_empty()) });
                 if self.chart {
-                    cd = cd.child(self.chart(&m, at, false, cx));
+                    cd = cd.child(self.chart(&m, at, false, focus, cx));
                 }
                 if self.shell.rate_chart {
-                    cd = cd.child(self.rate_chart(&m, at, None, false, cx));
+                    cd = cd.child(self.rate_chart(&m, at, None, false, focus, cx));
                 }
-                cd = cd.child(self.meter_calendar(&m, days, at, &codex["data"]["creditExpiries"]));
+                cd = cd.child(self.meter_calendar(&m, days, at, &codex["data"]["creditExpiries"], focus));
             }
             if let Some(n) = codex["data"]["credits"].as_f64() {
                 let label = if n > 0. {
@@ -1145,7 +1243,7 @@ impl Render for Deck {
                             }
                         }
                         if self.shell.rate_chart && item.meta["display"]["rate"] == true {
-                            card = card.child(self.rate_chart(&m, now(), Some(id), false, cx));
+                            card = card.child(self.rate_chart(&m, now(), Some(id), false, None, cx));
                         }
                     }
                 }
@@ -1561,6 +1659,8 @@ pub fn run() {
                         reorder_container: Rc::new(Cell::new(None)),
                         reorder_landing: None,
                         chart_hover: None,
+                        zoom: Zoom::Week,
+                        rate_axes: RefCell::default(),
                         next_refresh_at: None,
                         auto_fit_pending: smoke || fixture,
                         initial_fit_done: smoke || fixture,

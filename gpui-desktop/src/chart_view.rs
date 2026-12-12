@@ -22,6 +22,7 @@ pub fn balance_plot(
     history_boundaries: Vec<f32>,
     projected: Vec<(f32, f32)>,
     budget_opacity: f32,
+    target_mean: Option<f32>,
 ) -> impl IntoElement {
     let area = tone.alpha(0.17);
     canvas(
@@ -170,6 +171,11 @@ pub fn balance_plot(
                 let mut marker = PathBuilder::stroke(px(1.));
                 marker.move_to(point_for((x, 0.))); marker.line_to(point_for((x, y)));
                 if let Ok(path) = marker.build() { window.paint_path(path, rgba(0xffffffbb)); }
+            }
+            if let (Some(mean), Some(&(x, _))) = (target_mean, projected.first()) {
+                // A subdued reference across the measured interval makes the
+                // current required pace comparable to past usage, even in log mode.
+                paint_dashed(window, point_for((0., mean)), point_for((x, mean)), guide.alpha(0.48));
             }
             if budget_opacity > 0. && projected.len() >= 2 {
                 // The fill uses the exact guide coordinates (including log scale).

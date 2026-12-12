@@ -2,6 +2,8 @@
 #[cfg(any(windows, test))]
 mod chart_parity;
 #[cfg(any(windows, test))]
+mod credit_view;
+#[cfg(any(windows, test))]
 mod curve;
 #[cfg(windows)]
 mod interaction_model;

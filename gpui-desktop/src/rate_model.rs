@@ -36,6 +36,26 @@ use quota_model::rate::daily_usage;
 use quota_model::rate::{measured_rates_with_smoothing, DEFAULT_SMOOTH_MINUTES};
 
 impl RateChart {
+    /// Step the shared axis up immediately. Shrink only when less than 60%
+    /// of it is in use, so small fluctuations don't resize both curves.
+    pub fn stabilize(&mut self, gold: &mut [(f32, f32)], prior: Option<f64>, clipped: bool) {
+        let maximum = self.max_per_hour;
+        let peak = if clipped {
+            self.runs.iter().flatten().chain(gold.iter())
+                .fold(1.0_f64, |m, p| m.max(f64::from(p.1) * maximum))
+        } else { maximum };
+        let next = prior.filter(|&old| old >= peak && peak >= old * 0.6).unwrap_or_else(|| {
+            let unit = 10f64.powf(peak.log10().floor());
+            [1., 1.5, 2., 3., 4., 5., 6., 8., 10.].into_iter()
+                .map(|n| (n * unit).ceil()).find(|&n| n >= peak).unwrap_or(peak.ceil())
+        });
+        if maximum == next { return; }
+        let factor = (maximum / next) as f32;
+        for p in self.runs.iter_mut().flatten().chain(gold.iter_mut()) { p.1 *= factor; }
+        if let Some(p) = &mut self.recommendation { p.1 *= factor; }
+        self.max_per_hour = next;
+    }
+
     pub fn include_daily_rates(&mut self, days: &[DailyUsage]) {
         let next = days.iter().fold(self.max_per_hour, |max, day| max.max(day.rate.ceil()));
         let scale = (self.max_per_hour / next) as f32;
@@ -183,6 +203,22 @@ impl RateChart {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
+
+    #[test]
+    fn shared_axis_resists_jitter_and_preserves_rate_values() {
+        let mut chart = RateChart { runs: vec![vec![(0., 1.)]], max_per_hour: 17., recommendation: None };
+        let mut gold = [(1., 0.25)];
+        chart.stabilize(&mut gold, None, false);
+        assert_eq!(chart.max_per_hour, 20.);
+        assert!((gold[0].1 * 20. - 4.25).abs() < 1e-5);
+        chart.runs[0][0].1 = 0.7;
+        chart.stabilize(&mut gold, Some(20.), true);
+        assert_eq!(chart.max_per_hour, 20.);
+        chart.runs[0][0].1 = 0.2;
+        chart.stabilize(&mut gold, Some(20.), true);
+        assert_eq!(chart.max_per_hour, 5.);
+        assert!((gold[0].1 * 5. - 4.25).abs() < 1e-5);
+    }
 
     #[test]
     fn gold_projection_does_not_replace_native_rates_or_flat_supplier_guide() {
