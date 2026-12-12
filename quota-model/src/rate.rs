@@ -9,6 +9,8 @@ pub const DEFAULT_SMOOTH_MINUTES: u16 = 20;
 
 #[derive(Clone)]
 pub struct DailyUsage {
+    pub start_ms: u64,
+    pub end_ms: u64,
     pub start: f32,
     pub observed_end: f32,
     pub used: f64,
@@ -38,6 +40,8 @@ pub fn daily_usage(runs: &[Vec<Sample>], span: Span, days: &[DaySegment]) -> Vec
                 }
             }
             (observed > 0).then(|| DailyUsage {
+                start_ms: day.start_ms,
+                end_ms: day.end_ms,
                 start: day.start,
                 observed_end: span.x(observed_end),
                 used,
