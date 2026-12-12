@@ -54,10 +54,6 @@ impl Deck {
             let result = task.await;
             let _ = view.update(cx, |view, cx| {
                 if view.analysis_revision == revision {
-                    if !view.initial_fit_done && !view.snapshot["providers"]["codex"].is_null() {
-                        view.initial_fit_done = true;
-                        view.auto_fit_pending = true;
-                    }
                     view.analysis = result;
                     view.chart_hover = None;
                     cx.notify();

@@ -11,7 +11,7 @@ use crate::{
     interaction_model::WindowGesture,
     model::{self, Meter},
     rate_model::{self, DailyUsageMode},
-    status_model,
+    status_model, widget_layout,
     windows_shell::{self, CardOpacity, ChartHeight, TrayAction},
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
@@ -113,7 +113,7 @@ struct Deck {
     rate_axes: RefCell<HashMap<String, (u64, f64)>>,
     next_refresh_at: Option<u64>,
     auto_fit_pending: bool,
-    initial_fit_done: bool,
+    layout_fit: Rc<Cell<widget_layout::Fit>>,
     light: bool,
     chart: bool,
     show_balance_forecast: bool,
@@ -1054,8 +1054,10 @@ impl Render for Deck {
         if !window.is_window_hovered() {
             self.chart_hover = None;
         }
-        let auto_fit = std::mem::take(&mut self.auto_fit_pending);
-        let measured_footer = Rc::new(Cell::new(32.0_f32));
+        let force_fit = std::mem::take(&mut self.auto_fit_pending);
+        let can_fit = !self.reorder_active && (force_fit || !self.busy);
+        let fit = self.layout_fit.clone();
+        let measured_footer = Rc::new(Cell::new(None));
         if self.smoke {
             self.smoke = false;
             let data = &self.snapshot["providers"]["codex"]["data"];
@@ -1228,6 +1230,7 @@ impl Render for Deck {
         let footer_height = measured_footer.clone();
         let footer_floating = self.shell.footer_floating;
         let footer = div()
+            .relative()
             .flex_none()
             .flex()
             .w_full()
@@ -1266,8 +1269,7 @@ impl Render for Deck {
             )
             .child(self.footer_button("settings", "设置", SETTINGS_ICON)
                 .on_click(cx.listener(|deck, _, window, cx| deck.open_settings(window, cx, false))))
-            .on_prepaint(move |bounds, _, _| footer_height.set(bounds.size.height.as_f32()))
-            ;
+            .on_prepaint(move |bounds, _, _| footer_height.set(Some(bounds.size.height.as_f32())));
         let mut card_content = div()
             .relative()
             .flex()
@@ -1312,29 +1314,19 @@ impl Render for Deck {
                 )));
         }
         if let Some(card) = floating_card { card_content = card_content.child(card); }
-        let footer_height = measured_footer.clone();
         let measured_container = self.reorder_container.clone();
-        let card_content = card_content.on_prepaint(move |bounds, window, _| {
+        let measured_cards = Rc::new(Cell::new(None));
+        let cards_height = measured_cards.clone();
+        let card_content = card_content.on_prepaint(move |bounds, _, _| {
             measured_container.set(Some(bounds));
-            if !auto_fit { return; }
-            let content_height = bounds.size.height.as_f32();
-            window.on_next_frame(move |window, cx| {
-                let footer = footer_height.get();
-                // The floating scroll container reserves 70 px below its viewport;
-                // include that reservation as well as its vertical padding so the
-                // last card is not clipped after expanding from a short window.
-                let desired = content_height + (footer + 44.).max(84.);
-                let max_height = window.display(cx).map(|display| display.visible_bounds().size.height.as_f32() * 0.75)
-                    .unwrap_or(720.);
-                let min_height = (footer + 100.).min(max_height);
-                let height = desired.clamp(min_height, max_height);
-                window.resize(size(window.viewport_size().width, px(height)));
-            });
+            cards_height.set(Some(bounds.size.height.as_f32()));
         });
+        // The footer is always in flow. Flex reserves its actual height even
+        // when it is invisible, including wrapped text on narrow windows.
         let cards = div().id("quota-deck-scroll").flex().flex_col().min_h(px(0.))
             .when(!footer_floating, |el| el.flex_1())
-            .when(footer_floating, |el| el.flex_none().max_h((window.viewport_size().height - px(70.)).max(px(0.))))
-            .overflow_y_scroll().px(px(10.)).py(px(7.)).child(card_content);
+            .when(footer_floating, |el| el.flex_initial())
+            .overflow_y_scroll().px(px(10.)).py(px(widget_layout::CARD_INSET)).child(card_content);
         let menu_deck = cx.entity();
         let mut menu_providers = vec![("codex".to_owned(), "Codex".to_owned()),
             ("glm".to_owned(), "GLM Coding Plan".to_owned())];
@@ -1379,12 +1371,12 @@ impl Render for Deck {
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
+            .gap(px(widget_layout::FOOTER_GAP))
+            .p(px(widget_layout::FRAME_INSET))
             .text_size(px(15.))
             .text_color(self.ink())
             .relative()
-            .when(!locked, |root| root.border_2().border_dashed().border_color(gpui_kit::transparent_black())
+            .when(!locked, |root| root.border(px(widget_layout::BORDER)).border_dashed().border_color(gpui_kit::transparent_black())
                 .hover(|style| style.border_color(rgba(0x758496c0)))
                 .children([(true, true), (true, false), (false, true), (false, false)].into_iter().map(|(top, left)| {
                     div().absolute().size(px(8.)).bg(rgba(0x758496dd)).border_1().border_color(rgba(0xffffff99)).invisible()
@@ -1394,6 +1386,24 @@ impl Render for Deck {
                 })))
             .child(cards)
             .child(footer)
+            .on_prepaint(move |_, window, cx| {
+                if !can_fit { return; }
+                let (Some(cards), Some(footer)) = (measured_cards.get(), measured_footer.get()) else { return; };
+                let work_area = window.display(cx).map_or(960., |d| d.visible_bounds().size.height.as_f32());
+                let viewport = window.viewport_size();
+                let desired = widget_layout::height(cards, footer, locked, work_area);
+                let mut state = fit.get();
+                let next = state.resize(desired, viewport.height.as_f32(), force_fit, (work_area * 0.75).floor());
+                fit.set(state);
+                if let Some(height) = next {
+                    // Schedule after this layout, even if input stops and there is no next paint.
+                    window.defer(cx, move |window, _| {
+                        if window.viewport_size() == viewport {
+                            window.resize(size(viewport.width, px(height)));
+                        }
+                    });
+                }
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(|deck, event: &MouseDownEvent, _, _| {
                 deck.gesture.press(event.position.x.as_f32(), event.position.y.as_f32(), deck.shell.locked);
             }))
@@ -1566,7 +1576,7 @@ pub fn run() {
                 display_id,
                 titlebar: None,
                 window_background: WindowBackgroundAppearance::Transparent,
-                window_min_size: Some(size(px(342.), px(140.))),
+                window_min_size: Some(size(px(342.), px(widget_layout::MIN_HEIGHT))),
                 ..Default::default()
             },
             move |window, cx| {
@@ -1618,7 +1628,7 @@ pub fn run() {
                         rate_axes: RefCell::default(),
                         next_refresh_at: None,
                         auto_fit_pending: smoke || fixture,
-                        initial_fit_done: smoke || fixture,
+                        layout_fit: Rc::default(),
                         light: shell.light,
                         chart: shell.chart,
                         show_balance_forecast: shell.show_balance_forecast,
