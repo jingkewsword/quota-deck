@@ -39,6 +39,8 @@ const {
 } = require('../desktop/layout.js')
 const {
   FONT_SIZES,
+  normalizeTuning,
+  normalizeSettingsView,
   CARD_OPACITIES,
   normalizePreferences,
   applyPreferencesPatch
@@ -609,13 +611,13 @@ test('daySegments 起点恰为零点时不产生零块，超长窗口返回空',
 test('creditExpiryLabel 描述最近一张可用券的到期', () => {
   const now = new Date(2026, 10, 25, 12).getTime()
   const day = 86400 * 1000
-  assert.equal(creditExpiryLabel([now + 3 * day], now), '下次重置 3 天后')
-  assert.equal(creditExpiryLabel([now + 5 * day, now + 26 * 3600 * 1000], now), '下次重置 1 天后')
-  assert.equal(creditExpiryLabel([now + 3 * 3600 * 1000], now), '下次重置 3 小时后')
-  assert.equal(creditExpiryLabel([now + 60 * 1000], now), '重置券 1 小时内到期')
-  assert.equal(creditExpiryLabel([now - 1000], now), '重置券即将到期')
-  assert.equal(creditExpiryLabel([null], now), '下次重置时间未知')
-  assert.equal(creditExpiryLabel([], now), '下次重置时间未知')
+  assert.equal(creditExpiryLabel([now + 3 * day], now), '下一张重置券到期：3 天后')
+  assert.equal(creditExpiryLabel([now + 5 * day, now + 26 * 3600 * 1000], now), '下一张重置券到期：1 天后')
+  assert.equal(creditExpiryLabel([now + 3 * 3600 * 1000], now), '下一张重置券到期：3 小时后')
+  assert.equal(creditExpiryLabel([now + 60 * 1000], now), '下一张重置券到期：1 小时内')
+  assert.equal(creditExpiryLabel([now - 1000], now), '下一张重置券即将到期')
+  assert.equal(creditExpiryLabel([null], now), '下一张重置券到期：时间未知')
+  assert.equal(creditExpiryLabel([], now), '下一张重置券到期：时间未知')
 })
 
 test('inPeriodResets 只保留本周期内未过期的券并按天去重', () => {
@@ -638,6 +640,14 @@ test('formatRefreshIn 分钟取整', () => {
   assert.equal(formatRefreshIn(300000), '5 分钟后刷新')
   assert.equal(formatRefreshIn(20000), '1 分钟内刷新')
   assert.equal(formatRefreshIn(0), '即将刷新')
+})
+
+test('设置窗口恢复位置和分页，过滤越界或未知的保存值', () => {
+  const view = { bounds: { x: -440, y: 10, width: 400, height: 550 }, page: 'providers', chartPage: 'tuning' }
+  assert.deepEqual(normalizeSettingsView(view), view)
+  assert.deepEqual(normalizeSettingsView({ bounds: { ...view.bounds, x: Infinity }, page: 'invalid', chartPage: {} }),
+    { bounds: null, page: 'general', chartPage: 'display' })
+  assert.equal(normalizeSettingsView({ bounds: { ...view.bounds, width: -1 } }).bounds, null)
 })
 
 test('restoreBounds 默认落在主工作区右下角', () => {
@@ -683,6 +693,7 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
   const defaults = normalizePreferences(null)
   assert.deepEqual(defaults, {
     theme: 'dark',
+    tuning: normalizeTuning(),
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
@@ -711,6 +722,16 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     order: ['glm']
   })
   assert.deepEqual(weird, defaults)
+})
+
+test('自定义字号与不透明度可恢复，越界或非整数输入保留原值', () => {
+  const custom = applyPreferencesPatch(normalizePreferences(null), { fontSize: 19, cardOpacity: 73 })
+  assert.equal(custom.fontSize, 19)
+  assert.equal(custom.cardOpacity, 73)
+  assert.deepEqual(normalizePreferences(JSON.parse(JSON.stringify(custom))), custom)
+  assert.deepEqual(applyPreferencesPatch(custom, { fontSize: 9, cardOpacity: 101 }), custom)
+  assert.deepEqual(applyPreferencesPatch(custom, { fontSize: 15.5, cardOpacity: -1 }), custom)
+  assert.equal(applyPreferencesPatch(custom, { cardOpacity: 0 }).cardOpacity, 0)
 })
 
 test('theme persists on restore and survives unrelated preference updates', () => {

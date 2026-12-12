@@ -13,7 +13,7 @@ const { samplesFrom, loadSamples, buildSeries, limitSamples, HISTORY_MS,
   MAX_HISTORY_READ_BYTES } = require('../desktop/quota-history.cjs')
 const { parseCodexPayload, FIVE_HOUR_MS, WEEKLY_MS } = require('../src/quota.cjs')
 const { normalizePreferences, applyPreferencesPatch } = require('../desktop/preferences.cjs')
-const { predictedRates, smoothChartPath } = require('../desktop/quota-format.js')
+const { predictedRates, smoothChartPath, rateAtHour } = require('../desktop/quota-format.js')
 
 test('不等距曲线经过采样点，峰谷不越界，平台保持水平', () => {
   assert.equal(smoothChartPath([]), '')
@@ -190,6 +190,58 @@ test('缺口隔开速率计算，半小时后才出现新段', () => {
   assert.equal(second[0][0], 125 * minute)
   assert.equal(second.at(-1)[1], 6)
 })
+test('自定义窗口会改变速率、平滑结果和余额预测，断档按设置分段', () => {
+  const window = { ...win, resetAt: 180 * minute, periodMs: 180 * minute }
+  const data = Array.from({ length: 25 }, (_, i) => ({
+    ...window, t: i * 5 * minute, interval: 5 * minute, x: 100 - Math.min(i, 12)
+  }))
+  const chart = options => buildSeries(data, window, false, false, options)
+  const raw = chart({ rateRadius: 10, smoothMinutes: 0, forecastHours: 1 })
+  assert.equal(raw.rate[0][0][0], 15 * minute)
+  assert.equal(new Map(raw.rate[0]).get(70 * minute), 0)
+  assert.ok(new Map(chart({ rateRadius: 10, smoothMinutes: 20 }).rate[0]).get(70 * minute) > 0)
+  assert.equal(raw.forecastRate, 0)
+  assert.equal(chart({ forecastHours: 2 }).forecastRate, 6)
+  const gap = [data[0], data[2]]
+  assert.equal(buildSeries(gap, window).gaps.length, 1)
+  assert.equal(buildSeries(gap, window, false, false, { gapFactor: 2 }).gaps.length, 0)
+})
+
+test('同时段预测按 15 分钟分段，等比例缩放整条曲线并用完整余额', () => {
+  const hour = 60 * minute
+  const window = { ...win, resetAt: 168 * hour, periodMs: 168 * hour }
+  const data = Array.from({ length: 49 }, (_, h) => ({
+    ...window, t: h * hour, interval: hour, x: 100 - h - 2 * Math.sin(h * Math.PI / 12)
+  }))
+  const profile = buildSeries(data, window, true).rateProfile
+  assert.ok(profile)
+  const points = predictedRates(profile, 0, 12 * hour, 36)
+  assert.equal(points.length, 49)
+  const scale = points[0][1] / rateAtHour(profile, 0)
+  let total = 0
+  for (let i = 1; i < points.length; i++) {
+    const [t, v] = points[i]
+    assert.ok(Math.abs(v - scale * rateAtHour(profile, t / hour)) < 1e-9)
+    total += (points[i - 1][1] + v) / 2 * (t - points[i - 1][0]) / hour
+  }
+  assert.ok(Math.abs(total - 36) < 1e-9)
+})
+
+test('新预测参数可恢复，旧版拟合配置迁移后采用同时段默认值', () => {
+  const old = normalizePreferences({ tuning: { fitDays: 28, harmonics: 11, predictionMix: 75 } })
+  assert.equal(old.tuning.historyDays, 14)
+  assert.equal(old.tuning.sigmaMinutes, 90)
+  assert.equal(old.tuning.halfLifeDays, 3)
+  assert.equal(Object.hasOwn(old.tuning, 'predictionMix'), false)
+  assert.equal(Object.hasOwn(old.tuning, 'harmonics'), false)
+  const tuning = { gapFactor: 2.3, halfLifeDays: 1.5, smoothMinutes: 0, historyDays: 8, sigmaMinutes: 60 }
+  const custom = applyPreferencesPatch(old, { tuning })
+  const saved = normalizePreferences(JSON.parse(JSON.stringify(custom)))
+  assert.deepEqual(saved.tuning, { ...old.tuning, ...tuning })
+  const invalid = { gapFactor: 1.25, halfLifeDays: 0, historyDays: 29, sigmaMinutes: 0 }
+  assert.deepEqual(applyPreferencesPatch(saved, { tuning: invalid }), saved)
+})
+
 test('两种图表高度独立保存并拒绝无效值', () => {
   const prefs = applyPreferencesPatch(normalizePreferences(null),{balanceChart:'medium',rateChart:'low'})
   assert.equal(normalizePreferences(prefs).balanceChart,'medium')
@@ -202,11 +254,17 @@ test('预测跨过余额下降的断档，余额回升后重新计算', () => {
     ...window, t: h * 60 * minute, x: 100 - h, interval: 60 * minute
   }))
   assert.equal(buildSeries(samples, window).forecastRate, 1)
-  assert.equal(buildSeries(samples.slice(0, 24), window).forecastRate, null)
+  assert.equal(buildSeries(samples, window).forecastDurationMs, 24 * 60 * minute)
+  const short = buildSeries(samples.slice(0, 24), window)
+  assert.equal(short.forecastRate, 1)
+  assert.equal(short.forecastDurationMs, 23 * 60 * minute)
+  assert.equal(buildSeries(samples.slice(0, 1), window).forecastRate, null)
   assert.equal(buildSeries(samples.filter(p => p.t !== 20 * 60 * minute), window).forecastRate, 1)
-  assert.equal(buildSeries(samples.map((p, i) => i >= 20 ? { ...p, x: p.x + 30 } : p), window).forecastRate, null)
+  const reset = buildSeries(samples.map((p, i) => i >= 20 ? { ...p, x: 100 - 2 * (i - 20) } : p), window)
+  assert.equal(reset.forecastRate, 2)
+  assert.equal(reset.forecastDurationMs, 5 * 60 * minute)
   const corrected = [...samples, { ...samples[20], x: 95 }]
-  assert.equal(buildSeries(corrected, window).forecastRate, null)
+  assert.equal(buildSeries(corrected, window).forecastRate, 4)
 })
 test('预测线和推荐线开关独立保存，旧配置默认启用', () => {
   const defaults = normalizePreferences({ balanceChart: 'high' })
@@ -279,7 +337,7 @@ test('每日累计按本地零点拆分，缺测和重置不计为消耗', () =>
   assert.deepEqual(dailyUsage([[[midnight, 50]]], start, end), [])
 })
 
-test('傅里叶曲线学习每日高峰，按非整日剩余时间分配额度', () => {
+test('同时段曲线学习每日高峰，按非整日剩余时间分配额度', () => {
   const hour = 3600000
   const win = { id: 'week', periodMs: 168 * hour, resetAt: 168 * hour }
   let x = 100
@@ -309,51 +367,65 @@ test('傅里叶曲线学习每日高峰，按非整日剩余时间分配额度',
   assert.deepEqual(predictedRates(null, now, now + 2 * hour, 17), [[now,8.5],[now + 2 * hour,8.5]])
 })
 
-test('留出后段验证跨日分量，短历史与纯日周期不引入长周期', () => {
-  const hour = 3600000
-  function fit(days, period) {
-    let x = 100
-    const samples = Array.from({ length: days * 24 + 1 }, (_, h) => {
-      const daily = 0.03 * Math.cos(2 * Math.PI * (h - 0.5) / 24)
-      const slow = period ? 0.06 * Math.sin(2 * Math.PI * (h - 0.5) / period) : 0
-      if (h % 168 === 0) x = 100
-      else x -= 0.1 + daily + slow
-      return { id: 'week', periodMs: 168 * hour, resetAt: (Math.floor(h / 168) + 1) * 168 * hour,
-        t: h * hour, x, interval: hour }
-    })
-    return buildSeries(samples, samples.at(-1), true).rateProfile.terms.filter(t => t.period > 24)
-  }
-  assert.deepEqual(fit(2, 48), [])
-  assert.deepEqual(fit(28, null), [])
-  for (const period of [48, 72, 168])
-    assert.deepEqual(fit(28, period).map(t => t.period), [period])
+test('半衰期按观测时间衰减，回看窗口裁掉较早记录', () => {
+  const hour = 60 * minute
+  const window = { ...win, periodMs: 168 * hour, resetAt: 168 * hour }
+  // 两个相隔 3 天的 12 小时有效时段，旧段速率 3，新段速率 0。
+  const samples = [0, 72].flatMap(start => Array.from({ length: 13 }, (_, i) =>
+    ({ ...window, t: (start + i) * hour, x: start ? 60 : 100 - 3 * i, interval: hour })))
+  const fit = options => buildSeries(samples, window, true, false, options).rateProfile
+  assert.ok(Math.abs(rateAtHour(fit({ halfLifeDays: 3 }), 0.5) - 1) < 1e-9)
+  assert.ok(Math.abs(rateAtHour(fit({ halfLifeDays: 1 }), 0.5) - 1 / 3) < 1e-9)
+  assert.equal(fit({ historyDays: 2 }), null)
 })
 
-test('真实周窗口重置后仍识别周期，验证段缺测不足时不引入周期', () => {
-  const hour = 3600000
-  const base = Date.UTC(2026, 0, 1)
-  function fit(period, sparseValidation = false) {
-    const samples = []
-    let x = 100
-    for (let n = 0; n <= 28 * 48; n++) {
-      const t = base + n * hour / 2
-      const cycle = Math.floor(n / 336)
-      if (n % 336 === 0) x = 100
-      else {
-        const h = n / 2 - 0.25
-        x -= (0.1 + 0.03 * Math.cos(2 * Math.PI * h / 24) +
-          (period ? 0.06 * Math.sin(2 * Math.PI * h / period) : 0)) / 2
-      }
-      if (sparseValidation && n > 18 * 48 && n % 48 > 4) continue
-      samples.push({ id: 'week', t, x, interval: hour / 2,
-        periodMs: 168 * hour, resetAt: base + (cycle + 1) * 168 * hour })
-    }
-    return buildSeries(samples, samples.at(-1), true).rateProfile.terms.filter(term => term.period > 24)
+test('高斯平滑跨过本地午夜，增大半径会摊低尖峰', () => {
+  const hour = 60 * minute
+  const midnight = new Date(2026, 0, 10).getTime()
+  const window = { ...win, periodMs: 168 * hour, resetAt: midnight + 72 * hour }
+  const samples = Array.from({ length: 289 }, (_, i) => ({
+    ...window, t: midnight + (i - 144) * 5 * minute, x: i <= 144 ? 100 : 99, interval: 5 * minute
+  }))
+  const fit = sigmaMinutes => buildSeries(samples, window, true, false, { sigmaMinutes }).rateProfile
+  const narrow = fit(15)
+  const broad = fit(90)
+  const center = (midnight + 2.5 * minute) / hour
+  assert.ok(rateAtHour(narrow, center) > rateAtHour(broad, center))
+  // 峰值前后一个标准差的高度约为峰值的 exp(-1/2)，允许半衰期造成的小幅偏差。
+  for (const offset of [-0.25, 0.25]) {
+    const ratio = rateAtHour(narrow, center + offset) / rateAtHour(narrow, center)
+    assert.ok(Math.abs(ratio - Math.exp(-0.5)) < 0.005)
   }
-  assert.deepEqual(fit(0), [])
-  for (const period of [48, 72, 168])
-    assert.deepEqual(fit(period).map(term => term.period), [period])
-  assert.deepEqual(fit(48, true), [])
+})
+
+test('预测排除断档、余额回升和不同周期边界的余额差', () => {
+  const hour = 60 * minute
+  const window = { ...win, periodMs: 168 * hour, resetAt: 168 * hour }
+  const samples = [[0, 50], [1, 50], [25, 10], [26, 100], [27, 80]].map(([h, x]) =>
+    ({ ...window, t: h * hour, x, interval: hour }))
+  samples.at(-1).resetAt += hour
+  assert.equal(buildSeries(samples, window, true).rateProfile, null)
+})
+
+test('余额预测不把前一周期的最后一个点算入新周期', () => {
+  const hour = 3600000
+  const current = { ...win, periodMs: 5 * hour, resetAt: 10 * hour }
+  const samples = [
+    { ...current, resetAt: 5 * hour, t: 5 * hour, x: 89, interval: 5 * minute },
+    { ...current, t: 5 * hour + 5 * minute, x: 87, interval: 5 * minute }
+  ]
+  assert.equal(buildSeries(samples, current).forecastRate, null)
+  samples.push({ ...current, resetAt: current.resetAt + 1000, t: 5 * hour + 10 * minute,
+    x: 86, interval: 5 * minute })
+  assert.equal(buildSeries(samples, current).forecastRate, 12)
+})
+
+test('跨天不等于有效观测一天：只有五分钟实际观测时回退均摊', () => {
+  const hour = 3600000
+  const window = { ...win, periodMs: 168 * hour, resetAt: 168 * hour }
+  const samples = [[0, 99], [5 * minute, 98], [27 * hour, 87]].map(([t, x]) =>
+    ({ ...window, t, x, interval: 5 * minute }))
+  assert.equal(buildSeries(samples, window, true).rateProfile, null)
 })
 
 test('10 分钟采样恰好覆盖 24 小时可建模，不足一毫秒时回退', () => {

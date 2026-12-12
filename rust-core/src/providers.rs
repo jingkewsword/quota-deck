@@ -262,6 +262,32 @@ async fn codex(
         Err(note) => (sample(Ok(data)), vec![], Some(note)),
     }
 }
+/// Secondary clients never contact a provider or initialize a history key.
+pub fn observe(profile: &Path) -> Value {
+    let note = "其他窗口正在采集，本窗口仅显示本机历史";
+    #[cfg(windows)]
+    let rows = auth().ok().and_then(|login| {
+        let member = login.member.as_deref()?;
+        let rows = crate::history::read_only(profile, &login.workspace, member, clock()).ok()?;
+        still_active(&login).then_some(rows)
+    }).unwrap_or_default();
+    #[cfg(not(windows))]
+    let rows = { let _ = profile; Vec::<Value>::new() };
+    let mut codex = sample(Err("暂无可读取的 Codex 历史"));
+    if let Some(last) = rows.iter().max_by_key(|row| row["timestampMs"].as_u64()) {
+        let mut data = last["data"].clone();
+        let plan = data["planType"].as_str().unwrap_or_default().to_owned();
+        if let Some(windows) = data["windows"].as_array_mut() {
+            for w in windows {
+                w["label"] = json!(crate::label(w["id"].as_str().unwrap_or_default(), &plan, w["periodMs"].as_u64()));
+            }
+        }
+        codex = json!({"data":data,"dataAt":last["timestampMs"],"stale":true,"error":null});
+    }
+    json!({"providers":{"codex":codex,"glm":sample(Err("只读模式，未查询 GLM"))},
+        "history":rows,"historyNotice":note,"observer":true})
+}
+
 /// Fixed built-in endpoints only, with original history/identity guards shared by both UIs.
 pub async fn refresh(
     client: &Client,
