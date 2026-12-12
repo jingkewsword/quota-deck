@@ -1,0 +1,12 @@
+[package]
+name = "forecast-backtest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+quota-deck-core = { path = "../../rust-core" }
+quota-deck-forecast = { path = "../../rust-forecast" }
+quota-model = { path = "../../quota-model" }
+serde_json = "1"

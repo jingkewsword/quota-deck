@@ -1,0 +1,25 @@
+# Local Codex quota backtest
+
+Private analysis only. This standalone crate is outside the desktop build and has publishing disabled. From the repository root, run the synthetic example first. It needs no login or profile.
+
+```powershell
+cargo test --locked --manifest-path tools/forecast-backtest/Cargo.toml
+cargo run --locked --manifest-path tools/forecast-backtest/Cargo.toml -- --demo
+```
+
+For your own history, run under the Windows account that created the profile. Replace both example paths. Pass file paths only. Never paste a token or key.
+
+```powershell
+cargo run --locked --manifest-path tools/forecast-backtest/Cargo.toml -- --profile 'D:\example\Quota Deck' --auth 'D:\example\codex\auth.json'
+```
+
+The profile directory must already contain `Local State`, `history-scope.enc` and `quota-history.jsonl`. The tool uses the selected Codex login file to resolve workspace and member via the core library. Its read-only history reader unlocks the existing scope key and selects matching Codex rows from the last 28 days (at most 40,320 records from the last 64 MiB). No automatic profile discovery, provider requests, sampling, key creation or history writes. The executable prints aggregate JSON only. Keep the report private because it still describes usage. Cargo may populate build and dependency caches.
+
+## Reading the results
+
+Each report covers a single window ID and period. The first eligible sample in a cycle starts the replay. Subsequent starts are at least an hour apart. Empty balances and starts whose horizon reaches reset are excluded. Each forecast sees only recorded rows through that start, using the current machine's local timezone and default model options. Historical credit expiration details are unavailable, so the adaptive guide uses the reset deadline.
+
+- `origins` counts eligible starts. `matched` counts those with a later observation at or just after one hour for a five-hour window, or six hours for a weekly window. Allow at most one starting sample interval of delay, capped at five minutes. Score at the actual elapsed time. Reject observed changes in plan, period, reset timestamp or any intervening balance increase. Intermediate gaps can hide changes. Weekly horizons overlap.
+- `balance.n` counts matches where the shared engine returned a forecast, including preliminary estimates. `maePp` is mean absolute remaining-balance error in percentage points. Positive `biasPp` means predicted balances ran high. Compare with `unchangedMaePp` on exactly the same starts, assuming the balance stayed flat. The demo has three forecasts, MAE 4 and unchanged MAE 20.
+- `guidance` measures how closely actual spending followed each suggested budget. The tool integrates the displayed rate curve to the matched time. Positive `meanActualMinusBudgetPp` means spending exceeded the guide on average. `meanAbsoluteGapPp` ignores direction. These gaps measure adherence, not forecast accuracy or the benefit of following advice. Each mode includes its normal fallback behavior.
+- Check each `n` before comparing values. Missing estimates are excluded and empty averages are null. Sparse history, irregular sampling and the limited warm-up period can reduce coverage or favor active periods.
