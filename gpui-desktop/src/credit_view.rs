@@ -125,7 +125,10 @@ mod tests {
         assert!(v.focus(Zoom::Week).is_none());
         assert_eq!(v.focus(Zoom::UntilExpiry).unwrap().visible.start, 0);
         assert_eq!(v.visible.end, 14*HOUR);
+        assert_eq!(CreditView::available(week, &data, 14*HOUR).unwrap().visible.end, 16*HOUR);
         assert!(CreditView::available(week, &data, 16*HOUR).is_none());
+        let used = json!({"credits":0,"creditExpiries":[14*HOUR]});
+        assert!(CreditView::available(week, &used, now).is_none());
         assert!(CreditView::available(Span { previous:true, ..week }, &data, now).is_none());
         assert!(CreditView::available(Span { end:5*HOUR, ..week }, &data, HOUR).is_none());
     }

@@ -437,6 +437,36 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .child(self.meter_bar(m))
     }
 
+    fn credit_heading(&self, meter: &Meter, cx: &mut Context<Self>) -> Div {
+        let mut switches = div().flex().gap(px(2.)).rounded(px(6.))
+            .bg(self.track().opacity(0.45)).p(px(2.)).text_size(px(11.));
+        for (view, key, label, help) in [
+            (Zoom::Week, "week", "整周", "从本周起点到自然重置"),
+            (Zoom::UntilExpiry, "expiry", "券前", "从本周起点到最近一张重置券到期"),
+        ] {
+            let selected = self.shell.weekly_view == view;
+            let hover = self.track();
+            let id = format!("{}-{key}", meter.id.as_deref().unwrap_or("codex"));
+            switches = switches.child(div().id(SharedString::from(id))
+                .px(px(6.)).py(px(1.)).rounded(px(4.)).cursor_pointer()
+                .role(Role::Button).aria_label(help)
+                .text_color(if selected { self.ink() } else { self.muted() })
+                .when(selected, |el| el.bg(self.track()))
+                .hover(move |s| s.bg(hover))
+                .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |deck, _, window, cx| {
+                    cx.stop_propagation();
+                    if deck.shell.weekly_view != view {
+                        deck.apply_quick_action(QuickAction::WeeklyView(view), window, cx);
+                    }
+                })).child(label));
+        }
+        div().flex().items_center().justify_between()
+            .child(meter.label.clone()).child(switches)
+            .child(div().text_color(self.codex_tone(meter)).child(format!("{:.0}%", 100. - meter.remaining)))
+    }
+
     fn meter_calendar(&self, m: &Meter, days: Vec<chart_parity::DaySegment>, at: u64, expiries: &Value, focus: Option<CreditView>) -> Div {
         let ink = if self.light { rgb(0x142030) } else { rgb(0xe4e9f0) };
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
@@ -1105,8 +1135,7 @@ impl Render for Deck {
             let at = now();
             for m in model::meters(&codex["data"]) {
                 let credit = Span::for_meter(&m, false)
-                    .and_then(|s| CreditView::available(s, &codex["data"], at))
-                    .filter(|_| self.chart || self.shell.rate_chart);
+                    .and_then(|s| CreditView::available(s, &codex["data"], at));
                 let focus = credit.and_then(|v| v.focus(self.shell.weekly_view));
                 let days = match (focus, m.reset_at, m.period_ms) {
                     (Some(v), _, _) => v.ticks(at),
@@ -1116,7 +1145,8 @@ impl Render for Deck {
                         chart_parity::day_segments(end, period, at),
                     _ => Vec::new(),
                 };
-                cd = cd.child(self.meter_heading(&m, !days.is_empty()));
+                cd = cd.child(if credit.is_some() { self.credit_heading(&m, cx) }
+                    else { self.meter_heading(&m, !days.is_empty()) });
                 if self.chart {
                     cd = cd.child(self.chart(&m, at, false, focus, cx));
                 }
