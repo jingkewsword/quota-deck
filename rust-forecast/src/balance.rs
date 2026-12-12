@@ -50,6 +50,39 @@ mod projection_tests {
     }
 }
 
+/// Use the first descending run and any linked gaps, never a reset.
+pub fn backfill(
+    input: &Observations,
+    meter: &Meter,
+    history: &quota_model::history::History,
+    span: quota_model::history::Span,
+) -> Option<(f32, f32)> {
+    use quota_model::history::BreakKind;
+    if span.previous {
+        return None;
+    }
+    let mut points = Vec::new();
+    for (i, run) in history.runs.iter().enumerate() {
+        if i > 0 {
+            let a = history.runs[i - 1].last()?;
+            let b = run.first()?;
+            if !history.breaks.iter().any(|gap| {
+                matches!(gap.kind, BreakKind::Gap)
+                    && gap.from.time == a.time
+                    && gap.to.time == b.time
+            }) {
+                break;
+            }
+        }
+        points.extend(
+            run.iter()
+                .map(|s| (span.x(s.time), (s.remaining / 100.) as f32)),
+        );
+    }
+    let first = *points.first()?;
+    balance_start_projection(&points).or_else(|| infer_from(input, meter, first))
+}
+
 /// A display-only starting estimate; historical cycles supply a slope, never samples.
 pub fn inferred_start(snapshot: &Value, meter: &Meter, first: (f32, f32)) -> Option<(f32, f32)> {
     infer_from(&Observations::codex(snapshot), meter, first)

@@ -2,10 +2,10 @@ name: Quota Deck core
 on:
   push:
     branches: [main, 'split/rust-core']
-    paths: ['rust-core/**', 'quota-model/**', 'rust-forecast/**', '.github/workflows/quota-deck-core.yml']
+    paths: ['rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', '.github/workflows/quota-deck-core.yml']
   pull_request:
     branches: [main, 'split/rust-core']
-    paths: ['rust-core/**', 'quota-model/**', 'rust-forecast/**', '.github/workflows/quota-deck-core.yml']
+    paths: ['rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', '.github/workflows/quota-deck-core.yml']
 
 permissions:
   contents: read
@@ -26,3 +26,4 @@ jobs:
       - run: cargo test --locked --features providers
       - run: cargo test --locked --manifest-path ../quota-model/Cargo.toml
       - run: cargo test --locked --manifest-path ../rust-forecast/Cargo.toml
+      - run: cargo test --locked --manifest-path ../quota-app/Cargo.toml --features providers

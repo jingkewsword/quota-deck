@@ -16,12 +16,7 @@ A host supplies its data directory, refresh interval and current time. Use
 authorized custom sources. Only pass data for the current account to the models.
 Use one collector per profile. Switching hosts requires exiting the previous one.
 
-- [quota-model](../quota-model/) handles validated runs, daily totals, measured rates,
-  previous spans, supplier samples and balance projections. Long weekly histories
-  use the latest day. Earlier estimates use 12 hours of history or at least four
-  hours with distributed, sufficiently observed consumption.
-- [rust-forecast](../rust-forecast/) computes the gold consumption guide only.
-  It does not alter measured data or balance forecasts.
-- Hosts own scheduling, UI state, rendering, packaging and IPC. None of these
-  libraries requires either desktop framework. Keep the three lockfiles
-  independently testable. Windows credential storage is platform-specific.
+- [quota-model](../quota-model/) normalizes observations, validates history, and computes measured usage.
+- [rust-forecast](../rust-forecast/) owns all estimates, including balance, depletion, backfill and rate guidance.
+- [quota-app](../quota-app/) coordinates refresh, scoped sample collection and analysis for both desktops.
+- Hosts own user interaction, timers, rendering and IPC. Raw history stays in Rust.

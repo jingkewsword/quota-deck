@@ -10,5 +10,5 @@
 
 ## Shared Rust libraries
 
-- Keep credentials and provider I/O in `rust-core`, observations and measured usage in `quota-model`, and all projections in `rust-forecast`. None may import a desktop host.
+- Keep credentials and provider I/O in `rust-core`, observations and measured usage in `quota-model`, and all projections in `rust-forecast`. Keep refresh and analysis orchestration in `quota-app`. None may import a desktop host.
 - Run the changed library's `cargo test --locked --manifest-path <crate>/Cargo.toml` from the repository root. Add `--features providers` for `rust-core`. Use synthetic inputs to compare behavior across hosts.

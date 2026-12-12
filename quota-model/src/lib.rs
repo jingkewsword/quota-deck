@@ -24,9 +24,9 @@ pub fn meters(data: &Value) -> impl Iterator<Item = Meter> + '_ {
             Some(Meter {
                 label: w["label"].as_str()?.into(),
                 remaining: 100. - w["usedPercent"].as_f64()?.clamp(0., 100.),
-                reset_at: w["resetAt"].as_u64(),
+                reset_at: observation::integer(&w["resetAt"]),
                 id: w["id"].as_str().map(str::to_owned),
-                period_ms: w["periodMs"].as_u64(),
+                period_ms: observation::integer(&w["periodMs"]),
             })
         })
 }

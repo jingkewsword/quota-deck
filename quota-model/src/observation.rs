@@ -38,8 +38,8 @@ impl Source {
         Capabilities {
             history,
             daily: scoped,
-            previous: scoped && meter.period_ms == Some(WEEK),
-            backfill: scoped,
+            previous: scoped,
+            backfill: history,
             balance_forecast: scoped
                 && meter
                     .period_ms
@@ -168,5 +168,49 @@ impl Observations {
     pub fn window<'a>(&'a self, id: &'a str, period: u64) -> impl Iterator<Item = &'a Observation> {
         self.iter()
             .filter(move |p| p.id == id && p.period == period)
+    }
+}
+
+/// Typed live data is deliberately separate from recorded observations.
+/// A response with no measured usage may still identify the window.
+pub struct LiveWindow {
+    pub id: String,
+    pub reset: u64,
+    pub period: u64,
+    pub remaining: Option<f64>,
+}
+
+pub struct LiveQuota {
+    pub at: Option<u64>,
+    pub stale: bool,
+    pub plan: Option<String>,
+    pub windows: Vec<LiveWindow>,
+}
+
+impl LiveQuota {
+    pub fn parse(provider: &Value) -> Self {
+        let data = &provider["data"];
+        let windows = data["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                Some(LiveWindow {
+                    id: w["id"].as_str().filter(|s| !s.is_empty())?.into(),
+                    reset: integer(&w["resetAt"])?,
+                    period: integer(&w["periodMs"]).filter(|p| (1..=WEEK).contains(p))?,
+                    remaining: w["usedPercent"]
+                        .as_f64()
+                        .filter(|n| (0. ..=100.).contains(n))
+                        .map(|used| 100. - used),
+                })
+            })
+            .collect();
+        Self {
+            at: integer(&provider["dataAt"]),
+            stale: provider["stale"] == true || !provider["error"].is_null(),
+            plan: plan(&data["planType"]).map(str::to_owned),
+            windows,
+        }
     }
 }
