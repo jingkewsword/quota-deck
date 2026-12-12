@@ -412,7 +412,18 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let summary = format!("Quota Deck · {} · {}", summarize("glm", "GLM"), summarize("codex", "Codex"));
         let _ = tray.set_tooltip(Some(summary));
     }
+    fn dismiss_chart_hover(&mut self, cx: &mut Context<Self>) {
+        if self.chart_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn start_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(window, |deck, window, cx| {
+            if !window.is_window_active() {
+                deck.dismiss_chart_hover(cx);
+            }
+        }).detach();
         let _ = windows_shell::topmost(window, self.shell.topmost);
         if self.shell.locked {
             let _ = windows_shell::set_resizable(window, false);
@@ -656,7 +667,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child("余额").child(caption))
-            .child(div().relative().child(self.plot_with_hover("balance", m, span, data.runs, data.breaks, forecast,
+            .child(div().relative().child(self.plot_with_hover(key, "balance", m, span, data.runs, data.breaks, forecast,
                 self.green(), self.muted().alpha(0.35), guide, 100., "%", self.shell.balance_height.pixels(),
                 false, vec![], false, vec![], Vec::new(), cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
@@ -671,12 +682,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         chart_view::balance_plot(Rc::new(series), Vec::new(), forecast, self.green(), self.muted().alpha(0.35), guide, px(self.shell.balance_height.pixels()), None, None, true, Vec::new(), false, fallback, self.shell.balance_backfill, Vec::new(), Vec::new())
     }
     fn plot_with_hover(
-        &self, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
+        &self, id: String, kind: &'static str, meter: &Meter, span: Option<Span>, series: Vec<Vec<(f32, f32)>>,
         breaks: Vec<model::PlotBreak>, forecast: Option<chart_parity::BalanceForecast>,
         tone: Rgba, axis: Rgba, guide: Rgba, value_scale: f64, unit: &'static str, height: f32, logarithmic: bool,
         daily_bars: Vec<(f32, f32, f32)>, daily_percentage: bool, daily_labels: Vec<(f32, f32, f32, String)>, projected: Vec<(f32, f32)>, cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let id = chart_id(kind, meter, span.is_some_and(|s| s.previous));
         let shared = Rc::new(series);
         let estimated_start = if kind == "balance" && !span.is_some_and(|span| span.previous) {
             shared.first().and_then(|run| run.first()).and_then(|&first| model::inferred_start(&self.snapshot, meter, first))
@@ -760,10 +770,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 });
                 if deck.chart_hover != next { deck.chart_hover = next; cx.notify(); }
             }))
-            .on_mouse_exit(cx.listener(move |deck, _: &MouseExitEvent, _, cx| {
-                if deck.chart_hover.as_ref().is_some_and(|hover| hover.id == exit_id) {
-                    deck.chart_hover = None;
-                    cx.notify();
+            .on_hover(cx.listener(move |deck, hovered: &bool, _, cx| {
+                // The next chart may already own the readout when this exit arrives.
+                if !*hovered && deck.chart_hover.as_ref().is_some_and(|hover| hover.id == exit_id) {
+                    deck.dismiss_chart_hover(cx);
                 }
             }))
             .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
@@ -776,11 +786,13 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     .child(text)
             ))
     }
-    fn rate_chart(&self, meter: &Meter, at: u64, rows: Option<&[Value]>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<(&str, &[Value])>, previous: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
         let blue = if self.light { rgb(0x1564ad) } else { rgb(0x74b5ff) };
-        let codex = rows.is_none();
-        let rows = rows.or_else(|| self.snapshot["history"].as_array().map(Vec::as_slice)).unwrap_or_default();
+        let codex = supplier.is_none();
+        let (provider_id, rows) = supplier.unwrap_or_else(|| {
+            ("codex", self.snapshot["history"].as_array().map(Vec::as_slice).unwrap_or_default())
+        });
         let span = Span::for_meter(meter, previous);
         let mode = if codex { self.shell.daily_usage_mode } else { DailyUsageMode::Off };
         let mut days = Vec::new();
@@ -821,13 +833,13 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         };
         let empty = runs.is_empty() && projected.is_empty() && guide.is_none();
         let gold = if self.light { rgba(0x976219e0) } else { rgba(0xe5bd72dc) };
-        let key = chart_id("rate", meter, previous);
+        let key = format!("{provider_id}:{}", chart_id("rate", meter, previous));
         let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .child(if percent { "消耗 · 日累计（%）" } else { "消耗" })
                 .child(caption))
-            .child(div().relative().child(self.plot_with_hover("rate", meter, span, runs, Vec::new(), guide,
+            .child(div().relative().child(self.plot_with_hover(key, "rate", meter, span, runs, Vec::new(), guide,
                 blue, dim.alpha(0.35), gold, maximum, "% / h", self.shell.rate_height.pixels(),
                 self.shell.rate_log_scale, bars, percent, labels, projected, cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
@@ -1103,6 +1115,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
 
 impl Render for Deck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // On Windows, WM_MOUSELEAVE updates GPUI's hover flag and refreshes the
+        // window without necessarily dispatching a final move or MouseExitEvent.
+        if !window.is_window_hovered() {
+            self.chart_hover = None;
+        }
         let auto_fit = std::mem::take(&mut self.auto_fit_pending);
         let measured_footer = Rc::new(Cell::new(32.0_f32));
         if self.smoke {
@@ -1248,7 +1265,7 @@ impl Render for Deck {
                     }
                     if self.shell.rate_chart && item.meta["display"]["rate"] == true {
                         if let Some(history) = item.meta["id"].as_str().and_then(|id| self.extra_history.get(id)) {
-                            card = card.child(self.rate_chart(&m, now(), Some(history), false, cx));
+                            card = card.child(self.rate_chart(&m, now(), Some((id, history)), false, cx));
                         }
                     }
                 }
