@@ -311,6 +311,13 @@ impl SettingsPanel {
         let service = self.extras.clone();
         self.pending = true;
         self.status = "处理中…".into();
+        let lease = self.deck.upgrade().and_then(|d| d.read(cx).collector.active());
+        if matches!(action, SupplierAction::Test) && lease.is_none() {
+            self.status = "只读跟随中，请在采集端测试连接".into();
+            self.pending = false;
+            cx.notify();
+            return;
+        }
         let changed_id = id.clone();
         let task = runtime.spawn(async move {
             let result: Result<(Option<Value>, &'static str), &'static str> = match action {
@@ -321,7 +328,10 @@ impl SettingsPanel {
                     Ok((Some(review), "请核对目标后输入 Key 并授权"))
                 }),
                 SupplierAction::Authorize => service.authorize(&path, &id, &revision, binding.as_deref().unwrap_or(""), key.unwrap_or_default()).await.map(|()| (None, "授权已保存")),
-                SupplierAction::Test => service.refresh(&path, &id, &revision).await.map(|_| (None, "连接成功")),
+                SupplierAction::Test => {
+                    let _lease = lease;
+                    service.refresh(&path, &id, &revision).await.map(|_| (None, "连接成功"))
+                },
                 SupplierAction::Revoke => service.revoke(&id).await.map(|()| (None, "已撤销授权并忘记 Key")),
             };
             let sources = service.list(&path);

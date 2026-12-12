@@ -237,10 +237,15 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         self.reorder_preview = Some(order);
         true
     }
+    fn refresh_delay(&self) -> u64 {
+        if self.snapshot["observer"] == true { quota_app::refresh::FOLLOW_MS }
+        else { self.shell.refresh_minutes * 60_000 }
+    }
+
     fn set_refresh_interval(&mut self, minutes: u64) {
         if ![1, 5, 10, 30].contains(&minutes) { return; }
         self.shell.refresh_minutes = minutes;
-        if !self.busy { self.next_refresh_at = Some(now().saturating_add(minutes * 60_000)); }
+        if !self.busy && self.snapshot["observer"] != true { self.next_refresh_at = Some(now().saturating_add(self.refresh_delay())); }
     }
     fn refresh(&mut self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.request_refresh(cx);
@@ -269,6 +274,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             format!("{label} {used}{reset}{stale}")
         };
         let summary = format!("Quota Deck · {} · {}", summarize("glm", "GLM"), summarize("codex", "Codex"));
+        let summary = if self.snapshot["observer"] == true { format!("只读跟随 · {summary}") } else { summary };
         let _ = tray.set_tooltip(Some(summary));
     }
     fn dismiss_chart_hover(&mut self, cx: &mut Context<Self>) {
@@ -1163,7 +1169,7 @@ impl Render for Deck {
                         .pointer_hint(details, self.light))
                         .child(format!("共 {n} 张可用"))));
             }
-            if let Some(n) = self.snapshot["historyNotice"].as_str() {
+            if let Some(n) = self.snapshot["historyNotice"].as_str().filter(|_| self.snapshot["observer"] != true) {
                 cd = cd.child(n.to_owned());
             }
         }
@@ -1250,6 +1256,7 @@ impl Render for Deck {
                 .and_then(|s| s.split_once(' ').map(|(_, time)| format!("更新 {time}")))
                 .unwrap_or_else(|| "等待可用额度数据".to_owned());
             match self.next_refresh_at {
+                _ if self.snapshot["observer"] == true => format!("只读跟随 · {updated}"),
                 Some(next) => format!("{updated} · {}", status_model::refresh_countdown(next, now())),
                 None => updated,
             }

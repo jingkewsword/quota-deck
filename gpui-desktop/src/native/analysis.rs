@@ -85,6 +85,7 @@ impl Deck {
 
     // A request started with the old authorization must not repopulate the new session.
     pub(super) fn invalidate_supplier(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(lease) = self.collector.active() { lease.forget(id); }
         self.supplier_revision = self.supplier_revision.wrapping_add(1);
         self.analysis_revision = self.analysis_revision.wrapping_add(1);
         self.analysis.remove(id);
@@ -95,12 +96,12 @@ impl Deck {
         cx.notify();
     }
 
-    fn apply_suppliers(&mut self, items: Vec<Supplier>) {
+    fn apply_suppliers(&mut self, items: Vec<Supplier>, minutes: u64) {
         self.extra_history
             .retain(|id| items.iter().any(|item| item.meta["id"] == id));
         for item in &items {
             self.extra_history
-                .record(&item.meta, &item.provider, self.shell.refresh_minutes);
+                .record(&item.meta, &item.provider, minutes);
         }
         self.suppliers = items;
     }
@@ -138,14 +139,27 @@ impl Deck {
                 match result {
                     Ok((snapshot, suppliers)) => {
                         if supplier_revision == this.supplier_revision {
-                            this.apply_suppliers(suppliers);
+                            if (this.snapshot["observer"] == true) != (snapshot.display["observer"] == true) {
+                                this.extra_history = Suppliers::default();
+                            }
+                            let minutes = snapshot.display["sampleMinutes"].as_u64().unwrap_or(interval);
+                            this.apply_suppliers(suppliers, minutes);
                         }
                         this.dataset = snapshot.dataset;
                         this.snapshot = Arc::new(snapshot.display);
                         this.analysis.clear();
                         this.rebuild_analysis(cx);
                     }
-                    Err(e) => this.issue = Some(e),
+                    Err(e) => {
+                        if this.snapshot["observer"] == true {
+                            this.extra_history = Suppliers::default();
+                            this.suppliers.clear();
+                            this.analysis.clear();
+                            this.dataset = Arc::new(Dataset::codex(&Value::Null));
+                            this.snapshot = Arc::new(serde_json::json!({"observer":true}));
+                        }
+                        this.issue = Some(e);
+                    }
                 }
                 this.update_tray_tooltip();
                 if this.refresh_queued {
@@ -153,7 +167,7 @@ impl Deck {
                     this.request_refresh(cx);
                 } else {
                     this.next_refresh_at =
-                        Some(now().saturating_add(this.shell.refresh_minutes * 60_000));
+                        Some(now().saturating_add(this.refresh_delay()));
                 }
                 cx.notify();
             });

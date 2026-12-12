@@ -504,7 +504,10 @@ impl SettingsPanel {
             Ok(note) => {
                 if !self.fixture && !self.form.glm_env {
                     if let Some(deck) = self.deck.upgrade() {
-                        deck.update(cx, |deck, cx| deck.request_refresh(cx));
+                        deck.update(cx, |deck, cx| {
+                            if let Some(lease) = deck.collector.active() { lease.forget("glm"); }
+                            deck.request_refresh(cx);
+                        });
                     }
                 }
                 if self.form.glm_env {
