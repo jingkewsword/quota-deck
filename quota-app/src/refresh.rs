@@ -34,7 +34,9 @@ pub async fn observe(profile: &Path) -> (Snapshot, Vec<Supplier>) {
     let suppliers = quota_deck_core::extra_service::display_sources(profile)
         .unwrap_or_default()
         .into_iter()
-        .map(|meta| {
+        .map(|mut meta| {
+            // Do not connect samples across two owners with different credentials.
+            meta["followSession"] = frame["session"].clone();
             let provider = crate::follow::extra(&frame, &meta, now)
                 .unwrap_or_else(|| providers::sample(Err("等待采集端提供数据")));
             Supplier { meta, provider }

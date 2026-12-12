@@ -102,8 +102,23 @@ impl Lease {
     pub fn publish_builtin(&self, profile: &Path, providers: &Value, minutes: u64) {
         let now = quota_deck_core::providers::clock();
         if let Ok(mut frame) = self.relay.state.lock() {
+            // Tauri refreshes extra sources after the built-ins. Do not wipe a
+            // follower's chart just because it polled between these stages.
+            let mut extra = frame
+                .get_mut("extra")
+                .map(Value::take)
+                .unwrap_or_else(|| json!({}));
+            if let Some(rows) = extra.as_object_mut().filter(|rows| !rows.is_empty()) {
+                let sources =
+                    quota_deck_core::extra_service::display_sources(profile).unwrap_or_default();
+                rows.retain(|id, row| {
+                    sources
+                        .iter()
+                        .any(|s| s["id"] == *id && s["viewRevision"] == row["revision"])
+                });
+            }
             *frame = json!({"v":1,"minutes":minutes.clamp(1,60),
-                "glm":display(&providers["glm"],true,now),"extra":{}});
+                "glm":display(&providers["glm"],true,now),"extra":extra});
         }
         #[cfg(windows)]
         if let Ok(mut task) = self.relay.task.lock() {
@@ -258,7 +273,11 @@ mod pipe {
                 }
                 if buf.last() == Some(&b'\n') && buf.len() <= LIMIT + 1 {
                     peer.write_all(b".").await?;
-                    return Ok(serde_json::from_slice(&buf)?);
+                    let mut frame: Value = serde_json::from_slice(&buf)?;
+                    if frame.is_object() {
+                        frame["session"] = json!(&session[..32]);
+                    }
+                    return Ok(frame);
                 }
             }
             Err(io::ErrorKind::InvalidData.into())
