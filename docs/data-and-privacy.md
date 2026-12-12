@@ -11,8 +11,8 @@ Electron 是默认客户端，GPUI 是可选预览。两者可以分别安装。
 | 应用数据 | 默认 `%APPDATA%\quota-deck-community` | 默认使用同一目录。两端均可用绝对路径 `QUOTA_DECK_USER_DATA_DIR` 指定其他目录 |
 | Codex 登录 | 默认 `~/.codex/auth.json`，可用 `QUOTA_DECK_HOME_DIR` 修改主目录 | 默认 `~/.codex/auth.json`，可用绝对路径 `CODEX_HOME` 指向包含 `auth.json` 的目录 |
 | 窗口和图表偏好 | 应用数据目录中的 `layout.json` 等文件 | `%APPDATA%\quota-deck-gpui` 下的 `window-preferences.json` 和 `forecast-preferences.json`。缺少本地预测模式时尝试读取旧布局中的 `rateForecastMode`，不写回旧布局 |
-| 内置 GLM | 核对目标后授权，支持环境变量、加密保存和 `.env` | 优先读进程中的 `GLM_API_KEY`，其次读兼容的 Windows 凭据。有凭据时正常刷新会查询 GLM，不沿用 Electron 的授权开关 |
-| 自定义供应商 | 读取 `extra-providers.json`，授权和密钥由 Electron 管理 | 读取同名配置，需在「设置 → 自定义供应商」核对目标、保存并授权。Key 保存在 Windows 凭据管理器中，可在同一处撤销 |
+| 内置 GLM | 核对目标后授权，支持环境变量、加密保存和 `.env` | 优先读进程中的 `GLM_API_KEY`，其次读 Windows 凭据。「设置 → 供应商 → GLM Coding Plan」可保存、更换或忘记本机 Key，环境变量不受影响。有凭据时正常刷新会查询 GLM，不沿用 Electron 的授权开关 |
+| 自定义供应商 | 读取 `extra-providers.json`，授权和密钥由 Electron 管理 | 「设置 → 供应商」可将单窗口接口追加到同名配置，也可读取已有映射。核对连接目标后才能填写 Key 并授权。Key 保存在 Windows 凭据管理器中，可在同一处撤销 |
 
 GPUI 不解析 `.env`，不导入 Electron 保存的供应商 Key。更换数据目录不会隔离进程环境变量、Windows 凭据或 GPUI 窗口偏好，也不会关闭联网。只看界面请使用[调试版合成示例](../gpui-desktop/README.md#在-windows-构建)。
 
