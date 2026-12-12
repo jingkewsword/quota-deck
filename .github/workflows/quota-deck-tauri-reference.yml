@@ -1,0 +1,43 @@
+name: Quota Deck Tauri
+on:
+  push:
+    branches: [main]
+    paths: ['tauri-desktop/**', 'rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-tauri-reference.yml']
+  pull_request:
+    branches: [main, 'split/rust-core']
+    paths: ['tauri-desktop/**', 'rust-core/**', 'quota-model/**', 'quota-app/**', 'rust-forecast/**', 'desktop/**', 'assets/**', '.github/workflows/quota-deck-tauri-reference.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: tauri-desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - name: Test the reference bridge
+        run: node --test web/bridge.test.cjs
+      - name: Test Tauri window state and build the reference executable
+        run: |
+          cargo test --locked --bin quota-deck-tauri
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --locked --release --features custom-protocol
+      - name: Smoke-test with synthetic data
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP ('qd-tauri-' + [guid]::NewGuid())
+          $env:CODEX_HOME = $scratch
+          $env:QUOTA_DECK_USER_DATA_DIR = $scratch
+          Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
+          $p = Start-Process (Resolve-Path 'target/release/quota-deck-tauri.exe') -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(25000)) { Stop-Process -Id $p.Id -Force; throw 'Reference window did not open' }
+          if ($p.ExitCode -ne 0) { throw "Reference window failed: $($p.ExitCode)" }

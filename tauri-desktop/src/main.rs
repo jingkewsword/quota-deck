@@ -1,0 +1,381 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(any(feature = "desktop", test))]
+mod charts;
+
+#[cfg(not(feature = "desktop"))]
+fn main() {}
+
+#[cfg(feature = "desktop")]
+mod legacy_layout;
+#[cfg(feature = "desktop")]
+mod settings;
+#[cfg(feature = "desktop")]
+mod shell;
+#[cfg(feature = "desktop")]
+mod window_layout;
+
+#[cfg(feature = "desktop")]
+mod desktop {
+    use crate::{charts, legacy_layout};
+    use quota_app::{supplier::Suppliers, Dataset, Options};
+    use quota_deck_forecast::Mode;
+    use quota_deck_rust::{
+        credentials,
+        extra_service::ExtraService,
+        providers::{self, env_glm, read_bounded},
+    };
+    use reqwest::Client;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use std::{
+        path::Path,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+    use tauri::Manager;
+    struct AppState {
+        busy: AtomicBool,
+        collector: quota_app::collector::Collector,
+        client: Client,
+        snapshot: Mutex<Option<Arc<Dataset>>>,
+        suppliers: Mutex<Suppliers>,
+    }
+    struct Busy<'a>(&'a AtomicBool);
+    impl Drop for Busy<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    #[tauri::command]
+    fn glm_key_status() -> Value {
+        let stored = if cfg!(windows) {
+            credentials::get(credentials::GLM_TARGET).map(|k| k.is_some())
+        } else {
+            Ok(false)
+        };
+        json!({"supported":cfg!(windows),"environment":env_glm().is_some(),
+            "saved":stored.as_ref().is_ok_and(|s| *s),"error":stored.is_err()})
+    }
+    #[tauri::command]
+    fn save_glm_key(key: String) -> Result<(), &'static str> {
+        let key = zeroize::Zeroizing::new(key);
+        if !credentials::valid(key.trim()) {
+            return Err("API Key 为空或格式无效");
+        }
+        credentials::set(credentials::GLM_TARGET, key.trim())
+            .map_err(|_| "无法保存到 Windows 凭据管理器")
+    }
+    #[tauri::command]
+    fn clear_glm_key() -> Result<(), &'static str> {
+        credentials::clear(credentials::GLM_TARGET).map_err(|_| "无法清除 Windows 凭据")
+    }
+    pub(crate) fn electron_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, &'static str> {
+        match std::env::var_os("QUOTA_DECK_USER_DATA_DIR") {
+            Some(p) if Path::new(&p).is_absolute() => Ok(p.into()),
+            Some(_) => Err("旧版数据目录必须为绝对路径"),
+            None => Ok(app
+                .path()
+                .data_dir()
+                .map_err(|_| "找不到旧版数据目录")?
+                .join("quota-deck-community")),
+        }
+    }
+    #[tauri::command]
+    fn read_electron_display(app: tauri::AppHandle) -> Result<Value, &'static str> {
+        let bytes = read_bounded(&electron_dir(&app)?.join("layout.json"), 64 * 1024)
+            .map_err(|_| "找不到可读的旧版显示设置")?;
+        legacy_layout::for_display(&bytes).ok_or("旧版显示设置格式无效")
+    }
+    #[tauri::command]
+    fn list_electron_sources(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+    ) -> Result<Vec<Value>, &'static str> {
+        let sources = service.list(&electron_dir(&app)?)?;
+        let state = app.state::<AppState>();
+        state
+            .suppliers
+            .lock()
+            .map_err(|_| "供应商图表不可用")?
+            .retain(|id| sources.iter().any(|s| s["id"] == id && s["saved"] == true));
+        Ok(sources)
+    }
+    #[tauri::command]
+    async fn test_source(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<(), &'static str> {
+        if id == "glm" {
+            return providers::test_glm(&state.client).await;
+        }
+        let dir = electron_dir(&app)?;
+        service.refresh(&dir, &id, &revision).await.map(|_| ())
+    }
+    #[tauri::command]
+    async fn inspect_extra_source(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+    ) -> Result<Value, &'static str> {
+        service.inspect(&electron_dir(&app)?, &id).await
+    }
+    #[tauri::command]
+    async fn authorize_extra_source(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+        binding: String,
+        key: String,
+    ) -> Result<(), &'static str> {
+        service
+            .authorize(&electron_dir(&app)?, &id, &revision, &binding, key)
+            .await?;
+        app.state::<AppState>()
+            .suppliers
+            .lock()
+            .map_err(|_| "供应商图表不可用")?
+            .remove(&id);
+        Ok(())
+    }
+    #[tauri::command]
+    async fn clear_extra_source(
+        state: tauri::State<'_, AppState>,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+    ) -> Result<(), &'static str> {
+        service.revoke(&id).await?;
+        clear_charts(state, Some(id))
+    }
+    #[tauri::command]
+    async fn refresh_extra_source(
+        smooth_minutes: u16,
+        weighted: quota_deck_forecast::WeightedOptions,
+        show_balance: bool,
+        show_rate: bool,
+        interval_minutes: u64,
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<Value, &'static str> {
+        let state = app.state::<AppState>();
+        let _lease = state.collector.active().ok_or("只读模式，未查询自定义供应商")?;
+        let result =
+            quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
+        let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+        let mut result = result.inspect_err(|_| cache.remove(&id))?;
+        if !show_balance && !show_rate {
+            cache.remove(&id);
+            result["charts"] = json!([]);
+            return Ok(result);
+        }
+        let mut source = result["source"].clone();
+        source["display"] = json!({"balance":show_balance, "rate":show_rate});
+        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        drop(cache);
+        result["charts"] = json!(dataset
+            .map(|d| charts::series(d.analyze(
+                providers::clock(),
+                Options {
+                    smooth_minutes,
+                    weighted,
+                    interval_minutes,
+                    ..Default::default()
+                }
+            )))
+            .unwrap_or_default());
+        Ok(result)
+    }
+    #[tauri::command]
+    fn open_extra_website(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<(), &'static str> {
+        let url = service.website(&electron_dir(&app)?, &id, &revision)?;
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::{
+                Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+            };
+            let verb: Vec<_> = "open".encode_utf16().chain([0]).collect();
+            let target: Vec<_> = url.encode_utf16().chain([0]).collect();
+            // SAFETY: only the parsed, validated HTTPS URL, no extra parameters.
+            let code = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if code as isize <= 32 {
+                return Err("无法用系统浏览器打开网站");
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = url;
+            Err("暂不支持此平台的网站打开操作")
+        }
+    }
+    #[tauri::command]
+    async fn refresh(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        interval_minutes: u64,
+    ) -> Result<Value, &'static str> {
+        if state.busy.swap(true, Ordering::AcqRel) {
+            return Err("已有额度查询在运行");
+        }
+        let _guard = Busy(&state.busy);
+        *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+        let profile = electron_dir(&app)?;
+        let data = if let Some(_lease) = state.collector.acquire(&profile)? {
+            quota_app::refresh::builtin(&state.client, Ok(&profile), interval_minutes).await
+        } else {
+            quota_app::refresh::observe(&profile)
+        };
+        *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
+        Ok(data.display)
+    }
+
+    #[tauri::command]
+    async fn supplier_charts(
+        state: tauri::State<'_, AppState>,
+        smooth_minutes: u16,
+        interval_minutes: u64,
+        weighted: quota_deck_forecast::WeightedOptions,
+    ) -> Result<Value, &'static str> {
+        let sources = state
+            .suppliers
+            .lock()
+            .map_err(|_| "供应商图表不可用")?
+            .datasets();
+        tauri::async_runtime::spawn_blocking(move || {
+            let options = Options {
+                weighted,
+                smooth_minutes,
+                interval_minutes,
+                ..Default::default()
+            };
+            let at = providers::clock();
+            let mut output = json!({});
+            for (id, dataset) in sources {
+                output[id] = json!(charts::series(dataset.analyze(at, options)));
+            }
+            output
+        })
+        .await
+        .map_err(|_| "图表计算失败")
+    }
+
+    #[tauri::command]
+    async fn codex_charts(
+        state: tauri::State<'_, AppState>,
+        mode: Mode,
+        weighted: quota_deck_forecast::WeightedOptions,
+        smooth_minutes: u16,
+        previous: bool,
+        interval_minutes: u64,
+    ) -> Result<Vec<Value>, &'static str> {
+        let snapshot = state.snapshot.lock().map_err(|_| "图表不可用")?.clone();
+        let Some(data) = snapshot else {
+            return Ok(vec![]);
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            charts::codex(
+                &data,
+                mode,
+                previous,
+                providers::clock(),
+                interval_minutes.clamp(1, 60),
+                weighted,
+                smooth_minutes,
+            )
+        })
+        .await
+        .map_err(|_| "图表计算失败")
+    }
+
+    #[tauri::command]
+    fn clear_charts(
+        state: tauri::State<'_, AppState>,
+        id: Option<String>,
+    ) -> Result<(), &'static str> {
+        let mut suppliers = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
+        if let Some(id) = id {
+            suppliers.remove(&id);
+        } else {
+            state.collector.disconnect();
+            *suppliers = Suppliers::default();
+            *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+        }
+        Ok(())
+    }
+    #[tauri::command]
+    fn smoke_test() -> bool {
+        std::env::args().any(|arg| arg == "--smoke-test")
+    }
+    #[tauri::command]
+    fn renderer_ready(app: tauri::AppHandle) {
+        if smoke_test() {
+            app.exit(0);
+        }
+    }
+
+    pub fn run() {
+        let client = providers::client().expect("HTTPS client");
+        tauri::Builder::default()
+            .setup(|app| {
+                super::shell::setup(app);
+                Ok(())
+            })
+            .manage(ExtraService::default())
+            .manage(AppState {
+                busy: AtomicBool::new(false),
+                collector: Default::default(),
+                client,
+                snapshot: Mutex::default(),
+                suppliers: Mutex::default(),
+            })
+            .invoke_handler(tauri::generate_handler![
+                refresh,
+                test_source,
+                crate::settings::open_settings,
+                crate::settings::add_source,
+                crate::settings::widget_action,
+                crate::settings::sync_tray,
+                codex_charts,
+                supplier_charts,
+                clear_charts,
+                smoke_test,
+                renderer_ready,
+                glm_key_status,
+                save_glm_key,
+                clear_glm_key,
+                read_electron_display,
+                list_electron_sources,
+                inspect_extra_source,
+                authorize_extra_source,
+                clear_extra_source,
+                open_extra_website,
+                refresh_extra_source
+            ])
+            .run(tauri::generate_context!())
+            .expect("start Quota Deck Rust");
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn main() {
+    desktop::run();
+}
