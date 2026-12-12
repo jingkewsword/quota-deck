@@ -1,6 +1,6 @@
 //! Native capabilities behind the upstream settings page and tray.
 use crate::{desktop::electron_dir, shell};
-use quota_deck_rust::extra_service::{AuthHeader, ExtraService, SupplierDraft};
+use quota_deck_rust::extra_service::{AuthHeader, ExtraService, SlotDraft, SupplierDraft};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
 
@@ -85,10 +85,13 @@ pub fn add_source(
             name: field("name"),
             url: field("url"),
             header,
-            used: field("used"),
-            limit: field("limit"),
-            reset: field("reset"),
-            hours: field("hours"),
+            primary: SlotDraft {
+                used: field("used"),
+                limit: field("limit"),
+                reset: field("reset"),
+                hours: field("hours"),
+            },
+            ..Default::default()
         },
     )
 }

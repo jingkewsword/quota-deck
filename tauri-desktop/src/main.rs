@@ -35,6 +35,7 @@ mod desktop {
     use tauri::Manager;
     struct AppState {
         busy: AtomicBool,
+        collector: quota_app::collector::Collector,
         client: Client,
         snapshot: Mutex<Option<Arc<Dataset>>>,
         suppliers: Mutex<Suppliers>,
@@ -161,9 +162,10 @@ mod desktop {
         id: String,
         revision: String,
     ) -> Result<Value, &'static str> {
+        let state = app.state::<AppState>();
+        let _lease = state.collector.active().ok_or("只读模式，未查询自定义供应商")?;
         let result =
             quota_app::refresh::custom(&service, &electron_dir(&app)?, &id, &revision).await;
-        let state = app.state::<AppState>();
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
         if !show_balance && !show_rate {
@@ -235,14 +237,13 @@ mod desktop {
             return Err("已有额度查询在运行");
         }
         let _guard = Busy(&state.busy);
-        let profile = electron_dir(&app);
         *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
-        let data = quota_app::refresh::builtin(
-            &state.client,
-            profile.as_deref().map_err(|e| *e),
-            interval_minutes,
-        )
-        .await;
+        let profile = electron_dir(&app)?;
+        let data = if let Some(_lease) = state.collector.acquire(&profile)? {
+            quota_app::refresh::builtin(&state.client, Ok(&profile), interval_minutes).await
+        } else {
+            quota_app::refresh::observe(&profile)
+        };
         *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
         Ok(data.display)
     }
@@ -314,6 +315,7 @@ mod desktop {
         if let Some(id) = id {
             suppliers.remove(&id);
         } else {
+            state.collector.disconnect();
             *suppliers = Suppliers::default();
             *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
         }
@@ -340,6 +342,7 @@ mod desktop {
             .manage(ExtraService::default())
             .manage(AppState {
                 busy: AtomicBool::new(false),
+                collector: Default::default(),
                 client,
                 snapshot: Mutex::default(),
                 suppliers: Mutex::default(),

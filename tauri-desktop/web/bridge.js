@@ -243,7 +243,7 @@
         await replot()
         chart()
         emit()
-        await refreshExtras()
+        if (!r.observer) await refreshExtras()
       }
       state.fetchedAt = Object.values(state.providers).some(p=>p.data) ? Date.now() : null
     } catch {
