@@ -20,6 +20,33 @@ pub fn select_day_labels(candidates: &[(bool, f32, f32)]) -> Vec<usize> {
     selected
 }
 
+/// Fraction from the top of the plot, including the canvas padding.
+pub fn plot_y(value: f32, logarithmic_max: Option<f64>) -> f32 {
+    let scaled = logarithmic_max.map_or(value, |max| {
+        ((f64::from(value) * max).max(0.).ln_1p() / max.ln_1p()) as f32
+    });
+    0.94 - 0.88 * scaled
+}
+
+/// The dashed reference stops where the future budget starts.
+#[derive(Clone, Copy)]
+pub struct MeanEcho {
+    pub end: f32,
+    pub value: f32,
+}
+
+impl MeanEcho {
+    pub fn new(value: Option<f32>, projected: &[(f32, f32)]) -> Option<Self> {
+        let value = value?;
+        let end = projected.first()?.0;
+        (end > 0.).then_some(Self { end, value })
+    }
+
+    pub fn hit(self, x: f32, y: f32, height: f32, log_max: Option<f64>) -> bool {
+        (0.0..self.end).contains(&x) && (y - height * plot_y(self.value, log_max)).abs() <= 5.
+    }
+}
+
 /// Do not select a point across a sampling gap; tolerance covers a single pixel edge.
 pub fn nearest_in_runs(runs: &[Vec<(f32, f32)>], x: f32, tolerance: f32) -> Option<(f32, f32)> {
     runs.iter().filter(|run| {
@@ -130,6 +157,20 @@ pub fn balance_forecast_label(forecast: BalanceForecast, start: u64, end: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mean_echo_tracks_the_drawn_line_only_in_history() {
+        let projection = [(0.8, 0.1), (1., 0.2)];
+        let echo = MeanEcho::new(Some(0.05), &projection).unwrap();
+        assert!(echo.hit(0.3, 90., 100., None));
+        assert!(!echo.hit(0.3, 75., 100., None));
+        assert!(echo.hit(0.3, 74., 100., Some(20.)));
+        assert!(!echo.hit(0.3, 90., 100., Some(20.)));
+        assert!(!echo.hit(0.8, 90., 100., None));
+        assert!(!echo.hit(0.9, 90., 100., None));
+        assert!(MeanEcho::new(None, &projection).is_none());
+        assert!(MeanEcho::new(Some(0.05), &[]).is_none());
+    }
 
     #[test]
     fn day_labels_do_not_overlap_and_today_has_priority() {

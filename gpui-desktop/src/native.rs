@@ -1,5 +1,7 @@
 mod settings;
 mod weekly_report;
+mod pointer_tip;
+use pointer_tip::PointerHint;
 mod analysis;
 use quota_app::{Analysis, Dataset, Options, refresh::Supplier, supplier::Suppliers};
 use crate::{
@@ -16,7 +18,7 @@ use crate::{
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::{Icon, menu::{ContextMenuExt, PopupMenuItem}, theme::{Theme, ThemeMode}, tooltip::Tooltip};
+use gpui_kit::component::{Icon, menu::{ContextMenuExt, PopupMenuItem}, theme::{Theme, ThemeMode}};
 use gpui_kit::component::input::InputState;
 use quota_deck_core::extra_service::ExtraService;
 use serde_json::Value;
@@ -63,7 +65,7 @@ struct ChartHover {
     id: String,
     measured: Option<String>,
     tooltip: String,
-    left: i32,
+    pointer: Point<Pixels>,
 }
 
 fn credit_balance_label(f: chart_parity::BalanceForecast, span: Span) -> String {
@@ -453,7 +455,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 .text_color(if selected { self.ink() } else { self.muted() })
                 .when(selected, |el| el.bg(self.track()))
                 .hover(move |s| s.bg(hover))
-                .tooltip(move |window, cx| Tooltip::new(help).build(window, cx))
+                .pointer_hint(help, self.light)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |deck, _, window, cx| {
                     cx.stop_propagation();
@@ -517,8 +519,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         }).w_full().h(px(14.));
         let mut bar_row = div().relative().w_full().h(px(11.))
             .child(bar.absolute().left(px(0.)).top(px(2.)).w_full());
-        if focus.is_some() {
-            bar_row = bar_row.child(div().absolute().right(px(-5.)).top(px(0.))
+        if let Some(view) = focus {
+            let expiry = chart_parity::local_reset_label(view.visible.end).unwrap_or_default();
+            bar_row = bar_row.child(div().id("focused-credit-expiry").absolute().right(px(-5.)).top(px(0.))
+                .pointer_hint(format!("重置券到期 · {expiry}"), self.light)
                 .child(Icon::default().data(CREDIT_MARKER_ICON).size(px(11.))));
         } else if let (Some(end), Some(period)) = (m.reset_at, m.period_ms) {
             if let Some(start) = end.checked_sub(period) {
@@ -527,7 +531,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     let id = format!("credit-marker-{}-{index}", m.id.as_deref().unwrap_or("window"));
                     bar_row = bar_row.child(div().id(SharedString::from(id)).absolute()
                         .left(relative(position)).ml(px(-5.)).top(px(0.))
-                        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                        .pointer_hint(label, self.light)
                         .child(Icon::default().data(CREDIT_MARKER_ICON).size(px(11.))));
                 }
             }
@@ -624,15 +628,21 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             };
             format!("{duration} 用 {:.1}% · 均 {:.2}%/h", b.remaining, b.mean_per_hour)
         });
-        let mean = budget.filter(|_| focus.is_some()).map(|b| (b.mean_per_hour / value_scale) as f32);
+        let mean = budget.filter(|_| focus.is_some()).map(|b| b.mean_per_hour);
+        let echo = chart_parity::MeanEcho::new(mean.map(|m| (m / value_scale) as f32), &projected);
+        let log_max = logarithmic.then_some(value_scale);
         let tooltip_projection = projected.clone();
         let tooltip_bars = daily_bars.clone();
         let tip = self.chart_hover.as_ref().filter(|hover| hover.id == id)
-            .map(|hover| (hover.left, hover.tooltip.clone()));
+            .map(|hover| (hover.pointer, hover.tooltip.clone()));
         let light = self.light;
         div().id(SharedString::from(id)).relative()
             .on_prepaint(move |rect, _, _| measured.set(Some(rect)))
             .on_mouse_move(cx.listener(move |deck, event: &MouseMoveEvent, _, cx| {
+                if event.dragging() {
+                    deck.dismiss_chart_hover(cx);
+                    return;
+                }
                 let next = bounds.get().and_then(|rect| {
                     let width = rect.size.width.as_f32();
                     let height = rect.size.height.as_f32();
@@ -647,12 +657,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                             let time = span.start.saturating_add((sample_x as f64 * span.duration() as f64) as u64);
                             Some(format!("{} · {:.2}{unit}", chart_parity::local_reset_label(time)?, sample_y as f64 * value_scale))
                         });
-                    let screen_y = |value: f32| {
-                        let scaled = if logarithmic {
-                            ((value as f64 * value_scale).max(0.).ln_1p() / value_scale.ln_1p()) as f32
-                        } else { value };
-                        height * (0.94 - 0.88 * scaled)
-                    };
+                    let screen_y = |value| height * chart_parity::plot_y(value, log_max);
+                    let echo_tip = mean.filter(|_| echo.is_some_and(|line| line.hit(x, y, height, log_max)))
+                        .map(|mean| format!("目标均速回显线 · {mean:.2}%/h\n按当前余额算，供对照历史实测"));
                     let guide_tip = forecast.and_then(|f| {
                         if x < f.from.0 - 4. / width || x > f.to.0 + 4. / width { return None; }
                         let dx = f.to.0 - f.from.0;
@@ -698,7 +705,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     let in_budget = budget.is_some() && projected_tip.as_ref().is_some_and(|(value, _)| {
                         y >= screen_y(*value) - 7. && y <= height * 0.94
                     });
-                    let tooltip = guide_tip
+                    let tooltip = echo_tip.or(guide_tip)
                         .or_else(|| projected_tip.as_ref().filter(|(value, _)| in_budget || (y - screen_y(*value)).abs() <= 7.).map(|(_, tip)| tip.clone()))
                         .or(daily_tip)
                         .or_else(|| measured.clone())
@@ -712,19 +719,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                             }
                             "该位置没有连续采样".into()
                         });
-                    let tip_width = if tooltip.contains('\n') { 206. } else { 178. };
-                    // Keep the short gold interval visible while reading its total.
-                    let mut anchor = at_x - tip_width / 2.;
-                    if in_budget {
-                        if let (Some(first), Some(last)) = (tooltip_projection.first(), tooltip_projection.last()) {
-                            let right = last.0 * width + 6.;
-                            let left = first.0 * width - tip_width - 6.;
-                            if right + tip_width <= width { anchor = right; }
-                            else if left >= 0. { anchor = left; }
-                        }
-                    }
-                    let left = anchor.clamp(0., (width - tip_width).max(0.)) as i32;
-                    Some(ChartHover { id: move_id.clone(), measured, tooltip, left })
+                    Some(ChartHover { id: move_id.clone(), measured, tooltip, pointer: event.position })
                 });
                 if deck.chart_hover != next { deck.chart_hover = next; cx.notify(); }
             }))
@@ -735,14 +730,10 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 }
             }))
             .child(chart_view::balance_plot(shared, breaks, forecast, tone, axis, guide, px(height),
-                logarithmic.then_some(value_scale), now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), Self::history_boundaries(span, now()), projected, opacity, mean))
-            .when_some(tip, |el, (left, text)| el.child(
-                div().absolute().top(px(if text.contains('\n') { -15. } else { 1. })).left(px(left as f32)).rounded(px(5.))
-                    .px(px(5.)).py(px(2.)).text_size(px(10.))
-                    .bg(if light { rgba(0xf6f7f9f5) } else { rgba(0x252a32f5) })
-                    .text_color(if light { rgb(0x202630) } else { rgb(0xf0f2f7) })
-                    .child(text)
-            ))
+                log_max, now_marker, kind == "balance", daily_bars, daily_percentage, estimated_start, self.shell.balance_backfill && !span.is_some_and(|s| s.previous), Self::history_boundaries(span, now()), projected, opacity, echo))
+            .when_some(tip, |el, (pointer, text)| {
+                el.child(deferred(pointer_tip::bubble(pointer, text, light)))
+            })
     }
     fn rate_chart(&self, meter: &Meter, at: u64, supplier: Option<&str>, previous: bool, focus: Option<CreditView>, cx: &mut Context<Self>) -> impl IntoElement {
         let dim = if self.light { rgb(0x4d5965) } else { rgb(0xaab3bf) };
@@ -797,16 +788,22 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             })),
             None => (Vec::new(), None),
         };
+        let has_echo = focus.is_some() && projected.first().is_some_and(|p| p.0 > 0.);
         let empty = runs.is_empty() && projected.is_empty() && guide.is_none();
         let gold = if self.light { rgba(0x976219e0) } else { rgba(0xe5bd72dc) };
-        let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
+        let reading = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone());
+        let caption = reading.clone().unwrap_or_else(|| format!("0–{maximum:.0}% / h"));
         div().flex().flex_col().gap(px(2.))
             .child(div().flex().justify_between().text_size(px(11.)).text_color(dim)
                 .when_some(focus, |el, _| {
-                    let live = latest.map_or_else(|| "实测 —".into(), |(_, rate)| format!("实测 {rate:.1}"));
+                    // The right-hand reading replaces the live number without wrapping the row.
+                    let live = if reading.is_some() { "实测".to_string() }
+                        else { latest.map_or_else(|| "实测 —".into(), |(_, rate)| format!("实测 {rate:.1}")) };
                     el.child(div().flex().gap(px(6.)).child(div().text_color(blue).child(live))
                         .when_some(budget, |el, b| el.child(div().text_color(gold)
-                            .child(format!("目标均速 {:.1}", b.mean_per_hour)))))
+                            .child(if has_echo && reading.is_some() { format!("均速回显线 {:.1}", b.mean_per_hour) }
+                                else if has_echo { format!("目标均速回显线 {:.1}", b.mean_per_hour) }
+                                else { format!("目标均速 {:.1}", b.mean_per_hour) }))))
                 })
                 .when(focus.is_none(), |el| el.child({
                     let label = if percent { "日累计（%）" } else { "消耗" };
@@ -880,14 +877,14 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .child(div().flex().gap(px(6.)).items_center().text_size(px(15.)).text_color(summary_color)
                 .when(expiry_warning, |el| el.child(div().id("credit-expiry-warning").size(px(12.))
                     .rounded_full().bg(rgba(0x66aeff30)).flex().items_center().justify_center()
-                    .tooltip(|window, cx| Tooltip::new("有重置券将在 24 小时内到期").build(window, cx))
+                    .pointer_hint("有重置券将在 24 小时内到期", self.light)
                     .child(div().size(px(6.)).rounded_full().bg(rgb(0x66aeff)))))
                 .child(summary).child(div().text_size(px(11.)).text_color(self.muted()).child(if collapsed { "▸" } else { "▾" })))
             .child(div().id(SharedString::from(format!("reorder-{id}")))
                     .absolute().right(px(0.)).top(px(-2.)).px(px(5.)).py(px(2.))
                     .rounded(px(5.)).bg(self.track()).cursor_move().text_color(self.muted())
                     .opacity(0.).group_hover("provider-header", |style| style.opacity(1.))
-                    .tooltip(|window, cx| Tooltip::new("拖动调整顺序").build(window, cx))
+                    .pointer_hint("拖动调整顺序", self.light)
                     .child("⠿")
                     .on_mouse_down(MouseButton::Left, cx.listener(move |deck, event: &MouseDownEvent, _, cx| {
                         deck.reorder_offsets.clear();
@@ -1070,7 +1067,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         div().id(id).flex_none().cursor_pointer().px(px(4.)).py(px(2.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .rounded(px(4.)).text_color(self.ink()).role(Role::Button).aria_label(label)
-            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+            .pointer_hint(label, self.light)
             .hover(move |style| style.bg(hover))
             .child(Icon::default().data(icon).size(px(16.)))
     }
@@ -1163,7 +1160,7 @@ impl Render for Deck {
                     n.max(0.) as usize, chart_parity::local_date_label);
                 cd = cd.child(div().id("codex-credits").flex().justify_between().gap(px(8.))
                     .child(label).child(div().id("codex-credit-details").when(n > 0., |el| el.underline()
-                        .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx)))
+                        .pointer_hint(details, self.light))
                         .child(format!("共 {n} 张可用"))));
             }
             if let Some(n) = self.snapshot["historyNotice"].as_str() {

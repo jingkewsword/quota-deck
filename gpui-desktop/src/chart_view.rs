@@ -1,5 +1,5 @@
 //! GPUI drawing for chart data computed by the model layer.
-use crate::chart_parity::BalanceForecast;
+use crate::chart_parity::{BalanceForecast, MeanEcho, plot_y};
 use crate::{history_model::BreakKind, model::PlotBreak};
 use gpui_kit::*;
 use std::rc::Rc;
@@ -22,18 +22,16 @@ pub fn balance_plot(
     history_boundaries: Vec<f32>,
     projected: Vec<(f32, f32)>,
     budget_opacity: f32,
-    target_mean: Option<f32>,
+    mean_echo: Option<MeanEcho>,
 ) -> impl IntoElement {
     let area = tone.alpha(0.17);
     canvas(
         |_, _, _| (),
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
-            let point_for = |(x, y): (f32, f32)| {
-                let y = logarithmic_max.map_or(y, |max| ((y as f64 * max).max(0.).ln_1p() / max.ln_1p()) as f32);
-                point(
+            let point_for = |(x, y): (f32, f32)| point(
                 bounds.origin.x + bounds.size.width * x,
-                bounds.origin.y + bounds.size.height * (0.94 - 0.88 * y),
-            )};
+                bounds.origin.y + bounds.size.height * plot_y(y, logarithmic_max),
+            );
             for &x in &history_boundaries {
                 if x <= 0. { continue; }
                 let mut grid = PathBuilder::stroke(px(1.));
@@ -172,10 +170,10 @@ pub fn balance_plot(
                 marker.move_to(point_for((x, 0.))); marker.line_to(point_for((x, y)));
                 if let Ok(path) = marker.build() { window.paint_path(path, rgba(0xffffffbb)); }
             }
-            if let (Some(mean), Some(&(x, _))) = (target_mean, projected.first()) {
+            if let Some(echo) = mean_echo {
                 // A subdued reference across the measured interval makes the
                 // current required pace comparable to past usage, even in log mode.
-                paint_dashed(window, point_for((0., mean)), point_for((x, mean)), guide.alpha(0.48));
+                paint_dashed(window, point_for((0., echo.value)), point_for((echo.end, echo.value)), guide.alpha(0.48));
             }
             if budget_opacity > 0. && projected.len() >= 2 {
                 // The fill uses the exact guide coordinates (including log scale).
