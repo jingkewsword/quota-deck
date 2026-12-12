@@ -5,6 +5,19 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    paths-ignore:
+      - 'rust-core/**'
+      - 'quota-app/**'
+      - 'quota-model/**'
+      - 'rust-forecast/**'
+      - 'gpui-desktop/**'
+      - 'tauri-desktop/**'
+      - 'tools/forecast-backtest/**'
+      - '.github/workflows/quota-deck-*.yml'
+      - '.gitignore'
+      - '*.md'
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
 
 permissions:

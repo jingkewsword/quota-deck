@@ -67,6 +67,8 @@
 
 ## 开发
 
+可选的 [Rust 共享库](rust-core/README.md)可独立测试，包含采集、历史、实测速率和预测。现有 Electron 客户端的构建与运行无需安装 Rust。
+
 需要 Node.js 22.12+ 和 pnpm。在仓库目录运行：
 
 ```sh

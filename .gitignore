@@ -6,3 +6,9 @@ dist/
 !.env.example
 *.pem
 *.key
+
+/rust-core/target/
+/quota-model/target/
+/rust-forecast/target/
+
+/quota-app/target/

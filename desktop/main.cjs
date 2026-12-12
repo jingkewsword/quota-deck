@@ -3005,7 +3005,23 @@ async function runSmoke() {
   } else console.log('Quota Deck smoke passed')
 }
 
+// Hold a shared Windows handle until process exit. The Rust clients open
+// this same empty file with no sharing. Electron's own lock excludes its peers.
+let collectorHandle
 async function start() {
+  if (process.platform === 'win32' && !smoke && !demo) {
+    try {
+      await fs.mkdir(app.getPath('userData'), { recursive: true })
+      collectorHandle = await fs.open(path.join(app.getPath('userData'), 'quota-collector.lock'), 'a+')
+    } catch (error) {
+      const busy = error.code === 'EBUSY'
+      dialog.showErrorBox('Quota Deck', busy
+        ? '另一个版本正在采集。请从托盘退出该版本后再启动。'
+        : '无法锁定采集目录，已暂停查询。请检查数据目录的权限。')
+      app.exit(busy ? 0 : 1)
+      return
+    }
+  }
   let saved = null
   if (!demo || smoke) {
     try { displayOverrides = await displayStore.load(); displaySettingsReady = true } catch { displaySettingsError = true }

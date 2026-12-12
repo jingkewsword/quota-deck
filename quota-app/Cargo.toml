@@ -1,0 +1,17 @@
+[package]
+name = "quota-app"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+providers = ["dep:quota-deck-core", "dep:tokio", "dep:reqwest"]
+
+[dependencies]
+quota-model = { path = "../quota-model" }
+quota-deck-forecast = { path = "../rust-forecast" }
+quota-deck-core = { path = "../rust-core", features = ["providers"], optional = true }
+tokio = { version = "1", features = ["rt", "macros"], optional = true }
+reqwest = { version = "0.12", default-features = false, optional = true }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
