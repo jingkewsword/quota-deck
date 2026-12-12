@@ -6,3 +6,9 @@ dist/
 !.env.example
 *.pem
 *.key
+
+/rust-core/target/
+/gpui-desktop/target/
+/gpui-desktop/preview/
+/rust-forecast/target/
+/quota-model/target/

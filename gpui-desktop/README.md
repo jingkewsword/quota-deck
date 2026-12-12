@@ -1,0 +1,61 @@
+# Quota Deck · Windows GPUI 预览版
+
+这是可选的 Windows x64 客户端。默认下载仍是 [Electron 正式版](../README.md#安装)，macOS 请继续使用 Electron。GPUI 用 Rust 原生绘制，运行时无需 Electron、Node.js 或 WebView2。
+
+## 试用与回退
+
+1. 在仓库 Actions 中选择 **Quota Deck GPUI**，找到对应提交通过的分支推送构建，下载 `quota-deck-gpui-win-x64`。如果下载的是 ZIP，解压后只需保留 `quota-deck-gpui.exe`。没有对应产物时可在本地构建。
+2. 从托盘退出 Electron。两个客户端默认共用 Windows 用户数据目录，同一时间只运行一个采集端。想先看界面且不查询真实额度，可使用下方的调试示例。
+3. 正常启动 EXE 会查询已配置的服务，并读取可归属的历史。右键挂件或托盘图标调整显示，在「设置」里管理自定义供应商。隐藏窗口后程序仍在托盘运行。
+4. 回退时从托盘退出 GPUI，重新打开 Electron。无须转换或删除历史。两个版本各自保留设置与保存的 Key，移除 EXE 不会撤销授权。详见[数据与隐私](../docs/data-and-privacy.md)。
+
+## 连接账号
+
+- **Codex** 使用本机 Codex CLI 的 `auth.json`。只保存在系统凭据库中的登录信息无法直接读取。
+- **内置 GLM** 优先使用进程中的 `GLM_API_KEY`，也可使用已存在的兼容 Windows 凭据。配置后，正常启动就可能发起查询。预览版没有内置 GLM 专用的 Key 输入框，不加载 `.env` 或 Electron 保存的 Key。
+- **自定义供应商** 先准备用户数据目录下的 `extra-providers.json`，可参考[配置示例](../examples/README.md)。打开「设置 → 自定义供应商」，选「核对目标」，确认网址、认证请求头和解析地址后输入或更换 Key，点「保存并授权」，再点「测试连接」。目标变化时重新核对。要停止授权，选「撤销并忘记 Key」。此流程使用 Windows 凭据管理器，不依赖 Electron 的授权状态。
+
+## 如何读图
+
+- **余额图** 的绿色实线表示实测余额。灰色连接和回溯至 100% 的区域仅供显示，不写入历史。绿虚线估算何时耗尽或重置时还剩多少。周窗口优先看最近 24 小时的降幅。历史满 12 小时可提前估算，满 4 小时且采样充分、消耗分散时也可出线。未满 24 小时的悬停提示标「初估」。5 小时窗口看最近一小时，要求同一周期内至少三个连续有效点。详见[预测条件和悬停验收](../docs/balance-forecast-interaction-plan.md)。
+- **消耗图** 的蓝线表示实测速率。Codex 金线可选关闭、简单、均分或复杂，只分配重置前的剩余额度，不改变蓝线或余额预测。计算在本机完成，预测结果不落盘。
+- **每日消耗量** 可显示累计百分比或每小时速率。跨本地午夜的有效区间按时长拆分，断档和重置不计入。**显示上周用量** 查看当前窗口起点之前的 168 小时，隐藏当前周期预测和进度。两项均可在右键菜单或设置中调整。
+
+## 在 Windows 构建
+
+安装支持 Rust 2024 edition 的稳定版 MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK（含资源编译器）。在仓库根目录执行所需命令。
+
+```powershell
+# 交互示例，仅调试构建支持。使用合成数据，不保存窗口偏好
+cargo run --locked --manifest-path gpui-desktop/Cargo.toml -- --fixture-test
+# 正常运行，使用本机账号
+cargo run --locked --manifest-path gpui-desktop/Cargo.toml
+# 构建单文件 EXE，内嵌图标和 MIT 许可
+cargo build --locked --release --manifest-path gpui-desktop/Cargo.toml
+```
+
+默认输出为 `gpui-desktop\target\release\quota-deck-gpui.exe`。请勿把 `--fixture-test` 用在发布版上，发布版会忽略该参数。CI 用 `--smoke-test` 短暂开窗并退出。桌面验收可加 `--test-secondary-display` 选择副屏。
+
+## 开发与验证
+
+| 目录 | 职责 | 从仓库根目录单独验证 |
+| --- | --- | --- |
+| [rust-core](../rust-core/) | 采集、认证、账号归属、历史读写 | `cargo test --locked --manifest-path rust-core/Cargo.toml --features providers` |
+| [quota-model](../quota-model/) | 分段、实测速率、每日消耗、上周区间 | `cargo test --locked --manifest-path quota-model/Cargo.toml` |
+| [rust-forecast](../rust-forecast/) | Codex 四档消耗预测 | `cargo test --locked --manifest-path rust-forecast/Cargo.toml` |
+| [gpui-desktop](./) | 原生窗口、设置、绘制、命中检测和余额外推 | `cargo test --locked --manifest-path gpui-desktop/Cargo.toml` |
+
+每个目录独立锁定依赖。改动库的依赖时也要检查调用方的锁文件。修改共享数据或业务规则时，按[双端对照清单](../docs/quota-deck-gpui-parity.md)核对两个客户端。Windows 构建和开窗检查不能代替桌面交互验收。
+
+## 单文件体积实验
+
+Windows x64 上，对[历史提交 `1a77967`](https://github.com/jingkewsword/quota-deck/commit/1a77967) 的静态 VC 运行库 release 做了一次本机对照：常规 `opt-level = "s"` 为 20,932,608 字节；临时启用 Thin LTO 和单代码生成单元后为 19,058,176 字节。优化版的隔离合成数据启动检查通过，尚未完成真实数据、不同设备或性能对比；不能以启动通过代替界面验收。该实验未修改默认发布配置：
+
+```powershell
+$env:RUSTFLAGS = '-C target-feature=+crt-static'
+$env:CARGO_PROFILE_RELEASE_LTO = 'thin'
+$env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+cargo build --locked --release --manifest-path gpui-desktop/Cargo.toml
+```
+
+这些环境变量只应在用于构建的独立 shell 进程中设置。更换编译配置会重新编译依赖并增加缓存；Windows 图形和系统 DLL 仍由操作系统提供。

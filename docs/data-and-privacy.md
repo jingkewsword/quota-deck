@@ -2,7 +2,27 @@
 
 [返回 Quota Deck README](../README.md)
 
-## 认证与设置
+## Windows 上切换客户端
+
+Electron 是默认客户端，GPUI 是可选预览。两者可以分别安装。切换前请从托盘退出正在运行的版本，隐藏窗口仍会采样。两个进程同时使用同一目录可能重复写入历史。
+
+| 数据 | Electron | GPUI 预览版 |
+| --- | --- | --- |
+| 应用数据 | 默认 `%APPDATA%\quota-deck-community` | 默认使用同一目录。两端均可用绝对路径 `QUOTA_DECK_USER_DATA_DIR` 指定其他目录 |
+| Codex 登录 | 默认 `~/.codex/auth.json`，可用 `QUOTA_DECK_HOME_DIR` 修改主目录 | 默认 `~/.codex/auth.json`，可用绝对路径 `CODEX_HOME` 指向包含 `auth.json` 的目录 |
+| 窗口和图表偏好 | 应用数据目录中的 `layout.json` 等文件 | `%APPDATA%\quota-deck-gpui` 下的 `window-preferences.json` 和 `forecast-preferences.json`。缺少本地预测模式时尝试读取旧布局中的 `rateForecastMode`，不写回旧布局 |
+| 内置 GLM | 核对目标后授权，支持环境变量、加密保存和 `.env` | 优先读进程中的 `GLM_API_KEY`，其次读兼容的 Windows 凭据。有凭据时正常刷新会查询 GLM，不沿用 Electron 的授权开关 |
+| 自定义供应商 | 读取 `extra-providers.json`，授权和密钥由 Electron 管理 | 读取同名配置，需在「设置 → 自定义供应商」核对目标、保存并授权。Key 保存在 Windows 凭据管理器中，可在同一处撤销 |
+
+GPUI 不解析 `.env`，不导入 Electron 保存的供应商 Key。更换数据目录不会隔离进程环境变量、Windows 凭据或 GPUI 窗口偏好，也不会关闭联网。只看界面请使用[调试版合成示例](../gpui-desktop/README.md#在-windows-构建)。
+
+### 历史兼容与回退
+
+在同一 Windows 用户和数据目录下，GPUI 使用原有的 `quota-history.jsonl` 与受系统保护的 `history-scope.enc`。Codex 图表只使用能归属到当前成员和工作区的记录。请保留原始目录，单独复制 JSONL 无法恢复身份分组。正常采样会追加记录，退出 GPUI 再打开 Electron 即可回退，试用期间新增的历史不会自动撤销。
+
+内置 GLM 成功查询会追加历史。其他自定义供应商的图表采样仅保留在内存中。回溯、断档连接和预测均不写成真实采样。两端的图表和交互差异见[对照清单](quota-deck-gpui-parity.md)。
+
+## Electron 认证与设置
 
 认证只由本机 Electron 主进程读取，用于向对应服务发送只读额度请求，不会发送给渲染进程。GLM 请求 `open.bigmodel.cn`；Codex 请求 `chatgpt.com`。Codex 的接口是非公开接口，上游变动可能影响可用性；应用不会兑换重置券。菜单中隐藏 GLM 和 Codex 卡片只改变显示，不停止查询；其他额外来源可在配置文件中设置 `visible: false` 来隐藏并停止请求。
 
@@ -12,7 +32,7 @@
 
 Linux 源码运行时，由于无法确认异步加密是否使用安全密钥库，应用禁用 GLM Key 的本机加密读写，请改用 `GLM_API_KEY` 环境变量；已有加密文件不会删除或覆盖。
 
-## 历史记录与图表
+## Electron 历史记录与图表
 
 成功刷新通常会向用户数据目录中的 `quota-history.jsonl` 追加一行。`timestampMs` 是该来源查询完成时的 Unix 毫秒时间戳（自 1970-01-01 00:00:00 UTC 起的毫秒数）；`provider` 和 `data` 分别记录来源与卡片使用的额度数据。手动刷新和自动刷新都会记录，即使用量与上次相同。Windows 下的文件位置为 `%APPDATA%\quota-deck-community\quota-history.jsonl`。
 

@@ -8,6 +8,15 @@
 
 透明置顶桌面挂件，显示 **OpenAI Codex** 的额度、重置倒计时和用量进度。也支持配置额外供应商，详见[添加自定义供应商](#添加自定义供应商)。当前界面为简体中文。
 
+## 选择客户端
+
+| 客户端 | 平台 | 获取方式 |
+| --- | --- | --- |
+| Electron（默认） | Windows x64、macOS Apple Silicon 和 Intel | [正式版下载](https://github.com/Moyf/quota-deck/releases)，安装和使用方法见下文 |
+| Rust + GPUI（可选预览） | Windows x64 | 按 [GPUI 试用指南](gpui-desktop/README.md) 从源码构建，或下载对应提交的 Actions 产物 `quota-deck-gpui-win-x64` |
+
+两个版本可以分别安装。切换前请从托盘彻底退出当前版本，避免向同一份历史重复采样。GPUI 沿用可归属的本机历史，单独保存窗口偏好。内置 GLM 和自定义供应商的授权方式有差异，试用前请先看[数据与隐私](docs/data-and-privacy.md)。
+
 ## 安装
 
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
@@ -19,6 +28,8 @@
 开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/desktop-packages.yml) 对应运行的 Artifacts 下载。
 
 ## 快速开始
+
+以下操作适用于 Electron。GPUI 的设置入口和回退步骤见[试用指南](gpui-desktop/README.md)。
 
 1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
 2. 如需同时显示 **GLM Coding Plan**，在「设置 → 供应商 → GLM Coding Plan → 配置 API」保存 Key。环境变量 `GLM_API_KEY` 优先；Linux 源码运行请使用环境变量。
@@ -67,7 +78,9 @@
 
 ## 开发
 
-需要 Node.js 22.12+ 和 pnpm。在仓库目录运行：
+两个客户端可以独立构建。Windows 上可用 `cargo run --locked --manifest-path gpui-desktop/Cargo.toml -- --fixture-test` 打开 GPUI 合成示例，详见[构建要求与模块说明](gpui-desktop/README.md)。
+
+Electron 需要 Node.js 22.12+ 和 pnpm。在仓库目录运行以下命令。
 
 ```sh
 pnpm install --frozen-lockfile
