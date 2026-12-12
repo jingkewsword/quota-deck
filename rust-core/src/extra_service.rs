@@ -18,6 +18,9 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
+mod draft;
+pub use draft::{AuthHeader, SupplierDraft};
+
 const CONFIG_LIMIT: usize = 128 * 1024;
 const VAULT: &str = "io.github.jingkewsword.quota-deck-rust/extra/";
 const REAUTHORIZE: &str = "地址或配置已变化，已暂停；请核对并重新授权";
