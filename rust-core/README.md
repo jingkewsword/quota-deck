@@ -14,7 +14,7 @@ credential targets, and JSONL format remain unchanged.
 A host supplies its data directory, refresh interval and current time. Use
 `providers::refresh` for scoped Codex/GLM data and `ExtraService` for explicitly
 authorized custom sources. Only pass data for the current account to the models.
-Use one collector per profile. Switching hosts requires exiting the previous one.
+On Windows the updated clients elect one collector per profile. Other windows follow locally and retry the lock every 30 seconds. Older versions ignore this protocol and should be closed. See [the coordination contract](../quota-app/README.md#collection-and-read-only-following).
 
 - [quota-model](../quota-model/) normalizes observations, validates history, and computes measured usage.
 - [rust-forecast](../rust-forecast/) owns all estimates, including balance, depletion, backfill and rate guidance.
