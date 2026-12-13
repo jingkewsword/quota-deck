@@ -106,6 +106,9 @@ impl Deck {
         self.suppliers = items;
     }
     pub(super) fn request_refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_intent(false, cx);
+    }
+    pub(super) fn refresh_with_intent(&mut self, automatic: bool, cx: &mut Context<Self>) {
         if self.smoke || self.fixture {
             return;
         }
@@ -131,7 +134,7 @@ impl Deck {
         let extras = self.extras.clone();
         let interval = self.shell.refresh_minutes;
         let supplier_revision = self.supplier_revision;
-        let task = rt.spawn(quota_app::refresh::all(self.collector.clone(), extras, profile(), interval));
+        let task = rt.spawn(quota_app::refresh::all(self.collector.clone(), extras, profile(), interval, automatic));
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or(Err("额度查询已中止"));
             let _ = this.update(cx, |this, cx| {

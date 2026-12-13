@@ -238,7 +238,8 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         true
     }
     fn refresh_delay(&self) -> u64 {
-        if self.snapshot["observer"] == true { quota_app::refresh::FOLLOW_MS }
+        if let Some(at) = self.snapshot["takeoverAt"].as_u64() { at.saturating_sub(now()).min(3_600_000) }
+        else if self.snapshot["observer"] == true { quota_app::refresh::FOLLOW_MS }
         else { self.shell.refresh_minutes * 60_000 }
     }
 
@@ -274,7 +275,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             format!("{label} {used}{reset}{stale}")
         };
         let summary = format!("Quota Deck · {} · {}", summarize("glm", "GLM"), summarize("codex", "Codex"));
-        let summary = if self.snapshot["observer"] == true { format!("只读跟随 · {summary}") } else { summary };
+        let summary = if let Some(at) = self.snapshot["takeoverAt"].as_u64() {
+            format!("已接管 · {} · {summary}", status_model::refresh_countdown(at, now()))
+        } else if self.snapshot["observer"] == true { format!("只读跟随 · {summary}") } else { summary };
         let _ = tray.set_tooltip(Some(summary));
     }
     fn dismiss_chart_hover(&mut self, cx: &mut Context<Self>) {
@@ -388,7 +391,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     let delay = match this
                         .update(cx, |deck, cx| {
                             if deck.next_refresh_at.is_some_and(|next| now() >= next) {
-                                deck.request_refresh(cx);
+                                deck.refresh_with_intent(true, cx);
                             } else {
                                 cx.notify();
                             }
@@ -1288,6 +1291,8 @@ impl Render for Deck {
                 .and_then(|s| s.split_once(' ').map(|(_, time)| format!("更新 {time}")))
                 .unwrap_or_else(|| "等待可用额度数据".to_owned());
             match self.next_refresh_at {
+                Some(next) if self.snapshot["takeoverAt"].is_u64() =>
+                    format!("已接管 · {}", status_model::refresh_countdown(next, now())),
                 _ if self.snapshot["observer"] == true => format!("只读跟随 · {updated}"),
                 Some(next) => format!("{updated} · {}", status_model::refresh_countdown(next, now())),
                 None => updated,
