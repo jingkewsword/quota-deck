@@ -60,23 +60,38 @@ pub(super) fn guide<T: TimeZone>(
         // Keep Advanced's observed daily rhythm, including quiet hours.
         // Only splitting that rhythm by day type needs multiple dates.
         let sigma = f64::from(opts.sigma_minutes);
-        let group_trust = d
-            .groups
-            .iter()
-            .map(|g| {
-                (g.dates.len().saturating_sub(1) as f64 / 2.).min(1.)
-                    * (g.observed as f64 / DAY as f64).min(1.)
-            })
-            .fold(1., f64::min);
+        let today = date(tz, now as f64).map(ord);
+        let week = today.and_then(|day| d.calendar.fit(day, sigma));
+        let group_trust = d.calendar.group_coverage()
+            * d.groups
+                .iter()
+                .map(|g| {
+                    (g.dates.len().saturating_sub(1) as f64 / 2.).min(1.)
+                        * (g.observed as f64 / DAY as f64).min(1.)
+                })
+                .fold(1., f64::min);
         let groups =
             (group_trust > 0.).then(|| d.groups.each_ref().map(|g| weighted::smooth(g, sigma)));
         let base = weighted::smooth(&d.all, sigma);
+        let expected = move |day: i32, h: f64| {
+            let mut v = base.at(h);
+            if let Some(groups) = &groups {
+                let by_day = groups[weekend(day) as usize].at(h);
+                v += (by_day - v) * group_trust;
+            }
+            week.as_ref().map_or(v, |p| p.blend(day, h, v))
+        };
+        // Only adjust the rest of today, never future dates or the history.
+        let factor = today.map_or(1., |day| {
+            d.calendar
+                .today_factor(day, d.all.mean(), |h| expected(day, h))
+        });
         move |t: f64| {
             let h = local_hour(tz, t / HOUR as f64);
-            let mut v = base.at(h);
-            if let (Some(groups), Some(day)) = (&groups, date(tz, t)) {
-                let by_day = groups[weekend(ord(day)) as usize].at(h);
-                v += (by_day - v) * group_trust;
+            let day = date(tz, t).map(ord);
+            let mut v = expected(day.unwrap_or_default(), h);
+            if day == today {
+                v *= factor;
             }
             if let Some(recent) = d.recent_rate {
                 let mix = 0.55 * (-(t - now as f64) / HOUR as f64).exp();
@@ -272,6 +287,52 @@ mod tests {
         assert_eq!(late.last().unwrap().1, late[0].1);
         assert!(late[late.len() / 2].1 > 2400.);
         assert!((area(&late) - 40.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn weekly_fit_learns_different_weekdays_without_changing_advanced() {
+        // Unix day zero is Thursday. Repeated busy Thursdays, quiet Fridays,
+        // including a single holiday on the most recent Thursday.
+        let now = 8 * WEEK;
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: now + WEEK,
+        };
+        let mut rows = vec![];
+        for w in 0..8 {
+            let mut remaining = 100.;
+            for h in 0..=168 {
+                rows.push(Sample {
+                    window: Window {
+                        reset: (w + 1) * WEEK,
+                        ..win
+                    },
+                    t: w * WEEK + h * HOUR,
+                    remaining,
+                    interval: HOUR,
+                    plan: None,
+                    capped: false,
+                });
+                remaining -= match h / 24 {
+                    0 if w == 7 => 0.,
+                    0 => 0.9,
+                    1 => 0.1,
+                    _ => 0.4,
+                };
+            }
+        }
+        let opts = WeightedOptions::default();
+        let last_two = &rows[6 * 169..];
+        let adv = |r: &[Sample<'_>]| weighted::fit(&Utc, r, win, now, opts).unwrap();
+        assert_eq!(adv(&rows).at(12.), adv(last_two).at(12.));
+        let ratio = |r: &[Sample<'_>]| {
+            let p = guide(&Utc, r, win, now, win.reset, 50., opts);
+            assert!((area(&p) - 50.).abs() < 1e-8);
+            p[12 * 4].1 / p[36 * 4].1
+        };
+        assert!((ratio(last_two) - 1.).abs() < 0.01);
+        assert!(ratio(&rows) > 7.);
     }
 
     #[test]
