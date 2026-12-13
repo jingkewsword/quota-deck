@@ -1,5 +1,8 @@
 //! One authoritative request path per source. The host owns connection policy.
-use crate::Dataset;
+use crate::{
+    Dataset,
+    collector::{Collector, Turn},
+};
 use quota_deck_core::{extra_service::ExtraService, providers};
 use serde_json::Value;
 use std::{
@@ -22,12 +25,40 @@ pub async fn builtin(
 
 pub const FOLLOW_MS: u64 = 30_000;
 
-pub async fn observe(profile: &Path) -> (Snapshot, Vec<Supplier>) {
-    let frame = crate::follow::receive(profile).await;
+/// A waiting owner can keep its last display but never relay it or use it
+/// as a fresh sample. Recheck Codex independently against the current login.
+pub async fn observe(
+    collector: &Collector,
+    profile: &Path,
+    wait_until: Option<u64>,
+) -> (Snapshot, Vec<Supplier>) {
+    let frame = if wait_until.is_some() {
+        collector
+            .observed
+            .lock()
+            .ok()
+            .and_then(|previous| {
+                previous
+                    .as_ref()
+                    .filter(|(path, _)| path == profile)
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or_default()
+    } else {
+        let frame = crate::follow::receive(profile).await;
+        if let Ok(mut last) = collector.observed.lock() {
+            *last = Some((profile.to_owned(), frame.clone()));
+        }
+        frame
+    };
     let mut result = snapshot(providers::observe(profile));
     let now = providers::clock();
     if let Some(glm) = crate::follow::glm(&frame, now) {
         result.display["providers"]["glm"] = glm;
+    }
+    if let Some(at) = wait_until {
+        result.display["takeoverAt"] = at.into();
+        result.display["historyNotice"] = "已接管采集，等待上次采集的刷新间隔结束".into();
     }
     result.display["followMs"] = FOLLOW_MS.into();
     result.display["sampleMinutes"] = frame["minutes"].as_u64().unwrap_or(5).clamp(1, 60).into();
@@ -68,10 +99,13 @@ pub async fn all(
     service: Arc<ExtraService>,
     profile: Result<PathBuf, &'static str>,
     minutes: u64,
+    automatic: bool,
 ) -> Result<(Snapshot, Vec<Supplier>), &'static str> {
     let path = profile.as_deref().map_err(|e| *e)?;
-    let Some(lease) = collector.acquire(path)? else {
-        return Ok(observe(path).await);
+    let lease = match collector.turn(path, automatic)? {
+        Turn::Collect(lease) => lease,
+        Turn::Follow => return Ok(observe(&collector, path, None).await),
+        Turn::WaitUntil(at) => return Ok(observe(&collector, path, Some(at)).await),
     };
     let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
     let (snapshot, suppliers) = tokio::join!(

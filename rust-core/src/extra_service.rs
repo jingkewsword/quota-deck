@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 mod draft;
 pub use draft::{AuthHeader, SlotDraft, SupplierDraft};
 
-const CONFIG_LIMIT: usize = 128 * 1024;
+const CONFIG_LIMIT: usize = custom_source::MAX_SOURCES * custom_source::SOURCE_BYTES;
 const VAULT: &str = "io.github.jingkewsword.quota-deck-rust/extra/";
 const REAUTHORIZE: &str = "地址或配置已变化，已暂停；请核对并重新授权";
 const MISSING: &str = "未授权此供应商";

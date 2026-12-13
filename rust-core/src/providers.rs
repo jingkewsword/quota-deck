@@ -2,6 +2,7 @@
 use crate::{credentials, credit_details, history_member, parse_codex, parse_glm};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
@@ -17,6 +18,7 @@ const GLM: &str = "https://open.bigmodel.cn/api/monitor/usage/quota/limit";
 pub fn client() -> Result<Client, reqwest::Error> {
     Client::builder()
         .timeout(Duration::from_secs(12))
+        .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }
@@ -55,11 +57,86 @@ fn stale_codex(
     Some(previous)
 }
 
-fn retryable_codex(error: &str) -> bool {
-    matches!(error,
-        "网络请求失败或超时" | "请求太频繁，请稍后重试" | "服务暂时不可用" |
-        "额度响应读取失败" | "响应不是有效 JSON" | "未获取到配额数据"
-    )
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Retry(&'static str),
+    Stale(&'static str),
+    Cooldown(&'static str, u64),
+    Stop(&'static str),
+}
+
+impl Failure {
+    fn message(&self) -> &'static str {
+        match *self {
+            Self::Cooldown(message, _) => message,
+            Self::Retry(message) | Self::Stale(message) | Self::Stop(message) => message,
+        }
+    }
+
+    fn http(status: u16, retry_after: bool) -> Self {
+        // Leave the cooldown to a later refresh when Retry-After is present.
+        match status {
+            401 => Self::Stop("认证失败（HTTP 401）"),
+            403 => Self::Stop("访问被拒绝（HTTP 403）"),
+            429 => Self::Stale("请求太频繁，请稍后重试"),
+            408 | 500 | 502..=504 if !retry_after => Self::Retry("服务暂时不可用"),
+            408 | 500..=599 => Self::Stale("服务暂时不可用"),
+            _ => Self::Stop("服务返回错误"),
+        }
+    }
+}
+
+const LOGIN_CHANGED: &str = "Codex 登录已变更，请重新刷新";
+
+fn retry_deadline(header: &str, now: u64) -> Option<u64> {
+    let text = header.trim();
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return now.checked_add(text.parse::<u64>().ok()?.checked_mul(1000)?);
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(text).ok()?;
+    date.timestamp_millis().try_into().ok()
+}
+
+// Only the current login's cooldown is needed. Never retain its bearer token.
+struct Cooldown {
+    login: [u8; 32],
+    until: u64,
+    message: &'static str,
+}
+
+impl Cooldown {
+    fn key(a: &Auth) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(a.workspace.len().to_be_bytes())
+            .chain_update(a.workspace.as_bytes())
+            .chain_update(a.token.as_bytes())
+            .finalize().into()
+    }
+
+    fn applies(&self, login: &[u8; 32], now: u64) -> bool {
+        &self.login == login && now < self.until
+    }
+}
+
+static USAGE_COOLDOWN: Mutex<Option<Cooldown>> = Mutex::new(None);
+
+async fn retry_usage<F: std::future::Future<Output = Result<Value, Failure>>>(
+    mut request: impl FnMut() -> F,
+    active: impl Fn() -> bool,
+    delays: [Duration; 2],
+) -> Result<Value, Failure> {
+    let mut result = request().await;
+    for delay in delays {
+        if !matches!(result, Err(Failure::Retry(_))) {
+            break;
+        }
+        tokio::time::sleep(delay).await;
+        if !active() {
+            return Err(Failure::Stop(LOGIN_CHANGED));
+        }
+        result = request().await;
+    }
+    result
 }
 
 fn still_active(a: &Auth) -> bool {
@@ -84,14 +161,28 @@ pub fn read_bounded(file: &Path, max: usize) -> std::io::Result<Vec<u8>> {
     }
     Ok(data)
 }
+fn login_dir(
+    deck_home: Option<PathBuf>,
+    codex_home: Option<PathBuf>,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    if let Some(dir) = deck_home {
+        return dir.is_absolute().then(|| dir.join(".codex"))
+            .ok_or("QUOTA_DECK_HOME_DIR 必须是绝对路径");
+    }
+    if let Some(dir) = codex_home {
+        return dir.is_absolute().then_some(dir).ok_or("CODEX_HOME 必须是绝对路径");
+    }
+    home().filter(|dir| dir.is_absolute()).map(|dir| dir.join(".codex"))
+        .ok_or("未找到用户主目录")
+}
+
 fn auth() -> Result<Auth, &'static str> {
-    let dir = match std::env::var_os("CODEX_HOME") {
-        Some(p) if Path::new(&p).is_absolute() => p.into(),
-        Some(_) => return Err("CODEX_HOME 必须是绝对路径"),
-        None => std::env::home_dir()
-            .ok_or("未找到用户主目录")?
-            .join(".codex"),
-    };
+    let dir = login_dir(
+        std::env::var_os("QUOTA_DECK_HOME_DIR").map(PathBuf::from),
+        std::env::var_os("CODEX_HOME").map(PathBuf::from),
+        std::env::home_dir,
+    )?;
     let bytes = read_bounded(&dir.join("auth.json"), 65_536)
         .map_err(|_| "未找到可用的 Codex 文件式登录")?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| "Codex 登录文件格式不正确")?;
@@ -119,14 +210,28 @@ pub async fn fetch_with_encoding_policy(
     req: RequestBuilder,
     identity_only: bool,
 ) -> Result<Value, &'static str> {
-    let mut resp = req.send().await.map_err(|_| "网络请求失败或超时")?;
-    match resp.status().as_u16() {
-        200 => (),
-        401 => return Err("认证失败（HTTP 401）"),
-        403 => return Err("访问被拒绝（HTTP 403）"),
-        429 => return Err("请求太频繁，请稍后重试"),
-        500..=599 => return Err("服务暂时不可用"),
-        _ => return Err("服务返回错误"),
+    fetch_json(req, identity_only).await.map_err(|e| e.message())
+}
+
+async fn fetch_json(req: RequestBuilder, identity_only: bool) -> Result<Value, Failure> {
+    let mut resp = req.send().await.map_err(|e| {
+        if e.is_timeout() || e.is_connect() || (e.is_request() && !e.is_builder()) {
+            Failure::Retry("网络请求失败或超时")
+        } else {
+            Failure::Stop("网络请求失败")
+        }
+    })?;
+    if resp.status().as_u16() != 200 {
+        let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER);
+        let failure = Failure::http(resp.status().as_u16(), retry_after.is_some());
+        if let Failure::Stale(message) = failure {
+            if let Some(until) = retry_after.and_then(|v| v.to_str().ok())
+                .and_then(|v| retry_deadline(v, clock()))
+            {
+                return Err(Failure::Cooldown(message, until));
+            }
+        }
+        return Err(failure);
     }
     if identity_only
         && resp
@@ -135,16 +240,16 @@ pub async fn fetch_with_encoding_policy(
             .iter()
             .any(|v| !v.to_str().is_ok_and(|s| s.eq_ignore_ascii_case("identity")))
     {
-        return Err("额度接口返回不支持的压缩响应");
+        return Err(Failure::Stop("额度接口返回不支持的压缩响应"));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| "额度响应读取失败")? {
+    while let Some(chunk) = resp.chunk().await.map_err(|_| Failure::Retry("额度响应读取失败"))? {
         if body.len() + chunk.len() > 262_144 {
-            return Err("额度响应过大");
+            return Err(Failure::Stop("额度响应过大"));
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| "响应不是有效 JSON")
+    serde_json::from_slice(&body).map_err(|_| Failure::Stale("响应不是有效 JSON"))
 }
 pub fn sample(res: Result<Value, &'static str>) -> Value {
     match res {
@@ -203,10 +308,10 @@ async fn codex(
     profile: Result<&Path, &'static str>,
     interval: u64,
     login: &Result<Auth, &'static str>,
-) -> (Value, Vec<Value>, Option<&'static str>) {
+) -> (Result<Value, Failure>, Vec<Value>, Option<&'static str>) {
     let a = match login {
         Ok(a) => a,
-        Err(e) => return (sample(Err(e)), vec![], None),
+        Err(e) => return (Err(Failure::Stop(e)), vec![], None),
     };
     let request = |url| {
         client
@@ -218,10 +323,34 @@ async fn codex(
             .header("Origin", ORIGIN)
             .header("Referer", "https://chatgpt.com/")
     };
-    let mut data = match fetch(request(CODEX)).await.and_then(|v| parse_codex(&v)) {
+    let key = Cooldown::key(a);
+    {
+        let cooldown = USAGE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = cooldown.as_ref().filter(|c| c.applies(&key, clock())) {
+            return (Err(Failure::Stale(wait.message)), vec![], None);
+        }
+    }
+    let usage = retry_usage(
+        || fetch_json(request(CODEX), false),
+        || still_active(a),
+        [Duration::from_secs(2), Duration::from_secs(4)],
+    );
+    let result = tokio::time::timeout(Duration::from_secs(20), usage)
+        .await
+        .unwrap_or(Err(Failure::Stale("网络请求失败或超时")))
+        .and_then(|v| parse_codex(&v).map_err(Failure::Stale));
+    let mut data = match result {
         Ok(d) => d,
-        Err(e) => return (sample(Err(e)), vec![], None),
+        Err(Failure::Cooldown(message, until)) if still_active(a) => {
+            let mut cooldown = USAGE_COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
+            *cooldown = Some(Cooldown { login: key, until, message });
+            return (Err(Failure::Stale(message)), vec![], None);
+        }
+        Err(e) => return (Err(e), vec![], None),
     };
+    if !still_active(a) {
+        return (Err(Failure::Stop(LOGIN_CHANGED)), vec![], None);
+    }
     #[cfg(windows)]
     let fetched_at = clock();
     if data["credits"].as_f64().is_some_and(|v| v > 0.) {
@@ -232,7 +361,7 @@ async fn codex(
         }
     }
     if !still_active(a) {
-        return (sample(Err("Codex 登录已变更，请重新刷新")), vec![], None);
+        return (Err(Failure::Stop(LOGIN_CHANGED)), vec![], None);
     }
     #[cfg(not(windows))]
     let history: Result<Vec<Value>, &'static str> = {
@@ -258,8 +387,8 @@ async fn codex(
         .map_err(|_| "无法安全读写原版额度历史；额度刷新正常")
     })();
     match history {
-        Ok(rows) => (sample(Ok(data)), rows, None),
-        Err(note) => (sample(Ok(data)), vec![], Some(note)),
+        Ok(rows) => (Ok(sample(Ok(data))), rows, None),
+        Err(note) => (Ok(sample(Ok(data))), vec![], Some(note)),
     }
 }
 /// An ephemeral local pipe name and challenge, unrelated to provider keys.
@@ -334,14 +463,15 @@ pub async fn refresh(
 fn recover_codex(
     login: Option<&Auth>,
     profile: Option<&Path>,
-    mut provider: Value,
+    result: Result<Value, Failure>,
     rows: Vec<Value>,
     note: Option<&'static str>,
 ) -> (Value, Vec<Value>, Option<&'static str>) {
     let mut cache = LAST_CODEX.lock().unwrap_or_else(|poison| poison.into_inner());
     let Some(login) = login else {
         *cache = None;
-        return (provider, Vec::new(), note);
+        let error = result.err().map_or(LOGIN_CHANGED, |e| e.message());
+        return (sample(Err(error)), Vec::new(), note);
     };
     if !still_active(login) {
         *cache = None;
@@ -350,17 +480,19 @@ fn recover_codex(
     let scope = profile.zip(login.member.as_ref()).map(|(profile, member)| Scope {
         profile: profile.into(), workspace: login.workspace.clone(), member: member.clone(),
     });
-    if provider["data"].is_object() {
-        *cache = scope.map(|scope| CachedCodex { scope, provider: provider.clone() });
-        return (provider, rows, note);
-    }
-    let Some(error) = provider["error"].as_str().filter(|error| retryable_codex(error)) else {
-        *cache = None;
-        return (provider, Vec::new(), note);
+    let error = match result {
+        Ok(provider) => {
+            *cache = scope.map(|scope| CachedCodex { scope, provider: provider.clone() });
+            return (provider, rows, note);
+        }
+        Err(Failure::Stop(error)) => {
+            *cache = None;
+            return (sample(Err(error)), Vec::new(), note);
+        }
+        Err(e) => e.message(),
     };
-    if let Some(stale) = stale_codex(&mut cache, scope.as_ref(), error) {
-        provider = stale;
-    }
+    let provider = stale_codex(&mut cache, scope.as_ref(), error)
+        .unwrap_or_else(|| sample(Err(error)));
 
     // A cold start can show scoped history, but it must not present a
     // disk sample as a live reply. No key initialization or sample write.
@@ -413,10 +545,60 @@ mod tests {
     }
 
     #[test]
-    fn auth_errors_do_not_reuse_old_data() {
-        assert!(retryable_codex("网络请求失败或超时"));
-        assert!(retryable_codex("请求太频繁，请稍后重试"));
-        assert!(!retryable_codex("认证失败（HTTP 401）"));
-        assert!(!retryable_codex("访问被拒绝（HTTP 403）"));
+    fn login_overrides_never_fall_back_on_invalid_paths() {
+        let root = std::env::temp_dir();
+        let deck = root.join("deck");
+        let codex = root.join("codex");
+        let home = || Some(root.clone());
+        assert_eq!(login_dir(Some(deck.clone()), Some(codex.clone()), home).unwrap(), deck.join(".codex"));
+        assert_eq!(login_dir(None, Some(codex.clone()), home).unwrap(), codex);
+        assert_eq!(login_dir(None, None, home).unwrap(), root.join(".codex"));
+        for invalid in ["", "relative"] {
+            assert!(login_dir(Some(invalid.into()), Some(codex.clone()), home).is_err());
+            assert!(login_dir(None, Some(invalid.into()), home).is_err());
+        }
+    }
+
+    #[test]
+    fn cooldown_obeys_http_dates_seconds_and_login_scope() {
+        assert_eq!(retry_deadline("120", 55), Some(120_055));
+        assert_eq!(retry_deadline("Sun, 06 Nov 1994 08:49:37 GMT", 0), Some(784111777000));
+        assert_eq!(retry_deadline("-1", 0), None);
+        assert_eq!(retry_deadline("18446744073709551615", 0), None);
+        let mut auth = Auth { workspace: "one".into(), token: "fixture".into(), member: None };
+        let wait = Cooldown { login: Cooldown::key(&auth), until: 42, message: "wait" };
+        assert!(wait.applies(&Cooldown::key(&auth), 41));
+        assert!(!wait.applies(&Cooldown::key(&auth), 42));
+        auth.workspace = "two".into();
+        assert!(!wait.applies(&Cooldown::key(&auth), 41));
+        auth.workspace = "one".into();
+        auth.token = "different".into();
+        assert!(!wait.applies(&Cooldown::key(&auth), 41));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retries_are_bounded_and_stop_on_login_change_or_cooldown() {
+        for status in [401, 403] {
+            assert!(matches!(Failure::http(status, false), Failure::Stop(_)));
+        }
+        for status in [408, 500, 502, 503, 504] {
+            assert!(matches!(Failure::http(status, false), Failure::Retry(_)));
+            assert!(matches!(Failure::http(status, true), Failure::Stale(_)));
+        }
+        for (status, active, expected) in [(503, true, 3), (503, false, 1), (429, true, 1), (401, true, 1)] {
+            let mut calls = 0;
+            let error = retry_usage(
+                || {
+                    calls += 1;
+                    std::future::ready(Err(Failure::http(status, false)))
+                },
+                || active,
+                [Duration::ZERO; 2],
+            ).await.unwrap_err();
+            assert_eq!(calls, expected);
+            if !active {
+                assert_eq!(error, Failure::Stop(LOGIN_CHANGED));
+            }
+        }
     }
 }

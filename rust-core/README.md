@@ -20,3 +20,10 @@ On Windows the updated clients elect one collector per profile. Other windows fo
 - [rust-forecast](../rust-forecast/) owns all estimates, including balance, depletion, backfill and rate guidance.
 - [quota-app](../quota-app/) coordinates refresh, scoped sample collection and analysis for both desktops.
 - Hosts own user interaction, timers, rendering and IPC. Raw history stays in Rust.
+
+## Compatibility and failure handling
+
+- Resolve the login directory in order from `QUOTA_DECK_HOME_DIR/.codex`, `CODEX_HOME`, then `~/.codex`. An invalid override stops the read. Do not modify login files.
+- Retry transient Codex usage failures at most twice within 20 seconds. Never retry 401/403. Observe a valid Retry-After cooldown for that login. Recheck membership before appending and before displaying a response. Identical Codex observations within 30 seconds are suppressed, while changed values are kept.
+- Like Electron, allow up to 20 custom sources of at most 128 KiB each. An oversized declaration or a previous preview's 21–24 source file stays untouched. Reduce it to the supported size before use. Edits take a short OS file lock, recheck the original contents, and replace the file through a unique sibling.
+- GLM uses GLM_API_KEY if supplied, otherwise the Windows credential store. Custom credentials require explicit target and address confirmation. Do not import an Electron key or a project .env file. Shared observations cannot authorize a new client.
