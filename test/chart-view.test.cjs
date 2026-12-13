@@ -40,3 +40,17 @@ test('the rate scale is stable for minor changes and separate between views',()=
   assert.equal(hours[0].start,hour)
   assert.equal(hours.at(-1).end,6*hour)
 })
+
+test('auto fit keeps the measured width, respects the work area and ignores stale dimensions', () => {
+  const { fitBounds } = require('../desktop/widget-fit.cjs')
+  const area = { x: -1920, y: -100, width: 1920, height: 1000 }
+  const win = { x: -440, y: 430, width: 400, height: 420 }
+  const view = { viewportWidth: 320, viewportHeight: 336, height: 760 }
+  assert.deepEqual(fitBounds(win, area, view, 1.25), { ...win, y: 150, height: 750 })
+  assert.deepEqual(fitBounds(win, area, { ...view, height: 90 }, 1.25), { ...win, height: 180 })
+  assert.equal(fitBounds(win, area, { ...view, viewportWidth: 318 }, 1.25), null)
+  assert.equal(fitBounds(win, area, { ...view, height: NaN }, 1.25), null)
+  assert.equal(fitBounds(win, area, view, 1), null)
+  const prefs = applyPreferencesPatch(normalizePreferences(), { floatingFooter: false })
+  assert.equal(normalizePreferences(prefs).floatingFooter, false)
+})

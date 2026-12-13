@@ -19,7 +19,6 @@ const { requestIdentity } = require('./extra-request-identity.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { appendSample, loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
-const { openWeeklyReport, updateWeeklyReport, closeWeeklyReport, validatePng } = require('./report.cjs')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
   FONT_SIZES,
@@ -37,6 +36,8 @@ const {
   applyPreferencesPatch,
   effectiveVisible
 } = require('./preferences.cjs')
+const { openWeeklyReport, updateWeeklyReport, closeWeeklyReport, validatePng } = require('./report.cjs')
+const { fitBounds } = require('./widget-fit.cjs')
 const { demoQuota } = require('./demo.cjs')
 const { createExtraHistory } = require('./extra-history.cjs')
 const { createExtraDisplayStore, effectiveDisplay } = require('./extra-display-store.cjs')
@@ -1145,6 +1146,12 @@ function menuTemplate({ forSettings = false } = {}) {
       }
     },
     {
+      label: '浮动状态栏',
+      type: 'checkbox',
+      checked: preferences.floatingFooter,
+      click: () => setPreferences({ floatingFooter: !preferences.floatingFooter })
+    },
+    {
       label: '重置窗口布局',
       click: () => {
         win.setBounds(restoreBounds(null, [screen.getPrimaryDisplay().workArea]))
@@ -1156,7 +1163,7 @@ function menuTemplate({ forSettings = false } = {}) {
     ] },
     ...(extraConfigError ? [{ label: `额外供应商配置：${extraConfigError}`, enabled: false }] : []),
     ...(blockedExtraIds.size ? [{ label: '部分额外供应商的密钥绑定无法读取，相关配置未生效，请检查用户数据目录', enabled: false }] : []),
-    ...(forSettings ? [] : diagnosticsItems()),
+    ...(forSettings ? [] : [{ id: 'settings', label: '设置…', click: () => void openSettings() }, ...diagnosticsItems()]),
     ...(historyReadError ? [{ label: '额度历史读取失败', enabled: false }] : []),
     ...(historyIdentityError ? [{ label: '无法确认 Codex 成员与工作区，历史和旧快照已停用', enabled: false }] : []),
     ...(historyScopeError ? [{ label: '无法安全隔离 Codex 历史，仅保留本次运行的采样', enabled: false }] : []),
@@ -1698,6 +1705,7 @@ async function runDragSmoke() {
     await pull(await aboveMiddle('glm'))
     await probeWhen('p => p.order.join() === "codex,glm" && p.dom.cardOrder.join() === "codex,glm"')
 
+    await query("Promise.all(document.getAnimations().filter(a => a.effect.target.matches('.provider-card')).map(a => a.finished)).then(() => true)")
     const title = await center('[data-provider="glm"] .card-head')
     const target = { x: title.x - 28, y: title.y }
     await press(title)
@@ -1748,6 +1756,7 @@ async function runSmoke() {
   await reloadExtraProviders()
   await runSettingsSmoke()
   const items = menu().items
+  assert.ok(items.some(item => item.id === 'settings'), 'native menu keeps a settings shortcut')
   assert.equal(items.some(item => item.label === '配置 GLM API Key'), false)
   const glmMenu = items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === 'GLM Coding Plan')
   assert.ok(glmMenu.submenu.items.some(item => item.label === '配置 API'))
@@ -2017,7 +2026,10 @@ async function runSmoke() {
       reportWindow.webContents.once('did-fail-load', () => reject(Error('weekly report failed to load')))
     })
     const bytes = await reportWindow.webContents.executeJavaScript(`(async () => {
-      if (!document.querySelector('main section') || document.querySelector('button').disabled) throw Error('weekly report unavailable')
+      for (let i = 0; i < 100 && document.querySelector('button').disabled; i++)
+        await new Promise(resolve => setTimeout(resolve, 25))
+      if (!document.querySelector('main section') || document.querySelector('button').disabled)
+        throw Error('weekly report unavailable: ' + document.querySelector('output').textContent)
       return png(report)
     })()`)
     assert.ok(validatePng(bytes, nativeImage).length > 0)
@@ -2076,8 +2088,12 @@ async function runSmoke() {
   expect('light theme card', lightPalette[1], 'rgba(249, 250, 252, 0.82)')
   expect('light theme window stays transparent', lightPalette[2], 'rgba(0, 0, 0, 0)')
   await captureSmokeOutput('light')
+  // Wait for the height requested by the last chart toggle before manually resizing.
+  const heightLimit = Math.floor(screen.getDisplayMatching(win.getBounds()).workArea.height * 0.75)
+  await probeWhen(`p => !scheduled && Math.abs(innerHeight - Math.max(${MIN_HEIGHT}, Math.min(contentHeight(), ${heightLimit}))) <= 1`)
   const savedBounds = win.getBounds()
   win.setBounds({ ...savedBounds, height: 240 })
+  await probeWhen('p => Math.abs(innerHeight - 240) <= 1')
   const scrollGutters = await win.webContents.executeJavaScript(`new Promise(resolve => requestAnimationFrame(() => {
     const cards = document.querySelector('#cards')
     cards.scrollTop = cards.scrollHeight
@@ -2087,7 +2103,7 @@ async function runSmoke() {
       resolve({ scroll: cards.scrollTop, left: last.left - box.left, right: box.right - last.right, bottom: box.bottom - last.bottom })
     })
   }))`)
-  assert.ok(scrollGutters.scroll > 0 && scrollGutters.left >= 10 && scrollGutters.right >= 10 && scrollGutters.bottom >= 14, 'scrolling retains room for card shadows')
+  assert.ok(scrollGutters.scroll > 0 && scrollGutters.left >= 10 && scrollGutters.right >= 10 && scrollGutters.bottom >= 14, 'scrolling retains room for card shadows ' + JSON.stringify(scrollGutters))
   await captureSmokeOutput('light-scrolled')
   win.setBounds(savedBounds)
   const originalThemeSource = nativeTheme.themeSource
@@ -2170,7 +2186,7 @@ async function runSmoke() {
   expect('in-period reset marker', plain.resets.length, 1)
   await win.webContents.executeJavaScript("document.querySelector('.week-switch button:last-child').click()")
   await probeWhen('p => prefs().untilExpiry && document.querySelector(".window[data-credit-end] .bar-reset")?.style.left === "100%"')
-  assert.equal(await win.webContents.executeJavaScript('Number(document.querySelector(".window[data-credit-end]").dataset.resetAt)'), weeklyResetAt)
+  assert.equal(await win.webContents.executeJavaScript('Number(document.querySelector(".window[data-credit-end]").dataset.resetAt)'), chartData.windows[0].resetAt)
   menu().getMenuItemById('codex').submenu.items.find(item => item.label.startsWith('券前视图')).click()
   await probeWhen('p => !prefs().untilExpiry && !document.querySelector(".window[data-credit-end]")')
   const markerPercent = Number(plain.resets[0].replace('%', ''))
@@ -3243,6 +3259,16 @@ async function start() {
   win.on('hide', () => settingsWindow?.close())
   ipcMain.on('quota:settings', event => {
     if (fromWindow(event)) void openSettings()
+  })
+  ipcMain.on('quota:menu', event => {
+    if (fromWindow(event) && !shutdownStarted) menu().popup({ window: win })
+  })
+  ipcMain.on('quota:fit', (event, measured) => {
+    if (!fromWindow(event) || locked || gesture || shutdownStarted || win.isMinimized()) return
+    const bounds = win.getBounds()
+    const area = screen.getDisplayMatching(bounds).workArea
+    const next = fitBounds(bounds, area, measured, win.webContents.getZoomFactor())
+    if (next) win.setBounds(next)
   })
   ipcMain.handle('settings:read', event => fromSettings(event) ? settingsModel() : null)
   ipcMain.on('settings:navigate', (event, page, chartPage) => {

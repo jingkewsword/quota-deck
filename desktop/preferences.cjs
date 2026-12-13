@@ -111,12 +111,13 @@ function normalizePreferences(value, extraIds = []) {
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
-    untilExpiry: false,
     balanceChart: 'off',
     rateChart: 'off',
     showForecast: true,
     showRecommended: true,
     showLastWeek: false,
+    untilExpiry: false,
+    floatingFooter: true,
     dailyUsageMode: 'off',
     rateLogScale: false,
     predictRate: false,
@@ -132,12 +133,15 @@ function normalizePreferences(value, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek', 'untilExpiry']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek']) {
     if (typeof value[key] === 'boolean') preferences[key] = value[key]
   }
   if (Object.hasOwn(DAILY_USAGE_MODES, value.dailyUsageMode)) preferences.dailyUsageMode = value.dailyUsageMode
   else if (value.showDailyUsage === true) preferences.dailyUsageMode = 'percent'
   if (typeof value.showMcp === 'boolean') preferences.showMcp = value.showMcp
+  for (const field of ['untilExpiry', 'floatingFooter']) {
+    if (typeof value[field] === 'boolean') preferences[field] = value[field]
+  }
   if (typeof value.codexDaily === 'boolean') preferences.codexDaily = value.codexDaily
   // New providers become visible when upgrading an older saved layout.
   const savedVisible = Array.isArray(value.visible) ? value.visible.filter(id => ids.includes(id)) : ids
@@ -166,11 +170,14 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek', 'untilExpiry']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek']) {
     if (typeof update[key] === 'boolean') next[key] = update[key]
   }
   if (Object.hasOwn(DAILY_USAGE_MODES, update.dailyUsageMode)) next.dailyUsageMode = update.dailyUsageMode
   if (typeof update.showMcp === 'boolean') next.showMcp = update.showMcp
+  for (const field of ['untilExpiry', 'floatingFooter']) {
+    if (typeof update[field] === 'boolean') next[field] = update[field]
+  }
   if (typeof update.codexDaily === 'boolean') next.codexDaily = update.codexDaily
   // 显式带 visible 的更新才动显示集合；至少保留一家：想全关的更新被拒绝，
   // 保留更新前的集合（菜单项取消勾选后由回推状态自动恢复勾选）。

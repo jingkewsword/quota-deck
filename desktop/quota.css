@@ -82,7 +82,7 @@ body.gesture-active #surface {
   flex: 1;
   flex-direction: column;
   gap: 14px;
-  justify-content: safe center;
+  justify-content: flex-start;
   min-height: 0;
   padding: 12px 12px 16px;
   overflow-y: auto;
@@ -101,7 +101,40 @@ body.gesture-active #surface {
   outline: 1px solid var(--card-border);
   outline-offset: -1px;
 }
+/* Both modes reserve the toolbar's real height, even while it fades out. */
+body.floating-footer #cards {
+  flex: 0 1 auto;
+}
+body.floating-footer #footer {
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+body.floating-footer #surface:hover #footer,
+body.floating-footer #footer:has(:focus-visible) {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  body.floating-footer #footer { transition: none }
+}
+
+
+.head-summary[data-level='offline'] { color: var(--yellow) }
+.head-summary[data-expiring]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  margin-right: 9px;
+  background: #66aeff;
+  box-shadow: 0 0 0 3px #66aeff30;
+}
+
 .provider-card.dragging {
+  position: relative;
+  z-index: 5;
+  will-change: transform;
   outline-color: var(--card-border-hover);
   box-shadow: 0 12px 30px var(--shadow);
 }
@@ -237,6 +270,12 @@ body.gesture-active #surface {
 .window[data-level='red'] {
   --level: var(--red);
 }
+.week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
+.week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
+.week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
+.window-head, .window-meta { flex-wrap: wrap; row-gap: 2px }
+.bar-reset { overflow: visible }
+
 .window-head {
   display: flex;
   align-items: baseline;
@@ -652,9 +691,3 @@ body:not(.locked) #surface:hover .resize {
 .extra-footer { display: flex; justify-content: space-between; margin-top: 6px; }
 .extra-action { padding: 0; border: 0; background: none; color: inherit; opacity: .75; text-decoration: underline dotted; cursor: pointer; font: inherit; }
 .extra-website { margin-left: auto; }
-
-.week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
-.week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
-.week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
-.window-head, .window-meta { flex-wrap: wrap; row-gap: 2px }
-.bar-reset { overflow: visible }

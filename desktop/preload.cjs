@@ -2,6 +2,8 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('quotaDeck', {
   state: () => ipcRenderer.invoke('quota:state'),
+  contextMenu: () => ipcRenderer.send('quota:menu'),
+  fit: measured => ipcRenderer.send('quota:fit', measured),
   openSettings: () => ipcRenderer.send('quota:settings'),
   lock: (enabled) => ipcRenderer.send('quota:lock', enabled),
   refresh: () => ipcRenderer.send('quota:refresh'),

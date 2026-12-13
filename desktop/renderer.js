@@ -63,7 +63,7 @@ let state = null
 let windowGesture = null
 let suppressTitleClick = false
 const MOVE_THRESHOLD = 4
-// 拖动手柄调序：卡片留在槽位里，指针越过另一张卡中线时交换。
+// 拖动手柄调序：卡片跟随指针，指针越过另一张卡中线时交换。
 let reorder = null
 
 function el(tag, className, text) {
@@ -98,10 +98,10 @@ function prefs() {
 // 折叠时标题行右侧的摘要：主窗口百分比，离线或无数据时降级显示。
 function providerSummary(provider) {
   if (!provider) return { text: '…', level: null }
-  if (provider.error && !provider.data) return { text: '离线', level: null }
+  if (provider.error && !provider.data) return { text: '离线', level: 'offline' }
   const data = provider.data
   const window = data?.tokenWindow || data?.windows?.[0]
-  if (!window) return { text: '—', level: null }
+  if (!window) return { text: '暂无额度', level: null }
   return {
     text: `${Math.round(window.usedPercent)}%`,
     level: format.levelForUsed(window.usedPercent)
@@ -700,11 +700,24 @@ function updateCard(card, provider, now) {
   updateCardBody(card, provider, now)
 }
 
+const animations = new WeakMap()
+function settle(card, previousTop) {
+  animations.get(card)?.cancel()
+  const dy = previousTop - card.getBoundingClientRect().top
+  if (Math.abs(dy) < 1 || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  const animation = card.animate([{ transform: 'translateY(' + dy + 'px)' }, { transform: 'translateY(0)' }],
+    { duration: 180, easing: 'cubic-bezier(.22,.75,.25,1)' })
+  animations.set(card, animation)
+}
+
 function finishReorder(save = true) {
   if (!reorder) return
   const { card, pointerId, startOrder } = reorder
   reorder = null
+  const offset = card.getBoundingClientRect().top
   card.classList.remove('dragging')
+  card.style.removeProperty('transform')
+  settle(card, offset)
   if (cards.hasPointerCapture(pointerId)) cards.releasePointerCapture(pointerId)
   if (!save) return
   const visibleOrder = [...cards.children].map((node) => node.dataset.provider)
@@ -726,6 +739,11 @@ function onReorderMove(event) {
   const { card, y } = reorder
   const direction = Math.sign(event.clientY - y)
   reorder.y = event.clientY
+  const follow = () => {
+    const top = event.clientY - reorder.startY + reorder.startTop + cards.scrollTop - reorder.scroll
+    card.style.transform = 'translateY(' + (top - card.offsetTop) + 'px)'
+  }
+  follow()
   if (!direction) return
   // 只比较拖动方向的邻卡，避免一次移动触发交换后又换回去。
   let neighbor = direction < 0 ? card.previousElementSibling : card.nextElementSibling
@@ -733,6 +751,8 @@ function onReorderMove(event) {
     const rect = neighbor.getBoundingClientRect()
     if ((event.clientY - (rect.top + rect.height / 2)) * direction <= 0) break
     cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElementSibling)
+    settle(neighbor, rect.top)
+    follow()
     neighbor = direction < 0 ? card.previousElementSibling : card.nextElementSibling
   }
 }
@@ -778,8 +798,12 @@ function createCard(provider) {
     event.preventDefault()
     // 仍然请求指针捕获：它生效时，指针移出窗口后的移动也会送达；不生效也不影响拖动。
     cards.setPointerCapture(event.pointerId)
+    animations.get(section)?.cancel()
     reorder = {
       card: section,
+      scroll: cards.scrollTop,
+      startTop: section.offsetTop,
+      startY: event.clientY,
       pointerId: event.pointerId,
       y: event.clientY,
       startOrder: [...cards.children].map((node) => node.dataset.provider)
@@ -837,11 +861,70 @@ function render(next) {
   if (tooltipTarget && !tooltipTarget.isConnected) hideTooltip()
 }
 
+const footer = document.querySelector('#footer')
+let previousHeight, previousWidth, scheduled = false
+// The scroll viewport stretches when pinned and shrinks when capped. Neither
+// its height nor scrollHeight can tell how far a tall window should shrink.
+function contentHeight() {
+  const frame = getComputedStyle(surface)
+  const list = getComputedStyle(cards)
+  const padding = style => parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+  const gap = Math.max(0, cards.children.length - 1) * parseFloat(list.rowGap)
+  let total = padding(frame) + padding(list) + gap + parseFloat(getComputedStyle(footer).marginTop)
+  for (const card of cards.children) total += card.getBoundingClientRect().height
+  total += footer.getBoundingClientRect().height
+  return Math.ceil(total) + 2
+}
+
+function scheduleFit() {
+  if (scheduled) return
+  scheduled = true
+  requestAnimationFrame(() => {
+    scheduled = false
+    if (!state || state.refreshing || !cards.children.length || surface.inert || document.body.dataset.dock ||
+        !Object.values(state.providers).some(Boolean)) return
+    const height = contentHeight()
+    const widthChanged = previousWidth !== undefined && previousWidth !== innerWidth
+    const changed = previousHeight !== height
+    previousHeight = height
+    previousWidth = innerWidth
+    // A content change can resize the window. A manual resize or unlock alone cannot.
+    if (!changed || widthChanged || state.locked || windowGesture || reorder) return
+    window.quotaDeck.fit({ height, viewportWidth: innerWidth, viewportHeight: innerHeight })
+  })
+}
+
+const sizeObserver = new ResizeObserver(scheduleFit)
+sizeObserver.observe(footer)
+new MutationObserver(records => {
+  for (const record of records) {
+    for (const card of record.removedNodes) sizeObserver.unobserve(card)
+    for (const card of record.addedNodes) sizeObserver.observe(card)
+  }
+  scheduleFit()
+}).observe(cards, { childList: true })
+
 function renderFooter(now) {
   if (!state) {
     footerText.textContent = ''
     return
   }
+  document.body.classList.toggle('floating-footer', prefs().floatingFooter)
+  const label = cards.querySelector('[data-provider="codex"] .head-summary')
+  if (label) {
+    const data = state.providers?.codex?.data
+    const warning = prefs().collapsed.codex && data?.credits > 0 &&
+      data.creditExpiries?.some(t => t > now && t - now <= format.DAY_MS)
+    label.toggleAttribute('data-expiring', Boolean(warning))
+    if (warning) {
+      label.dataset.tooltip = '有重置券将在 24 小时内到期'
+      label.setAttribute('aria-label', label.textContent + '，' + label.dataset.tooltip)
+    } else {
+      delete label.dataset.tooltip
+      label.removeAttribute('aria-label')
+    }
+  }
+  scheduleFit()
   const parts = []
   if (state.demo) parts.push('演示数据')
   if (state.observer) parts.push('只读跟随')
@@ -856,11 +939,11 @@ function renderFooter(now) {
 function tick() {
   if (!state) return
   const now = Date.now()
+  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)
   if ([...cards.querySelectorAll('[data-next-credit]')].some(n => now >= Number(n.dataset.nextCredit))) {
     render(state)
     return
   }
-  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)
   for (const node of cards.querySelectorAll('.history-period')) updateTimeProgress(node, now)
   renderFooter(now)
 }
@@ -894,7 +977,7 @@ refreshButton.addEventListener('click', () => window.quotaDeck.refresh())
 window.addEventListener('contextmenu', (event) => {
   event.preventDefault()
   hideTooltip()
-  window.quotaDeck.openSettings()
+  window.quotaDeck.contextMenu()
 })
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
@@ -923,7 +1006,7 @@ window.addEventListener('pointermove', (event) => {
   }
   window.quotaDeck.gestureStep()
 })
-for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+for (const type of ['pointerup', 'pointercancel']) {
   window.addEventListener(type, (event) => {
     if (windowGesture?.pointerId === event.pointerId) endWindowGesture()
   })
