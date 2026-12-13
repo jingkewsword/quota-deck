@@ -111,6 +111,7 @@ function normalizePreferences(value, extraIds = []) {
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
+    untilExpiry: false,
     balanceChart: 'off',
     rateChart: 'off',
     showForecast: true,
@@ -131,7 +132,7 @@ function normalizePreferences(value, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, value[key])) preferences[key] = value[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek', 'untilExpiry']) {
     if (typeof value[key] === 'boolean') preferences[key] = value[key]
   }
   if (Object.hasOwn(DAILY_USAGE_MODES, value.dailyUsageMode)) preferences.dailyUsageMode = value.dailyUsageMode
@@ -165,7 +166,7 @@ function applyPreferencesPatch(preferences, update, extraIds = []) {
   for (const key of CHART_KEYS) {
     if (Object.hasOwn(CHART_HEIGHTS, update[key])) next[key] = update[key]
   }
-  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek']) {
+  for (const key of ['showForecast', 'showRecommended', 'rateLogScale', 'predictRate', 'showLastWeek', 'untilExpiry']) {
     if (typeof update[key] === 'boolean') next[key] = update[key]
   }
   if (Object.hasOwn(DAILY_USAGE_MODES, update.dailyUsageMode)) next.dailyUsageMode = update.dailyUsageMode

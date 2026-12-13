@@ -64,6 +64,7 @@ async function stageApp() {
     'glm-key.js',
     'index.html',
     'renderer.js',
+    'chart-view.js',
     'quota.css',
     'quota-format.js',
     'quota-history.cjs',

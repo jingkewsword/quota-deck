@@ -652,3 +652,9 @@ body:not(.locked) #surface:hover .resize {
 .extra-footer { display: flex; justify-content: space-between; margin-top: 6px; }
 .extra-action { padding: 0; border: 0; background: none; color: inherit; opacity: .75; text-decoration: underline dotted; cursor: pointer; font: inherit; }
 .extra-website { margin-left: auto; }
+
+.week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
+.week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
+.week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
+.window-head, .window-meta { flex-wrap: wrap; row-gap: 2px }
+.bar-reset { overflow: visible }

@@ -1041,6 +1041,8 @@ function menuTemplate({ forSettings = false } = {}) {
       id: 'codex', label: 'Codex', submenu: [
         { id: 'codexVisible', label: '显示', type: 'checkbox', checked: effectiveVisible(preferences.visible, extraProviders).includes('codex'), click: () => toggleProviderVisibility('codex') },
         { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) },
+        { label: '券前视图（本周有券到期时）', type: 'checkbox', checked: preferences.untilExpiry,
+          click: () => setPreferences({ untilExpiry: !preferences.untilExpiry }) },
         { label: '显示上周用量', type: 'checkbox', checked: preferences.showLastWeek, click: () => setPreferences({ showLastWeek: !preferences.showLastWeek }) }
       ]
     },
@@ -2029,7 +2031,7 @@ async function runSmoke() {
   visibleCodex().click()
   assert.equal(visibleCodex().checked, true)
   const codexMenu = menu().items.find(item => item.label === 'Codex').submenu.items
-  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示', '显示上周用量'])
+  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示', '券前视图（本周有券到期时）', '显示上周用量'])
   assert.equal(codexMenu[1].checked, preferences.codexDaily)
   codexMenu[1].click()
   assert.equal(preferences.codexDaily, false)
@@ -2141,6 +2143,11 @@ async function runSmoke() {
     JSON.stringify(expectedDays)
   )
   expect('in-period reset marker', plain.resets.length, 1)
+  await win.webContents.executeJavaScript("document.querySelector('.week-switch button:last-child').click()")
+  await probeWhen('p => prefs().untilExpiry && document.querySelector(".window[data-credit-end] .bar-reset")?.style.left === "100%"')
+  assert.equal(await win.webContents.executeJavaScript('Number(document.querySelector(".window[data-credit-end]").dataset.resetAt)'), weeklyResetAt)
+  menu().getMenuItemById('codex').submenu.items.find(item => item.label.startsWith('券前视图')).click()
+  await probeWhen('p => !prefs().untilExpiry && !document.querySelector(".window[data-credit-end]")')
   const markerPercent = Number(plain.resets[0].replace('%', ''))
   if (!(markerPercent > 70 && markerPercent < 75))
     failures.push(`reset marker position: ${plain.resets[0]}`)

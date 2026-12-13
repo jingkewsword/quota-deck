@@ -697,6 +697,7 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
+    untilExpiry: false,
     balanceChart: 'off',
     rateChart: 'off',
     showForecast: true,

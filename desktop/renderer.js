@@ -1,6 +1,7 @@
 'use strict'
 
 const format = window.QuotaFormat
+const charts = window.QuotaCharts
 const surface = document.querySelector('#surface')
 const cards = document.querySelector('#cards')
 const footerText = document.querySelector('#footer-text')
@@ -25,12 +26,13 @@ function showTooltip(target) {
   positionTooltip(target)
 }
 
-function positionTooltip(target) {
-  const anchor = target.getBoundingClientRect()
+function positionTooltip(target, pointer) {
+  const anchor = pointer ? { top: pointer.clientY, bottom: pointer.clientY, right: pointer.clientX + 12 }
+    : target.getBoundingClientRect()
   const { width, height } = tooltip.getBoundingClientRect()
   const above = anchor.top - height - 7
   const top = above >= 6 ? above : anchor.bottom + 7
-  tooltip.style.left = `${Math.max(6, Math.min(innerWidth - width - 6, anchor.right - width))}px`
+  tooltip.style.left = `${Math.max(6, Math.min(innerWidth - width - 6, pointer ? anchor.right : anchor.right - width))}px`
   tooltip.style.top = `${Math.max(6, Math.min(innerHeight - height - 6, top))}px`
 }
 
@@ -46,6 +48,10 @@ for (const type of ['pointerout', 'focusout']) {
       hideTooltip()
   })
 }
+surface.addEventListener('pointermove', event => {
+  if (tooltipTarget?.contains(event.target)) positionTooltip(tooltipTarget, event)
+})
+surface.addEventListener('pointerleave', hideTooltip)
 window.addEventListener('resize', hideTooltip)
 window.addEventListener('blur', hideTooltip)
 cards.addEventListener('scroll', hideTooltip)
@@ -116,23 +122,26 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
   const caption = el('div', 'chart-caption')
   const latestBalance = series.balance.at(-1)?.at(-1)
   const showRecommendation = !series.lastWeek && !balance && prefs().showRecommended !== false && Boolean(latestBalance)
+  const resetAt = series.naturalEnd ?? series.end
   const recommendation = now => showRecommendation && now < series.end && now >= series.start
-    ? Math.max(0, latestBalance[1]) * 3600000 / (series.end - now) : null
+    ? Math.max(0, latestBalance[1]) * 3600000 / (resetAt - now) : null
   const predict = showRecommendation && prefs().predictRate
   const guidePoints = now => {
     const rate = recommendation(now)
     if (rate == null) return []
-    return predict ? format.predictedRates(series.rateProfile, now, series.end, latestBalance[1])
-      : [[now, rate], [series.end, rate]]
+    const guide = predict ? format.predictedRates(series.rateProfile, now, resetAt, latestBalance[1])
+      : [[now, rate], [resetAt, rate]]
+    return series.naturalEnd ? charts.clipGuide(guide, series.end) : guide
   }
-  const dailyMode = balance || !codex ? 'off' : (prefs().dailyUsageMode ?? 'off')
+  const dailyMode = series.naturalEnd || balance || !codex ? 'off' : (prefs().dailyUsageMode ?? 'off')
   const days = dailyMode === 'off' ? [] : format.dailyUsage(series.balance, series.start, series.end)
   const dailyRate = dailyMode === 'rate'
   const dailyRateMax = dailyRate ? days.reduce((top, day) => Math.max(top, Math.ceil(day.rate)), 1) : 1
   const initialGuide = guidePoints(renderTime)
-  const max = balance ? 100 : runs.reduce((top, run) =>
+  const peak = balance ? 100 : runs.reduce((top, run) =>
     run.reduce((n, point) => Math.max(n, Math.ceil(point[1])), top),
     initialGuide.reduce((top, point) => Math.max(top, Math.ceil(point[1])), dailyRateMax))
+  const max = balance ? 100 : charts.axis(series, peak)
   const scale = `0–${max}${unit}`
   const value = el('span', 'chart-value', scale)
   caption.append(el('span', '', label), value)
@@ -177,7 +186,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       guideHit.dataset.tooltip = text
       if (tooltipTarget === guideHit) {
         tooltip.textContent = text
-        positionTooltip(guideHit)
+        positionTooltip(guideHit, event)
       }
     }
     guideHit.addEventListener('pointerover', update)
@@ -194,9 +203,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       const first = displayedPoints[0][0]
       const last = displayedPoints.at(-1)[0]
       const t = Math.max(first, Math.min(last, time))
-      const index = (t - first) / (last - first) * (displayedPoints.length - 1)
-      const i = Math.min(Math.floor(index), displayedPoints.length - 2)
-      const rate = displayedPoints[i][1] + (displayedPoints[i + 1][1] - displayedPoints[i][1]) * (index - i)
+      const rate = charts.guideRate(displayedPoints, t)
       return format.formatDateTime(t) + ' · 预测速率 ' + format.formatNumber(rate * 24) + ' % / 天' +
         (series.rateProfile ? '' : '（均摊）')
     })
@@ -266,7 +273,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
       guideHit.setAttribute('d', forecast.getAttribute('d'))
       forecast.dataset.tooltip = reachesZero
         ? '预计 ' + format.formatDateTime(depletionTime) + ' 耗尽' + basis
-        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis
+        : (series.naturalEnd ? '预计券到期时剩余 ' : '预计重置时剩余 ') + format.formatNumber(endBalance) + '%' + basis
       diamond.hidden = !reachesZero
       if (!diamond.hidden) {
         diamond.style.left = (px(endTime) / 10) + '%'
@@ -336,7 +343,7 @@ function historyChart(kind, height, series, codex, renderTime = Date.now()) {
     plot.addEventListener('pointerleave', () => { value.textContent = scale })
   } else {
     const empty = series.lastWeek && !latestBalance ? '上周暂无记录' : balance ? '暂无连续有效采样' : '需连续有效采样满 ' + tuning.rateRadius + ' 分钟'
-    plot.append(el('span', 'chart-empty', empty))
+    if (!initialGuide.length) plot.append(el('span', 'chart-empty', empty))
   }
   if (balance) {
     for (const reset of series.resets) {
@@ -370,6 +377,22 @@ function addHistoryCharts(parent, series, showDates, kinds, codex = false) {
     dates.append(el('span', '', format.formatDateTime(series.start)), el('span', '', format.formatDateTime(series.end)))
     parent.append(dates)
   }
+}
+
+function weekSwitch(selected) {
+  const group = el('div', 'week-switch')
+  group.setAttribute('role', 'group')
+  group.setAttribute('aria-label', '周额度时间范围')
+  for (const untilExpiry of [false, true]) {
+    const button = el('button', '', untilExpiry ? '券前' : '整周')
+    button.type = 'button'
+    button.setAttribute('aria-pressed', String(selected === untilExpiry))
+    button.addEventListener('click', () => {
+      if (untilExpiry !== selected) window.quotaDeck.preferences({ untilExpiry })
+    })
+    group.append(button)
+  }
+  return group
 }
 
 function windowBlock(win, now, options = {}) {
@@ -408,13 +431,23 @@ function windowBlock(win, now, options = {}) {
     return node
   }
   const node = el('div', 'window')
+  const expiry = charts.credit(win, options, now)
+  const deadline = prefs().untilExpiry && expiry
+  if (expiry) node.dataset.nextCredit = expiry
+  let series = options.series
+  if (series && options.owner) series = { ...series, owner: options.owner }
+  if (deadline) {
+    node.dataset.creditEnd = deadline
+    if (series) series = { ...series, naturalEnd: series.end, end: deadline }
+  }
+  const hourly = options.codex && win.periodMs === 5 * 3600000
+  if (hourly) node.dataset.hourly = '1'
   node.dataset.level = format.levelForUsed(win.usedPercent)
   node.dataset.resetAt = Number.isFinite(win.resetAt) ? String(win.resetAt) : ''
   node.dataset.periodMs = Number.isFinite(win.periodMs) ? String(win.periodMs) : ''
   if (Array.isArray(options.creditExpiries))
     node.dataset.creditExpiries = JSON.stringify(options.creditExpiries)
-  // 按天显示只对周窗口有意义：切成 7 个时间块，下方逐块标日期。
-  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS
+  const daily = hourly || Boolean(deadline) || (options.daily === true && win.periodMs === 7 * format.DAY_MS)
   if (daily) node.classList.add('window-daily')
   const head = el('div', 'window-head')
   head.append(
@@ -435,8 +468,9 @@ function windowBlock(win, now, options = {}) {
   if (node.dataset.resetAt && node.dataset.periodMs && node.dataset.creditExpiries)
     row.append(el('div', 'bar-resets'))
   const meta = el('div', 'window-meta')
+  if (expiry) head.insertBefore(weekSwitch(prefs().untilExpiry), head.lastChild)
   node.append(head)
-  addHistoryCharts(node, options.series, !daily, options.chartKinds, options.codex)
+  addHistoryCharts(node, series, !daily, options.chartKinds, options.codex)
   node.append(row, meta)
   if (daily) node.insertBefore(el('div', 'bar-days'), meta)
   updateWindowMeta(node, now)
@@ -444,7 +478,9 @@ function windowBlock(win, now, options = {}) {
 }
 
 function updateTimeProgress(node, now) {
-  const percent = format.expectedPercent(Number(node.dataset.resetAt), Number(node.dataset.periodMs), now)
+  const end = Number(node.dataset.creditEnd || node.dataset.resetAt)
+  const start = Number(node.dataset.resetAt) - Number(node.dataset.periodMs)
+  const percent = format.expectedPercent(end, end - start, now)
   if (percent === null) return
   const width = percent + '%'
   node.style.setProperty('--time-progress', width)
@@ -466,10 +502,12 @@ function updateWindowMeta(node, now) {
     meta.textContent = node.dataset.meta || ''
     return
   }
-  const periodMs = Number(node.dataset.periodMs)
+  const start = resetAt - Number(node.dataset.periodMs)
+  const deadline = Number(node.dataset.creditEnd)
+  const end = deadline || resetAt
+  const periodMs = end - start
   updateTimeProgress(node, now)
-  const start = resetAt - periodMs
-  const segments = format.daySegments(resetAt, periodMs)
+  const segments = charts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))
   const seps = node.querySelector('.bar-seps')
   if (seps)
     seps.replaceChildren(
@@ -500,10 +538,10 @@ function updateWindowMeta(node, now) {
       expiries = []
     }
     resets.replaceChildren(
-      ...format.inPeriodResets(expiries, resetAt, periodMs, now).map(({ percent, at }) => {
+      ...(deadline ? [{ percent: 100, at: deadline }] : format.inPeriodResets(expiries, resetAt, periodMs, now)).map(({ percent, at }) => {
         const marker = svgEl('svg', 'bar-reset', { viewBox: '0 0 12 12' })
         marker.style.left = `${percent}%`
-        marker.dataset.tooltip = `本周期内有重置券可用：${format.formatMonthDay(at)} 到期`
+        marker.dataset.tooltip = `本周期内有重置券可用：${format.formatDateTime(at)} 到期`
         marker.append(svgEl('path', '', { d: 'M6 1.4 10.6 6 6 10.6 1.4 6Z' }))
         return marker
       })
@@ -512,7 +550,7 @@ function updateWindowMeta(node, now) {
   // 倒计时居左、重置时间居右；时间进度只画在进度条预估层里，不再进文字。
   meta.replaceChildren(
     el('span', 'meta-countdown', `${format.formatCountdown(resetAt - now)}后重置`),
-    el('span', 'meta-reset-at', format.formatDateTime(resetAt))
+    el('span', 'meta-reset-at', deadline ? '券到期 ' + format.formatDateTime(deadline) : format.formatDateTime(resetAt))
   )
 }
 
@@ -605,7 +643,7 @@ function updateCardBody(card, provider, now) {
     const expiries = Array.isArray(data.creditExpiries) ? data.creditExpiries : []
     for (const win of data.windows || [])
       body.append(windowBlock(win, now, {
-        codex: true, daily: prefs().codexDaily, creditExpiries: expiries,
+        codex: true, credits: data.credits, daily: prefs().codexDaily, creditExpiries: expiries,
         series: state.charts?.find(series => series.id === win.id)
       }))
     if (Number.isFinite(data.credits)) {
@@ -630,7 +668,7 @@ function updateCardBody(card, provider, now) {
     const display = state.extraProviders?.find(item => item.id === id)?.display || {}
     for (const win of windows.slice(0, expandedExtras.has(id) ? 3 : 1)) body.append(windowBlock(win, now, {
       daily: display.daily, chartKinds: display,
-      series: state.extraCharts?.[id]?.find(series => series.id === win.id)
+      series: state.extraCharts?.[id]?.find(series => series.id === win.id), owner: id
     }))
     if (expandedExtras.has(id)) {
       for (const detail of data.details || []) {
@@ -757,6 +795,7 @@ function applyAppearance({ fontSize, cardOpacity }) {
 }
 
 function render(next) {
+  const restoreSwitch = document.activeElement?.matches('.week-switch button:focus-visible')
   state = next
   const now = Date.now()
   document.body.classList.toggle('locked', state.locked)
@@ -793,6 +832,7 @@ function render(next) {
       if (cards.children[index] !== node) cards.insertBefore(node, cards.children[index] || null)
     })
   }
+  if (restoreSwitch) cards.querySelector('.week-switch [aria-pressed=true]')?.focus({ preventScroll: true })
   renderFooter(now)
   if (tooltipTarget && !tooltipTarget.isConnected) hideTooltip()
 }
@@ -816,6 +856,10 @@ function renderFooter(now) {
 function tick() {
   if (!state) return
   const now = Date.now()
+  if ([...cards.querySelectorAll('[data-next-credit]')].some(n => now >= Number(n.dataset.nextCredit))) {
+    render(state)
+    return
+  }
   for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)
   for (const node of cards.querySelectorAll('.history-period')) updateTimeProgress(node, now)
   renderFooter(now)
