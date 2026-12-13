@@ -19,6 +19,7 @@ function harness() {
   assert.ok(begin >= 0 && end > begin)
   const config = { id: 'fixture' }
   const context = {
+    collector: null, extraCooldowns: new WeakMap(), withRetries: require('../src/retry.cjs').withRetries,
     following: () => false, config, AbortController, Map, Date, Promise,
     shutdownStarted: false, keySaving: false, keyDialogProvider: null,
     extraConfigError: null, extraConfigTransition: false, blockedExtraIds: new Set(),

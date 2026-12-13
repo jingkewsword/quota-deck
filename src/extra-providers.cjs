@@ -4,6 +4,7 @@
 const dns = require('node:dns/promises')
 const https = require('node:https')
 const net = require('node:net')
+const { transient, httpError } = require('./retry.cjs')
 
 const MAX_RESPONSE = 1024 * 1024
 const MAX_CONFIG = 128 * 1024
@@ -216,7 +217,7 @@ async function resolveAddresses(config, options = {}) {
     ])
   } catch {
     if (signal?.aborted) throw new Error('授权已撤销')
-    throw new Error('域名解析失败或超时')
+    throw transient('域名解析失败或超时')
   } finally {
     clearTimeout(timer)
     if (onAbort) signal.removeEventListener('abort', onAbort)
@@ -245,16 +246,20 @@ async function requestJson(config, credential, options = {}) {
     const finish = (error, value) => { if (!done) { done = true; error ? reject(error) : resolve(value) } }
     const timeoutSignal = AbortSignal.timeout(15000)
     const req = request(url, { method: 'GET', headers: { Accept: 'application/json', [config.auth.header]: `${config.auth.prefix || ''}${credential}` }, lookup: (_host, _options, callback) => callback(null, addresses[0], 4), family: 4, signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal, agent: false }, response => {
-      if (response.statusCode < 200 || response.statusCode >= 300) { response.destroy(); finish(new Error(`请求失败（HTTP ${response.statusCode}）`)); return }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        response.destroy()
+        finish(httpError(response.statusCode, `请求失败（HTTP ${response.statusCode}）`, response.headers?.['retry-after']))
+        return
+      }
       if (Number(response.headers['content-length']) > MAX_RESPONSE || (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity')) { response.destroy(); finish(new Error('响应过大或使用了不支持的压缩')); return }
       const chunks = []; let size = 0
       response.on('data', chunk => { size += chunk.length; if (size > MAX_RESPONSE) { response.destroy(); finish(new Error('响应超过 1 MiB')); return } chunks.push(chunk) })
-      response.on('error', () => finish(new Error('响应读取失败')))
-      response.on('aborted', () => finish(new Error('响应读取失败')))
+      response.on('error', () => finish(transient('响应读取失败')))
+      response.on('aborted', () => finish(transient('响应读取失败')))
       response.on('end', () => { try { finish(null, JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { finish(new Error('响应不是有效 JSON')) } })
     })
-    req.on('timeout', () => { req.destroy(); finish(new Error('请求超时')) })
-    req.on('error', () => finish(new Error(signal?.aborted ? '授权已撤销' : '网络请求失败')))
+    req.on('timeout', () => { req.destroy(); finish(transient('请求超时')) })
+    req.on('error', () => finish(signal?.aborted ? new Error('授权已撤销') : transient('网络请求失败')))
     if (signal?.aborted) { req.destroy(); finish(new Error('授权已撤销')); return }
     req.end()
   })

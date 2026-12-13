@@ -7,6 +7,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { app, BrowserWindow, Tray, Menu, nativeImage, ipcMain, screen, safeStorage, session, dialog, shell, nativeTheme } = require('electron')
 const { createCollector, encode, codexHistory, FOLLOW_MS } = require('./collector.cjs')
+const { withRetries } = require('../src/retry.cjs')
 const { fetchQuota, readHistoryIdentity } = require('../src/quota.cjs')
 const { MAX_CONFIG, validateConfig, mapResponse, requestJson, connectExtra, privateV4, resolveAddresses } = require('../src/extra-providers.cjs')
 const { createHash } = require('node:crypto')
@@ -16,7 +17,7 @@ const { createExtraApprovalStore, approvalIdentity } = require('./extra-approval
 const { createExtraNetworkGuard } = require('./extra-network-guard.cjs')
 const { requestIdentity } = require('./extra-request-identity.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
-const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
+const { appendSample, loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
@@ -192,16 +193,21 @@ const collector = process.platform === 'win32' && !demo
   : null
 const following = () => collector?.following === true
 const followed = new Map()
+let wasFollower = false
+let takeoverDue = 0
+const codexCooldown = {}
+const extraCooldowns = new WeakMap()
 
 async function followCollector() {
-  const [codex, shared] = await Promise.all([
-    codexHistory(historyFile, () => readHistoryIdentity(buildContext()), historyScopeStore),
-    collector.read(extraConfigError ? [] : extraProviders)
-  ])
+  wasFollower = true
+  const shared = await collector.read(extraConfigError ? [] : extraProviders)
+  const codex = await codexHistory(historyFile, () => readHistoryIdentity(buildContext()), historyScopeStore)
   if (shutdownStarted) return
   activeCodexAccount = activeHistoryScope = null
   samples = codex.samples
   providers = { codex:codex.provider, ...shared.providers }
+  // Mark inherited data before a future acquire() can start serving the pipe.
+  for (const provider of Object.values(providers)) if (provider?.data) provider.stale = true
   for (const source of extraProviders) {
     const p = providers[source.id]
     const view = effectiveDisplay(source,displayOverrides)
@@ -233,8 +239,9 @@ function buildContext() {
     fetch: (url, options) => session.defaultSession.fetch(url, options),
     readFile: (file) => fs.readFile(file, 'utf8'),
     readStoredGlmKey: glmKeyStore.read,
-    env: process.env,
-    home: isolatedHome || os.homedir(),
+    env: demo ? {} : process.env,
+    codexCooldown,
+    home: demo ? smokeUserData : isolatedHome || os.homedir(),
     projectDir: path.resolve(__dirname, '..'),
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     timeoutMs: 15000,
@@ -282,7 +289,7 @@ function traySummary() {
     const resetText = Number.isFinite(resetAt)
       ? `，${QuotaFormat.formatCountdown(resetAt - Date.now())}后重置`
       : ''
-    const staleText = provider.error ? '（沿用旧数据）' : ''
+    const staleText = provider.error || provider.stale ? '（沿用旧数据）' : ''
     return `${label} ${usedText}${resetText}${staleText}`
   }
   return [
@@ -402,7 +409,8 @@ function show() {
 
 function scheduleNextRefresh() {
   clearTimeout(refreshTimer)
-  const delay = following() ? FOLLOW_MS : intervalMinutes * 60000
+  const delay = takeoverDue ? Math.max(0, takeoverDue - Date.now())
+    : following() ? FOLLOW_MS : intervalMinutes * 60000
   nextRefreshAt = Date.now() + delay
   refreshTimer = setTimeout(() => void refresh(), delay)
   publish()
@@ -451,23 +459,30 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
         extraHistory.clear(id)
       }
       automaticCredentialIdentities.set(id, identity)
-      const addresses = await resolve(config, { signal: job.controller.signal, allowPrivateForApproval: id !== 'glm' })
-      if (!current()) return
-      const legacy = process.platform === 'linux' ? null : () => approvalStore.read(id)
-      if (!(await networkGuard.check(id, config, addresses, current, legacy)) || !current()) return
-      const mapped = mapResponse(config, await transport(config, credential, {
-        signal: job.controller.signal, approvedAddresses: addresses, allowPreviouslyApprovedPrivate: id !== 'glm'
-      }))
-      if (!current()) return
+      if (!extraCooldowns.has(config)) extraCooldowns.set(config, {})
+      const mapped = await withRetries(async () => {
+        if (!current()) return
+        const addresses = await resolve(config, { signal: job.controller.signal, allowPrivateForApproval: id !== 'glm' })
+        if (!current()) return
+        const legacy = process.platform === 'linux' ? null : () => approvalStore.read(id)
+        if (!(await networkGuard.check(id, config, addresses, current, legacy)) || !current()) return
+        return mapResponse(config, await transport(config, credential, {
+          signal: job.controller.signal, approvedAddresses: addresses, allowPreviouslyApprovedPrivate: id !== 'glm'
+        }))
+      }, { signal: job.controller.signal, cooldown: extraCooldowns.get(config) })
+      if (!mapped || !current()) return
       const data = id === 'glm' ? adaptGlm(mapped) : mapped
       const dataAt = Date.now()
       providers[id] = { data, dataAt, error: null }
+      collector?.recordPoll(dataAt, intervalMinutes)
       if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, data.windows, dataAt, intervalMinutes * 60000)
-      if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs: intervalMinutes * 60000, provider: id, data }])
+      if (id === 'glm') await appendHistory({ timestampMs: dataAt, sampleIntervalMs: intervalMinutes * 60000, provider: id, data })
       if (current()) publish()
     } catch (error) {
       if (!current()) return
-      providers[id] = { data: providers[id]?.data || null, dataAt: providers[id]?.dataAt || null, error: error.message }
+      const previous = error.unauthorized ? null : providers[id]
+      if (error.unauthorized) extraHistory.clear(id)
+      providers[id] = { data: previous?.data || null, dataAt: previous?.dataAt || null, error: error.message }
       publish()
     } finally {
       if (automaticExtraRefreshes.get(id) === job) automaticExtraRefreshes.delete(id)
@@ -579,7 +594,7 @@ function refreshExtra(config, transport = requestJson) {
       const dataAt = Date.now()
       providers[id] = { data, dataAt, error: null }
       if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, data.windows, dataAt, sampleIntervalMs)
-      if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data }])
+      if (id === 'glm') await appendHistory({ timestampMs: dataAt, sampleIntervalMs, provider: id, data })
       publish()
     } catch (error) {
       if (error.code === 'EXTRA_DNS_CHANGED') {
@@ -604,14 +619,14 @@ function refreshExtra(config, transport = requestJson) {
   return job.promise
 }
 
-function appendHistory(records) {
-  const lines = records.map(record => JSON.stringify(record)).join('\n') + '\n'
-  historySaving = historySaving.catch(() => {}).then(() => fs.appendFile(historyFile, lines, { mode: 0o600, flush: true }))
-    .then(() => { historyError = false }).catch(() => { historyError = true })
+function appendHistory(record, current) {
+  historySaving = historySaving.then(() => appendSample(historyFile, record, current))
+    .then(status => { historyError = false; return status })
+    .catch(() => { historyError = true; return 'failed' })
   return historySaving
 }
 
-async function refresh(context) {
+async function refresh(context, manual = false) {
   if (refreshing || shutdownStarted) return
   refreshing = true
   const sampleIntervalMs = intervalMinutes * 60000
@@ -621,6 +636,10 @@ async function refresh(context) {
       providers = demoQuota()
       fetchedAt = Date.now()
     } else {
+      if (takeoverDue) {
+        takeoverDue = 0
+        resetFollowedData()
+      }
       if (following()) {
         let acquired
         try { acquired = await collector.acquire() }
@@ -634,6 +653,16 @@ async function refresh(context) {
           await followCollector()
           return
         }
+        if (wasFollower && !manual) {
+          takeoverDue = await collector.nextPoll()
+          if (takeoverDue) {
+            const codex = await codexHistory(historyFile, () => readHistoryIdentity(buildContext()), historyScopeStore)
+            samples = codex.samples
+            providers.codex = codex.provider
+            fetchedAt = Math.max(0, ...Object.values(providers).map(p => p?.dataAt || 0)) || null
+            return
+          }
+        }
         resetFollowedData()
       }
       if (!smoke || context?.reloadExtra) await reloadExtraProviders()
@@ -645,37 +674,34 @@ async function refresh(context) {
         refreshExtraAutomatically(glmConfig)
         for (const config of extraProviders) refreshExtraAutomatically(config)
       }
-      const result = await fetchQuota({ ...(context || buildContext()), onCodexAccount: activateCodexHistory, skipGlm: true })
-      const now = Date.now()
-      const records = []
-      for (const name of ['codex']) {
-        const previous = providers[name]
-        if (result[name].error) {
-          // 查询失败沿用上次成功数据，只在备注里说明，不冒充新数据。
-          providers[name] = {
-            data: previous?.data || null,
-            dataAt: previous?.dataAt || null,
-            error: result[name].error
-          }
-        } else {
-          const { data, dataAt } = result[name]
-          providers[name] = { data, dataAt, error: null }
-          records.push({ timestampMs: dataAt, sampleIntervalMs, provider: name, data,
-            ...(name === 'codex' && activeHistoryScope ? { historyScope: activeHistoryScope } : {}) })
+      let current
+      const { codex } = await fetchQuota({
+        ...(context || buildContext()), onCodexAccount: activateCodexHistory,
+        onCodexVerified: check => { current = check }, skipGlm: true
+      })
+      if (shutdownStarted) return
+      if (codex.error) {
+        const previous = providers.codex
+        providers.codex = { data: previous?.data || null, dataAt: previous?.dataAt || null, error: codex.error }
+      } else {
+        const record = { timestampMs: codex.dataAt, sampleIntervalMs, provider: 'codex',
+          data: codex.data, historyScope: activeHistoryScope }
+        const status = activeHistoryScope ? await appendHistory(record, current) : null
+        if (status === 'changed' || !(await current())) {
+          await activateCodexHistory(null)
+          providers.codex = { data: null, error: 'Codex 登录信息已变化，请刷新' }
+          return
+        }
+        providers.codex = codex
+        collector?.recordPoll(codex.dataAt, intervalMinutes)
+        if (activeCodexAccount && status !== 'duplicate') {
+          const now = Date.now()
+          samples = samples.filter(sample => sample.t >= now - HISTORY_MS && sample.t <= now)
+          samples.push(...samplesFrom(record))
+          samples = limitSamples(samples)
         }
       }
-      fetchedAt = now
-      if (records.length) {
-        samples = samples.filter((sample) => sample.t >= now - HISTORY_MS && sample.t <= now)
-        for (const record of records) {
-          if (record.provider !== 'codex' || activeCodexAccount) samples.push(...samplesFrom(record))
-        }
-        samples = limitSamples(samples)
-        const persistent = records.filter(record => record.provider !== 'codex' || record.historyScope)
-        if (persistent.length) {
-          await appendHistory(persistent)
-        }
-      }
+      fetchedAt = Date.now()
     }
     if (process.env.QUOTA_DECK_DEBUG)
       console.log(
@@ -696,7 +722,7 @@ function refreshNow() {
     refreshAfterCurrent = true
     return
   }
-  void refresh()
+  void refresh(undefined, true)
 }
 
 function setIntervalMinutes(minutes) {
@@ -896,7 +922,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
     const dataAt = Date.now()
     providers[id] = { data: displayData, dataAt, error: null }
     if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, displayData.windows, dataAt, sampleIntervalMs)
-    if (id === 'glm') await appendHistory([{ timestampMs: dataAt, sampleIntervalMs, provider: id, data: displayData }])
+    if (id === 'glm') await appendHistory({ timestampMs: dataAt, sampleIntervalMs, provider: id, data: displayData })
     publish()
     await messageBox({ type: 'info', message: '连接和映射测试成功' })
   } catch (error) {
@@ -2230,6 +2256,9 @@ async function runSmoke() {
       throw new Error('fetch failed')
     }
   }
+  // Changed samples must be appended even during the duplicate suppression window.
+  glmSample.data.limits[1].nextResetTime += 1000
+  codexSample.rate_limit.primary_window.reset_at++
   const before = await fs.readFile(historyFile, 'utf8')
   await refreshWithGlm(stubContext)
   const after = await fs.readFile(historyFile, 'utf8')
@@ -2335,6 +2364,7 @@ async function runSmoke() {
   if (process.platform === 'linux') assert.equal(samples.length, 0)
   else assert.deepEqual(samples.map(sample => sample.x), [72], 'switched workspace history is restored')
   fixtureMember = null
+  glmSample.data.limits[1].nextResetTime += 1000
   const beforeMissingIdentity = await fs.readFile(historyFile, 'utf8')
   await refreshWithGlm(stubContext)
   assert.equal(historyIdentityError, true)
@@ -2349,6 +2379,7 @@ async function runSmoke() {
   const originalScope = historyScopeStore.forAccount
   historyScopeStore.forAccount = async () => { throw new Error('synthetic encryption failure') }
   fixtureMember = 'fictional-member-c'
+  glmSample.data.limits[1].nextResetTime += 1000
   const beforeUnavailable = await fs.readFile(historyFile, 'utf8')
   await refreshWithGlm(stubContext)
   assert.equal(historyScopeError, true)
@@ -2719,6 +2750,7 @@ async function runSmoke() {
       return await new Promise(resolve => deferred.push(resolve))
     }
     const before = (await fs.readFile(historyFile, 'utf8')).length
+    codexSample.rate_limit.primary_window.reset_at++
     const builtInRefresh = refresh({ ...stubContext, extraRequest })
     let deadline
     const completed = await Promise.race([
@@ -3404,7 +3436,7 @@ app.on('before-quit', (event) => {
     await waitForAllApprovalRevocations()
   }) : Promise.resolve()
   if (smoke && smokeQuitApprovalsHook) void saveApprovals.then(smokeQuitApprovalsHook, smokeQuitApprovalsHook)
-  void Promise.allSettled([saving, historySaving, extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending(), networkGuard.pending()]).then(async results => {
+  void Promise.allSettled([saving, historySaving, collector?.pending(), extraReloadTail, displayStore.pending(), saveApprovals, approvalStore.pending(), networkGuard.pending()]).then(async results => {
     let approvalFailed = results[4].status === 'rejected'
     if (!approvalFailed && persistentApprovals) {
       try { await waitForAllApprovalRevocations() } catch { approvalFailed = true }

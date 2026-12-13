@@ -292,5 +292,36 @@ function buildSeries(samples, win, predictRate = false, lastWeek = false, option
     rateProfile: predictRate ? consumptionProfile(samples, win, tuning) : null }
 }
 
-module.exports = { samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,
+// The caller serializes appends. Inspect only the tail, including across
+// process restarts. Never repair or truncate a partial or malformed row.
+async function appendSample(file, record, current = async () => true) {
+  const handle = await fs.promises.open(file, 'a+', 0o600)
+  try {
+    const { size } = await handle.stat()
+    const tail = Buffer.alloc(Math.min(size, 128 * 1024))
+    if (size && (await handle.read(tail, 0, tail.length, size - tail.length)).bytesRead !== tail.length)
+      throw new Error('无法读取历史文件末尾')
+    const lines = tail.toString('utf8').split('\n')
+    let duplicate = false
+    for (let i = lines.length - 1; i >= (size > tail.length ? 1 : 0); i--) {
+      if (!lines[i]) continue
+      let row
+      try { row = JSON.parse(lines[i]) } catch { continue }
+      if (row?.provider !== record.provider || row.historyScope !== record.historyScope) continue
+      const age = record.timestampMs - row.timestampMs
+      duplicate = Number.isSafeInteger(row.timestampMs) && age >= 0 && age < 30000 &&
+        require('node:util').isDeepStrictEqual(row.data, record.data)
+      break
+    }
+    const prefix = size && tail.at(-1) !== 10 ? '\n' : ''
+    const line = prefix + JSON.stringify(record) + '\n'
+    if (!(await current())) return 'changed'
+    if (duplicate) return 'duplicate'
+    await handle.appendFile(line)
+    await handle.sync()
+    return 'saved'
+  } finally { await handle.close() }
+}
+
+module.exports = { appendSample, samplesFrom, loadSamples, buildSeries, limitSamples, WEEK_MS, HISTORY_MS,
   SAMPLE_BUDGET_BYTES, MAX_RETAINED_SAMPLE_BYTES, MAX_SAMPLES, MAX_RETAINED_SAMPLES, MAX_HISTORY_READ_BYTES }

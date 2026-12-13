@@ -74,6 +74,7 @@ async function stageApp() {
   ]) {
     await fs.copyFile(path.join(root, 'desktop', file), path.join(output, 'desktop', file))
   }
+  await fs.copyFile(path.join(root, 'src', 'retry.cjs'), path.join(output, 'src', 'retry.cjs'))
   await fs.copyFile(path.join(root, 'src', 'quota.cjs'), path.join(output, 'src', 'quota.cjs'))
   await fs.copyFile(path.join(root, 'src', 'extra-providers.cjs'), path.join(output, 'src', 'extra-providers.cjs'))
   await fs.writeFile(

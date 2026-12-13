@@ -5,13 +5,13 @@
 // projects/glm-quota-monitor/dual-quota.py，保持两边行为一致。
 
 const path = require('node:path')
+const { transient, httpError, withRetries } = require('./retry.cjs')
 
 const GLM_URL = 'https://open.bigmodel.cn/api/monitor/usage/quota/limit'
 const CODEX_URL = 'https://chatgpt.com/backend-api/wham/usage'
 const CODEX_RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_ATTEMPTS = 3
-const RETRY_BASE_DELAY_MS = 2000
 
 const HOUR_MS = 3600 * 1000
 const DAY_MS = 24 * HOUR_MS
@@ -137,9 +137,11 @@ function codexHistoryIdentity(tokens, accountId) {
 async function loadCodexAuth(ctx) {
   let tokens
   try {
-    tokens = (await readJson(ctx, path.join(ctx.home, '.codex', 'auth.json'))).tokens
+    const override = ctx.env?.QUOTA_DECK_HOME_DIR
+    const directory = override ? path.join(override, '.codex') : ctx.env?.CODEX_HOME || path.join(ctx.home, '.codex')
+    tokens = (await readJson(ctx, path.join(directory, 'auth.json'))).tokens
   } catch {
-    throw new Error('未找到 Codex 登录信息（~/.codex/auth.json），请先 codex login')
+    throw new Error('未找到 Codex 登录信息，请先 codex login')
   }
   const accessToken = typeof tokens?.access_token === 'string' ? tokens.access_token.trim() : ''
   const accountId = typeof tokens?.account_id === 'string' ? tokens.account_id.trim() : ''
@@ -159,13 +161,13 @@ async function fetchJson(ctx, url, headers) {
     })
   } catch (error) {
     if (error && (error.name === 'TimeoutError' || error.name === 'AbortError'))
-      throw new Error('请求超时')
-    throw new Error('网络请求失败')
+      throw transient('请求超时')
+    throw transient('网络请求失败')
   }
   if (!response.ok) {
-    if (response.status === 401) throw new Error('认证失败（HTTP 401）')
-    if (response.status === 403) throw new Error('访问被拒绝（HTTP 403），请检查账号权限或网络环境')
-    throw new Error(`HTTP ${response.status}`)
+    if (response.status === 401) throw httpError(401, '认证失败（HTTP 401）')
+    if (response.status === 403) throw httpError(403, '访问被拒绝（HTTP 403），请检查账号权限或网络环境')
+    throw httpError(response.status, `HTTP ${response.status}`, response.headers?.get?.('retry-after'))
   }
   try {
     return await response.json()
@@ -294,8 +296,40 @@ async function fetchCodexQuota(ctx) {
     Origin: 'https://chatgpt.com',
     Referer: 'https://chatgpt.com/'
   }
-  const data = parseCodexPayload(await fetchJson(ctx, CODEX_URL, headers))
+  // Keep the comparison in the main process. For an unknown member, only
+  // the exact same login can authorize a live (never persisted) result.
+  const stillCurrent = async () => {
+    const latest = await loadCodexAuth(ctx).catch(() => null)
+    if (!latest || latest.accountId !== accountId) return false
+    if (!historyIdentity) return !latest.historyIdentity && latest.accessToken === accessToken
+    return latest.historyIdentity?.workspaceId === historyIdentity.workspaceId &&
+      latest.historyIdentity.userId === historyIdentity.userId
+  }
+  let data
+  try {
+    data = await requestCodex(ctx, headers, stillCurrent)
+  } catch (error) {
+    if (error.unauthorized || !(await stillCurrent())) {
+      await notifyCodexAccount(ctx, null)
+      if (!error.unauthorized) throw new Error('Codex 登录信息已变化，请刷新')
+    }
+    throw error
+  }
+  if (!(await stillCurrent())) {
+    await notifyCodexAccount(ctx, null)
+    throw new Error('Codex 登录信息已变化，请刷新')
+  }
+  ctx.onCodexVerified?.(stillCurrent)
+  return data
+}
+
+async function requestCodex(ctx, headers, stillCurrent) {
+  // Check after account activation so a cooldown cannot keep a switched
+  // account's data visible. The outer provider loop owns transient retries.
+  const data = parseCodexPayload(await withRetries(() => fetchJson(ctx, CODEX_URL, headers),
+    { attempts: 1, cooldown: ctx.codexCooldown }))
   if (data.credits > 0) {
+    if (!(await stillCurrent())) throw new Error('Codex 登录信息已变化，请刷新')
     try {
       const details = await fetchJson(
         { ...ctx, timeoutMs: Math.min(ctx.timeoutMs ?? 3000, 3000) },
@@ -322,17 +356,12 @@ async function fetchCodexQuota(ctx) {
 }
 
 async function runProvider(ctx, fetchOne) {
-  const attempts = Math.max(1, Number(ctx.attempts) || DEFAULT_ATTEMPTS)
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      const data = await fetchOne(ctx)
-      return { data, dataAt: Date.now(), error: null }
-    } catch (error) {
-      if (attempt >= attempts) return { data: null, error: errorMessage(error) }
-      await ctx.sleep(RETRY_BASE_DELAY_MS * attempt)
-    }
+  try {
+    const data = await withRetries(() => fetchOne(ctx), ctx)
+    return { data, dataAt: Date.now(), error: null }
+  } catch (error) {
+    return { data: null, error: errorMessage(error) }
   }
-  return { data: null, error: '未知错误' }
 }
 
 // 并行抓取各家配额；每家独立重试，失败不影响其他家。

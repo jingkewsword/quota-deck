@@ -28,7 +28,7 @@ function meter(w) {
 // Apply on both send and receive. In particular never copy response text,
 // provider errors, arbitrary plan names, URLs, credentials or Codex records.
 function display(p, glm, now) {
-  if (!p?.data || p.error != null || !Number.isSafeInteger(p.dataAt) || p.dataAt <= 0 ||
+  if (!p?.data || p.stale || p.error != null || !Number.isSafeInteger(p.dataAt) || p.dataAt <= 0 ||
       p.dataAt > now || now - p.dataAt > 7200000) return null
   const d = p.data
   let data
@@ -142,8 +142,39 @@ async function receive(dir) {
 
 function createCollector(dir, snapshot) {
   let handle, server
+  const pollFile = path.join(dir, 'quota-last-poll-v1')
+  let lastAt = 0
+  let pending = Promise.resolve()
   return {
     get following() { return !handle },
+    pending: () => pending,
+    recordPoll(at, minutes) {
+      if (!handle || at <= lastAt) return pending
+      lastAt = at
+      pending = pending.then(async () => {
+        const tmp = pollFile + '.' + randomBytes(12).toString('hex')
+        await fs.writeFile(tmp, JSON.stringify({ v: 1, at, minutes }), { flag: 'wx', mode: 0o600 })
+        try { await fs.rename(tmp, pollFile) }
+        finally { await fs.unlink(tmp).catch(() => {}) }
+      }).catch(() => {}) // A missed hint never gives up our lock.
+      return pending
+    },
+    async nextPoll(now = Date.now()) {
+      if (!handle) return 0
+      try {
+        const file = await fs.open(pollFile, 'r')
+        try {
+          const buf = Buffer.alloc(1025)
+          const { bytesRead } = await file.read(buf)
+          if (bytesRead >= buf.length) return 0
+          const { v, at, minutes } = JSON.parse(buf.toString('utf8', 0, bytesRead))
+          if (v !== 1 || !Number.isSafeInteger(at) || at <= 0 || at > now ||
+              !Number.isInteger(minutes) || minutes < 1 || minutes > 60) return 0
+          const due = at + minutes * 60000
+          return due > now ? due : 0
+        } finally { await file.close() }
+      } catch { return 0 }
+    },
     async acquire() {
       if (!handle) {
         await fs.mkdir(dir,{recursive:true})

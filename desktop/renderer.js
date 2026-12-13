@@ -518,6 +518,8 @@ function updateWindowMeta(node, now) {
 
 function providerNote(provider) {
   if (!provider) return { kind: 'pending', text: '等待数据…' }
+  if (provider.stale && provider.data)
+    return { kind: 'stale', text: `显示 ${format.formatClock(provider.dataAt)} 采集的数据` }
   if (provider.needsAuthorization) return { kind: 'error', text: '请先在「设置 → 供应商」中配置 API。' }
   if (provider.error && !provider.data)
     return { kind: 'error', text: provider.error === '请在右键菜单配置 API Key'

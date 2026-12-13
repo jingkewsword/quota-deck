@@ -12,6 +12,10 @@
 
 Codex 历史按当前成员与工作区匹配。GLM 和自定义额度窗口通过本机管道共享显示数值，沿用采集时间，不传 Key、接口地址或原始响应。自定义来源需要相同配置。自定义明细和套餐文本不共享，接管后使用本客户端自己的授权。演示和测试窗口不参加采集。
 
+自动接管时，Electron 会检查同目录的 `quota-last-poll-v1`。文件只记录格式版本、最近一次成功采集的时间和刷新间隔。尚未到下次刷新时间时，窗口保留已有数据并标明采集时间。点击「立即刷新」可提前查询。冷启动或记录无效时直接查询。
+
+自动刷新遇到网络中断、超时、HTTP 408 或常见服务器错误（500、502、503、504）时，最多再试两次，分别等待 2 秒、4 秒。认证失败或请求受限时不立即重试。收到 HTTP 429 和有效的 `Retry-After` 后，当前进程在指定时间前暂停查询该来源。Codex 登录账号变化或额度查询返回 401、403 时，窗口清空旧快照。同一来源、同一历史分组在 30 秒内返回相同数据时，不重复写入历史。
+
 ## 安装
 
 从 [GitHub Releases](https://github.com/Moyf/quota-deck/releases) 下载对应安装包：
@@ -24,7 +28,7 @@ Codex 历史按当前成员与工作区匹配。GLM 和自定义额度窗口通�
 
 ## 快速开始
 
-1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
+1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用默认读取 `~/.codex/auth.json`。设置 `CODEX_HOME` 后读取该目录的 `auth.json`。若指定了 `QUOTA_DECK_HOME_DIR`，则只读取该目录下的 `.codex/auth.json`。应用不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
 2. 如需同时显示 **GLM Coding Plan**，在「设置 → 供应商 → GLM Coding Plan → 配置 API」保存 Key。环境变量 `GLM_API_KEY` 优先；Linux 源码运行请使用环境变量。
 3. 点击右下角齿轮、右键小组件或按 `Shift+F10` 打开设置。在「通用」中调整主题、字号、卡片不透明度和刷新间隔。托盘右键菜单仍可用。
 
