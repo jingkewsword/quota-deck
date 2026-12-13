@@ -19,6 +19,7 @@ const { requestIdentity } = require('./extra-request-identity.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { appendSample, loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
+const { openWeeklyReport, updateWeeklyReport, closeWeeklyReport, validatePng } = require('./report.cjs')
 const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
   FONT_SIZES,
@@ -225,6 +226,7 @@ async function followCollector() {
 }
 
 function resetFollowedData() {
+  closeWeeklyReport()
   for (const id of followed.keys()) extraHistory.clear(id)
   followed.clear()
   samples = []
@@ -309,6 +311,7 @@ function traySummary() {
 function publish() {
   if (win && !win.isDestroyed()) win.webContents.send('quota:update', state())
   if (settingsWindow && !settingsWindow.isDestroyed()) settingsWindow.webContents.send('settings:update', settingsModel())
+  if (following() || takeoverDue) updateWeeklyReport(weeklyReportOptions())
   if (tray) tray.setToolTip(traySummary())
 }
 
@@ -316,6 +319,7 @@ function publish() {
 async function activateCodexHistory(identity) {
   const identityKey = identity ? JSON.stringify([identity.workspaceId, identity.userId]) : null
   if (!identity || identityKey !== activeCodexAccount) {
+    closeWeeklyReport()
     activeCodexAccount = identityKey
     activeHistoryScope = null
     samples = []
@@ -1013,6 +1017,13 @@ function appearanceMenu(id, label, presets) {
   return { id, label, submenu }
 }
 
+function weeklyReportOptions() {
+  return {
+    samples, windows: providers.codex?.data?.windows, tuning: preferences.tuning,
+    light: resolvedTheme() === 'light', alwaysOnTop, hidden: smoke
+  }
+}
+
 function menuTemplate({ forSettings = false } = {}) {
   return [
     ...(demo ? [{ label: '演示数据（不读取真实配额）', enabled: false }] : []),
@@ -1043,7 +1054,8 @@ function menuTemplate({ forSettings = false } = {}) {
         { label: '按天显示', type: 'checkbox', checked: preferences.codexDaily, click: () => setPreferences({ codexDaily: !preferences.codexDaily }) },
         { label: '券前视图（本周有券到期时）', type: 'checkbox', checked: preferences.untilExpiry,
           click: () => setPreferences({ untilExpiry: !preferences.untilExpiry }) },
-        { label: '显示上周用量', type: 'checkbox', checked: preferences.showLastWeek, click: () => setPreferences({ showLastWeek: !preferences.showLastWeek }) }
+        { label: '显示上周用量', type: 'checkbox', checked: preferences.showLastWeek, click: () => setPreferences({ showLastWeek: !preferences.showLastWeek }) },
+        { id: 'weeklyReport', label: '上周用量周报…', click: () => openWeeklyReport(weeklyReportOptions()) }
       ]
     },
     ...(!demo || smoke ? [{ id: 'extra', label: '额外供应商', submenu: [{ id: 'openConfig', label: '打开配置文件', click: async () => { const error = await shell.openPath(extraConfigFile); if (error) await dialog.showMessageBox(settingsWindow ?? win, { type: 'error', message: '无法打开配置文件', detail: '请检查文件关联和用户目录权限。' }) } }, ...[glmConfig, ...extraProviders].map(config => ({ id: 'provider-' + providerId(config), label: config === glmConfig ? 'GLM Coding Plan' : config.name, submenu: [
@@ -1998,6 +2010,19 @@ async function runSmoke() {
   await probeWhen(`p => document.querySelector('.chart-daily-bar')?.dataset.tooltip.includes('% / h')`)
   dailyItems()[0].click()
   await probeWhen(`p => !document.querySelector('.chart-daily-bar')`)
+  const reportWindow = openWeeklyReport(weeklyReportOptions())
+  try {
+    await new Promise((resolve, reject) => {
+      reportWindow.webContents.once('did-finish-load', resolve)
+      reportWindow.webContents.once('did-fail-load', () => reject(Error('weekly report failed to load')))
+    })
+    const bytes = await reportWindow.webContents.executeJavaScript(`(async () => {
+      if (!document.querySelector('main section') || document.querySelector('button').disabled) throw Error('weekly report unavailable')
+      return png(report)
+    })()`)
+    assert.ok(validatePng(bytes, nativeImage).length > 0)
+    assert.equal(preferences.showLastWeek, false)
+  } finally { closeWeeklyReport() }
   const lastWeekItem = () => menu().items.find(item => item.label === 'Codex').submenu.items.find(item => item.label === '显示上周用量')
   lastWeekItem().click()
   await probeWhen(`p => {
@@ -2031,7 +2056,7 @@ async function runSmoke() {
   visibleCodex().click()
   assert.equal(visibleCodex().checked, true)
   const codexMenu = menu().items.find(item => item.label === 'Codex').submenu.items
-  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示', '券前视图（本周有券到期时）', '显示上周用量'])
+  assert.deepEqual(codexMenu.map(item => item.label), ['显示', '按天显示', '券前视图（本周有券到期时）', '显示上周用量', '上周用量周报…'])
   assert.equal(codexMenu[1].checked, preferences.codexDaily)
   codexMenu[1].click()
   assert.equal(preferences.codexDaily, false)

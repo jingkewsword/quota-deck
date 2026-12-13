@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quota Deck · 上周用量周报</title>
+  <link rel="stylesheet" href="report.css">
+  <script defer src="report.js"></script>
+</head>
+<body>
+  <header>
+    <div><h1>Codex 上周用量</h1><button disabled>保存 PNG</button></div>
+    <p>按各窗口本期开始前的 168 小时统计，仅计连续采样期间的消耗。</p>
+    <p>按本地日期分组。条形以各窗口单日最高实耗为基准，重置后累计可超过 100%。</p>
+    <output role="status">正在计算周报…</output>
+  </header>
+  <main></main>
+</body>
+</html>

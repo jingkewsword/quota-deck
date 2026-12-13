@@ -14,6 +14,9 @@ test('桌面构建包含历史账号隔离模块', async t => {
   const result = spawnSync(process.execPath, [script, `--output=${dir}`], { encoding: 'utf8' })
   assert.equal(result.status, 0, result.stderr)
   assert.equal(typeof require(path.join(dir, 'app', 'desktop', 'collector.cjs')).createCollector, 'function')
+  for (const file of ['chart-view.js', 'report.cjs', 'report-preload.cjs', 'report.html', 'report.js', 'report.css']) {
+    await fs.access(path.join(dir, 'app', 'desktop', file))
+  }
   const staged = path.join(dir, 'app', 'desktop', 'history-scope.cjs')
   assert.equal(typeof require(staged).createHistoryScopeStore, 'function')
   const bounded = path.join(dir, 'app', 'desktop', 'bounded-key-file.cjs')
