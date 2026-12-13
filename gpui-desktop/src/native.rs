@@ -252,7 +252,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
     }
     fn save_shell(&mut self) {
         if self.fixture { return; }
-        self.shell.light = self.light;
+        if !self.shell.follow_system { self.shell.light = self.light; }
         self.shell.chart = self.chart;
         self.shell.show_balance_forecast = self.show_balance_forecast;
         if let Some(tray) = &self.tray { windows_shell::update_tray_menu(tray, &self.shell); }
@@ -294,6 +294,17 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 }
             }).detach();
         }
+        cx.observe_window_appearance(window, |deck, window, cx| {
+            if deck.shell.follow_system {
+                deck.light = ThemeMode::from(window.appearance()) == ThemeMode::Light;
+                apply_theme(deck.light, cx);
+                cx.refresh_windows();
+                cx.notify();
+            }
+        }).detach();
+        cx.observe_window_visibility(window, |deck, _, window, _| {
+            windows_shell::sync_widget(window, deck.shell.topmost);
+        }).detach();
         cx.observe_window_display(window, |deck, window, _| {
             windows_shell::sync_widget(window, deck.shell.topmost);
         }).detach();
@@ -431,7 +442,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         }).unwrap_or_default();
         div()
             .flex()
-            .justify_between()
+            .flex_wrap().justify_between()
             .child(format!("{}{reset}", m.label))
             .child(div().text_color(self.codex_tone(m))
                 .child(format!("{:.0}%", 100. - m.remaining)))
@@ -630,9 +641,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             let at = now();
             let (sample_x, sample_y) = *shared.last()?.last()?;
             let sampled_at = start.saturating_add((sample_x as f64 * period as f64) as u64);
-            let fresh = at >= sampled_at && at - sampled_at <= self.shell.refresh_minutes * 90_000;
+            let fresh = at >= sampled_at && at - sampled_at <= self.shell.fresh_for_ms();
             (fresh && at >= start && at <= start.saturating_add(period))
-                .then_some((((at - start) as f64 / period as f64) as f32, sample_y))
+                .then(|| (((at - start) as f64 / period as f64) as f32, sample_y))
         });
         let move_series = shared.clone();
         let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
@@ -784,7 +795,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let budget = gold_plot.filter(|p| focus.is_none_or(|v| p.credit_target == Some(v.visible.end)))
             .and_then(|p| p.budget);
         let latest = analysis.and_then(|a| a.rates.last()?.last()).filter(|(t, _)| {
-            at >= *t && at - *t <= self.shell.refresh_minutes * 90_000 && span.is_some_and(|s| *t >= s.start)
+            at >= *t && at - *t <= self.shell.fresh_for_ms() && span.is_some_and(|s| *t >= s.start)
         });
         let key = format!("{provider_id}:{}", chart_id("rate", meter, previous));
         if let (Some(series), Some(axis)) = (series.as_mut(), span) {
@@ -842,7 +853,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                 blue, dim.alpha(0.35), gold, maximum, "% / h", self.shell.rate_height.pixels(),
                 self.shell.rate_log_scale, bars, percent, labels, projected, budget, cx))
                 .when(empty, |el| el.child(div().absolute().left(px(4.)).top(px(8.))
-                    .text_size(px(10.)).text_color(dim).child("需连续有效采样满 30 分钟"))))
+                    .text_size(px(10.)).text_color(dim).child(format!("需连续有效采样满 {} 分钟", self.shell.weighted.rate_radius)))))
     }
 
     fn card(&self, title: &str) -> Div {
@@ -889,13 +900,13 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let drag_id = id.to_owned();
         div().id(SharedString::from(format!("provider-header-{id}")))
             .group("provider-header").relative().pr(px(27.))
-            .flex().items_center().justify_between().gap(px(5.)).cursor_pointer()
-            .text_size(px(15.)).font_weight(FontWeight::SEMIBOLD)
-            .child(div().flex().items_center().gap(px(6.)).child(title.to_owned())
+            .flex().flex_wrap().items_center().justify_between().gap(px(5.)).cursor_pointer()
+            .text_size(px(f32::from(self.shell.font_size))).font_weight(FontWeight::SEMIBOLD)
+            .child(div().flex().flex_wrap().min_w(px(0.)).items_center().gap(px(6.)).child(title.to_owned())
                 .when(!badge.is_empty(), |el| el.child(div().px(px(5.)).py(px(1.))
                     .rounded(px(10.)).border_1().border_color(self.track()).text_size(px(10.))
                     .text_color(self.muted()).child(badge.to_uppercase()))))
-            .child(div().flex().gap(px(6.)).items_center().text_size(px(15.)).text_color(summary_color)
+            .child(div().flex().gap(px(6.)).items_center().text_size(px(f32::from(self.shell.font_size))).text_color(summary_color)
                 .when(expiry_warning, |el| el.child(div().id("credit-expiry-warning").size(px(12.))
                     .rounded_full().bg(rgba(0x66aeff30)).flex().items_center().justify_center()
                     .pointer_hint("有重置券将在 24 小时内到期", self.light)
@@ -1005,6 +1016,11 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         self.settings_pending = true;
         let main = window.window_handle();
         let display_id = window.display(cx).map(|display| display.id());
+        let settings_size = window.display(cx).map_or(size(px(500.), px(620.)), |display| {
+            let area = display.visible_bounds().size;
+            size(px((area.width.as_f32() - 24.).clamp(320., 500.)),
+                 px((area.height.as_f32() - 24.).clamp(285., 620.)))
+        });
         let pinned = self.shell.topmost;
         let extras = self.extras.clone();
         let fixture = self.fixture || smoke;
@@ -1012,7 +1028,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         // Finish the main-window event before constructing or reading the settings view.
         App::defer(cx, move |app| {
             let deck = owner.downgrade();
-            let bounds = Bounds::centered(display_id, size(px(500.), px(620.)), app);
+            let bounds = Bounds::centered(display_id, settings_size, app);
             let opening = app.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1423,7 +1439,7 @@ impl Render for Deck {
             .flex_col()
             .gap(px(widget_layout::FOOTER_GAP))
             .p(px(widget_layout::FRAME_INSET))
-            .text_size(px(15.))
+            .text_size(px(f32::from(self.shell.font_size)))
             .text_color(self.ink())
             .relative()
             .when(!locked, |root| root.border(px(widget_layout::BORDER)).border_dashed().border_color(gpui_kit::transparent_black())
@@ -1648,7 +1664,10 @@ pub fn run() {
                     } else {
                         windows_shell::Preferences::load()
                     };
-                    apply_theme(shell.light, cx);
+                    let light = if shell.follow_system {
+                        ThemeMode::from(window.appearance()) == ThemeMode::Light
+                    } else { shell.light };
+                    apply_theme(light, cx);
                     let mode = if smoke || fixture { Mode::default() } else {
                         settings_path().as_deref().and_then(read_mode)
                             .or_else(|| profile().ok().and_then(|p| read_mode(&p.join("layout.json"))))
@@ -1691,7 +1710,7 @@ pub fn run() {
                         next_refresh_at: None,
                         auto_fit_pending: smoke || fixture,
                         layout_fit: Rc::default(),
-                        light: shell.light,
+                        light,
                         chart: shell.chart,
                         show_balance_forecast: shell.show_balance_forecast,
                         settings_window: None,

@@ -8,11 +8,11 @@ impl Deck {
         div()
             .flex()
             .flex_col()
-            .items_start()
+            .items_start().w_full().flex_none()
             .gap(px(5.))
             .py(px(3.))
             .child(div().text_size(px(12.)).text_color(self.muted()).child(label))
-            .child(values.flex().flex_wrap().gap(px(4.)))
+            .child(values.w_full().flex().flex_wrap().gap(px(4.)))
     }
     fn chart_choices(&self, key: &'static str, label: &'static str, current: u16,
         choices: &'static [(u16,&'static str)], change: fn(&mut windows_shell::Preferences,u16), cx: &mut Context<Self>) -> Div {
@@ -28,15 +28,43 @@ impl Deck {
         })))
     }
 
+    fn numeric_setting(&self, key: &'static str, label: String, current: u16,
+        bounds: (u16, u16), presets: &[(u16, &'static str)],
+        change: fn(&mut windows_shell::Preferences, u16), cx: &mut Context<Self>) -> Div {
+        let choices = [(current.saturating_sub(1).max(bounds.0), "−"),
+                       ((current + 1).min(bounds.1), "+")];
+        let buttons = choices.into_iter().chain(presets.iter().copied()).enumerate().map(|(i, (value, text))| {
+            self.setting_button(SharedString::from(format!("{key}-{i}")), text, i >= 2 && value == current)
+                .on_click(cx.listener(move |deck, _, window, cx| {
+                    if current == value { return; }
+                    change(&mut deck.shell, value);
+                    if key == "font" {
+                        deck.auto_fit_pending = true;
+                    } else {
+                        deck.dismiss_chart_hover(cx);
+                        deck.rebuild_analysis(cx);
+                    }
+                    deck.save_shell();
+                    window.refresh();
+                    cx.notify();
+                }))
+        });
+        div().flex_none().flex().flex_col().gap(px(5.)).py(px(3.))
+            .child(div().text_size(px(12.)).text_color(self.muted()).child(label))
+            .child(div().w_full().flex().flex_wrap().gap(px(4.)).children(buttons))
+    }
+
     fn settings(&self, main: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
         let theme = div().children(
-            [("theme-dark", "深色", false), ("theme-light", "浅色", true)]
+            [("theme-dark", "深色", Some(false)), ("theme-light", "浅色", Some(true)), ("theme-system", "跟随系统", None)]
                 .into_iter()
                 .map(|(id, label, light)| {
-                    self.setting_button(id, label, self.light == light)
+                    self.setting_button(id, label, (!self.shell.follow_system).then_some(self.light) == light)
                         .on_click(cx.listener(move |s, _, settings, cx| {
-                            s.light = light;
-                            apply_theme(light, cx);
+                            s.shell.follow_system = light.is_none();
+                            s.light = light.unwrap_or_else(|| ThemeMode::from(settings.appearance()) == ThemeMode::Light);
+                            apply_theme(s.light, cx);
+                            cx.refresh_windows();
                             s.save_shell();
                             settings.refresh();
                             cx.notify();
@@ -176,22 +204,35 @@ impl Deck {
         let body = match page {
             0 => self.card("通用")
                 .child(self.setting_row("主题", theme))
+                .child(self.numeric_setting("font", format!("挂件字号 · {} px", self.shell.font_size),
+                    self.shell.font_size, (10, 28), &[(13,"小"),(15,"中"),(17,"大")], |p,v| p.font_size=v, cx))
                 .child(self.setting_row("卡片不透明度", opacity))
                 .child(self.setting_row("刷新间隔", interval))
                 .child(self.setting_row("窗口", desktop))
                 .child(self.setting_row("状态栏", footer_mode)),
             1 => {
+                let w = self.shell.weighted;
+                let lookback = w.forecast_hours.map_or_else(|| "自动".to_string(), |v| format!("{v} 小时"));
                 let mut options = self.card("图表")
+                    .child(self.numeric_setting("gap", format!("离线判定 · 采样间隔的 {:.1} 倍", w.gap_factor),
+                        (w.gap_factor * 10.).round() as u16, (10, 50), &[(15,"1.5 倍"),(20,"2 倍"),(30,"3 倍")],
+                        |p,v| p.weighted.gap_factor=f64::from(v)/10., cx))
                     .child(self.setting_row("余额趋势图", charts))
                     .child(balance).child(backfill)
+                    .child(self.numeric_setting("lookback", format!("余额预测回看 · {lookback}"),
+                        w.forecast_hours.unwrap_or(0), (0, 168),
+                        &[(0,"自动"),(1,"1 小时"),(6,"6 小时"),(24,"1 天"),(72,"3 天"),(168,"7 天")],
+                        |p,v| p.weighted.forecast_hours=(v != 0).then_some(v), cx))
                     .child(self.setting_row("消耗速率", consumption))
+                    .child(self.numeric_setting("radius", format!("速率统计半径 · {} 分钟", w.rate_radius),
+                        w.rate_radius, (1, 180), &[(10,"10 分钟"),(30,"30 分钟"),(60,"1 小时"),(180,"3 小时")],
+                        |p,v| p.weighted.rate_radius=v, cx))
                     .child(self.chart_choices("smooth","蓝线平滑",self.shell.smooth_minutes,
                         &[(0,"关闭"),(10,"10 分钟"),(20,"20 分钟"),(60,"60 分钟")],
                         |p,v| p.smooth_minutes=v,cx))
                     .child(self.setting_row("Codex 消耗预测", forecast));
                 if matches!(self.mode, Mode::Advanced | Mode::Adaptive) {
-                    let w = self.shell.weighted;
-                        options = options
+                    options = options
                             .child(self.chart_choices("days","历史回看",w.history_days.into(),
                                 &[(7,"7 天"),(14,"14 天"),(28,"28 天")],|p,v|p.weighted.history_days=v as u8,cx))
                             .child(self.chart_choices("sigma","时段平滑半径",w.sigma_minutes,
@@ -239,7 +280,7 @@ impl Deck {
             _ => self.card("关于").child(format!("Quota Deck · GPUI {}",env!("CARGO_PKG_VERSION")))
                 .child("Windows x64 · MIT").child("Shift + F10 打开设置"),
         };
-        div().flex().flex_col().gap(px(12.)).child(tabs).child(body)
+        div().flex_none().flex().flex_col().gap(px(12.)).child(tabs).child(body)
     }
 }
 

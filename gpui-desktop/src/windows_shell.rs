@@ -393,6 +393,8 @@ pub(crate) struct Preferences {
     pub(crate) topmost: bool,
     pub(crate) locked: bool,
     pub(crate) light: bool,
+    pub(crate) follow_system: bool,
+    pub(crate) font_size: u16,
     pub(crate) chart: bool,
     pub(crate) show_balance_forecast: bool,
     pub(crate) balance_backfill: bool,
@@ -421,6 +423,8 @@ impl Default for Preferences {
             daily_usage_mode: crate::rate_model::DailyUsageMode::Off,
             locked: false,
             light: false,
+            follow_system: false,
+            font_size: 15,
             chart: true,
             show_balance_forecast: true,
             balance_backfill: true,
@@ -458,6 +462,7 @@ impl Preferences {
             serde_json::from_slice(&bytes).ok()
         })()
         .unwrap_or_default();
+        preferences.normalize_display();
         if ![1, 5, 10, 30].contains(&preferences.refresh_minutes) {
             preferences.refresh_minutes = 5;
         }
@@ -466,6 +471,17 @@ impl Preferences {
         preferences.order.truncate(100);
         preferences
     }
+    fn normalize_display(&mut self) {
+        self.font_size = self.font_size.clamp(10, 28);
+        self.weighted.gap_factor = (self.weighted.gap_factor.clamp(1., 5.) * 10.).round() / 10.;
+        self.weighted.rate_radius = self.weighted.rate_radius.clamp(1, 180);
+        self.weighted.forecast_hours = self.weighted.forecast_hours.map(|v| v.clamp(1, 168));
+    }
+
+    pub(crate) fn fresh_for_ms(&self) -> u64 {
+        (self.refresh_minutes as f64 * 60_000. * self.weighted.gap_factor).round() as u64
+    }
+
     pub(crate) fn save(&self) -> std::io::Result<()> {
         let file = preferences_file().ok_or(std::io::ErrorKind::InvalidInput)?;
         let dir = file.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
@@ -500,6 +516,27 @@ mod tests {
         }
         drop(rx);
         assert!(instance_event(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn display_defaults_and_tuning_bounds() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"light":true}"#).unwrap();
+        assert!(prefs.light && !prefs.follow_system);
+        assert_eq!(prefs.font_size, 15);
+        assert_eq!(prefs.fresh_for_ms(), 450_000);
+        assert_eq!(prefs.weighted.forecast_hours, None);
+        prefs.follow_system = true;
+        prefs.font_size = 44;
+        prefs.weighted.rate_radius = 0;
+        prefs.weighted.gap_factor = 2.3;
+        prefs.weighted.forecast_hours = Some(200);
+        let mut saved: Preferences = serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+        saved.normalize_display();
+        assert!(saved.follow_system);
+        assert_eq!(saved.font_size, 28);
+        assert_eq!(saved.weighted.rate_radius, 1);
+        assert_eq!(saved.fresh_for_ms(), 690_000);
+        assert_eq!(saved.weighted.forecast_hours, Some(168));
     }
 
     #[test]
