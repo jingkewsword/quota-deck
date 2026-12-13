@@ -222,8 +222,8 @@ impl ExtraService {
             if list.iter().any(|s| s["name"] == entry["name"]) {
                 return Err("该名称已存在，请选择已有供应商或更换名称");
             }
-            if list.len() >= 24 {
-                return Err("最多可保存 24 个供应商");
+            if list.len() >= custom_source::MAX_SOURCES {
+                return Err("最多可保存 20 个供应商");
             }
             list.push(entry);
             Ok(None)
@@ -312,8 +312,24 @@ fn modify(
     change: impl FnOnce(&mut Vec<Value>) -> Result<Option<String>, &'static str>,
 ) -> Result<(), &'static str> {
     let file = profile.join("extra-providers.json");
-    let tmp = profile.join("extra-providers.json.adding");
     fs::create_dir_all(profile).map_err(|_| "无法创建配置目录")?;
+    // The lock path may outlive a crash. Only the open handle owns the lock.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(profile.join("extra-providers.json.lock"))
+        .map_err(|_| "无法打开配置锁，请检查目录权限")?;
+    lock.try_lock().map_err(|_| "无法锁定配置，请稍后重试")?;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "系统时间无效")?
+        .as_nanos();
+    let tmp = profile.join(format!(
+        "extra-providers.json.{}.{nonce}.tmp",
+        std::process::id()
+    ));
     let mut writer = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -339,9 +355,12 @@ fn modify(
         .ok_or("配置缺少 providers 数组")?;
         let revoke = change(list)?;
         custom_source::visible(&root)?;
-        let data = serde_json::to_vec_pretty(&root).map_err(|_| "无法编码供应商配置")?;
+        let mut data = serde_json::to_vec_pretty(&root).map_err(|_| "无法编码供应商配置")?;
         if data.len() > CONFIG_LIMIT {
-            return Err("配置超过 128 KiB，未保存");
+            data = serde_json::to_vec(&root).map_err(|_| "无法编码供应商配置")?;
+            if data.len() > CONFIG_LIMIT {
+                return Err("配置文件超过 2560 KiB，未保存");
+            }
         }
         writer
             .write_all(&data)
@@ -397,7 +416,16 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let file = root.join("extra-providers.json");
+        let orphan = root.join("extra-providers.json.adding");
+        fs::write(&orphan, b"partial").unwrap();
+        let lock_path = root.join("extra-providers.json.lock");
+        let lock = fs::File::create(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        assert!(service.add_source(&root, &draft).is_err());
+        assert!(!file.exists());
+        drop(lock);
         let result = service.add_source(&root, &draft).unwrap();
+        assert_eq!(fs::read(&orphan).unwrap(), b"partial");
         assert_eq!(result["saved"], false);
         let mut config = super::super::config(&root).unwrap();
         let mapped = custom_source::visible(&config).unwrap()[0]
@@ -408,7 +436,7 @@ mod tests {
             .unwrap();
         assert_eq!(mapped["windows"][0]["usedPercent"], 25.);
         assert_eq!(mapped["windows"][0]["resetAt"], 1800000000000.);
-        config["examples"] = json!({"other":true});
+        config["examples"] = json!({"other":"x".repeat(custom_source::SOURCE_BYTES)});
         fs::write(&file, config.to_string()).unwrap();
         assert!(service.add_source(&root, &draft).is_err());
         let second = SupplierDraft {
@@ -480,6 +508,12 @@ mod tests {
         fs::write(&file, b"broken").unwrap();
         assert!(service.add_source(&root, &second).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"broken");
+        let over_limit = vec![b' '; CONFIG_LIMIT + 1];
+        fs::write(&file, &over_limit).unwrap();
+        assert!(service.add_source(&root, &second).is_err());
+        assert_eq!(fs::read(&file).unwrap(), over_limit);
+        fs::remove_file(&orphan).unwrap();
+        fs::remove_file(&lock_path).unwrap();
         fs::remove_file(&file).unwrap();
         fs::remove_dir(&root).unwrap();
     }

@@ -265,11 +265,17 @@ mod format {
         if !same_account() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        // Preserve the previous Rust throttle for rapid refreshes. The file on disk
-        // uses the same document shape as Electron, not the chart-only IPC shape.
+        // Compare validated data for this scope. Preserve the full Electron shape on disk.
         let record = json!({"timestampMs":now,"sampleIntervalMs":interval,
             "provider":"codex","data":data,"historyScope":scope});
-        if newest.is_none_or(|t| now - t >= 30_000) {
+        let next = chart_row(&record, scope, now);
+        let duplicate = newest.is_some_and(|t| {
+            now - t < 30_000 && rows.iter().rev()
+                .find(|row| row["timestampMs"] == t)
+                .zip(next.as_ref())
+                .is_some_and(|(last, next)| last["data"] == next["data"])
+        });
+        if !duplicate {
             let mut encoded = Vec::new();
             if incomplete_tail {
                 encoded.push(b'\n');
@@ -281,7 +287,7 @@ mod format {
             }
             file.write_all(&encoded)?;
             file.sync_data()?;
-            if let Some(row) = chart_row(&record, scope, now) {
+            if let Some(row) = next {
                 if rows.len() == ROW_LIMIT {
                     rows.pop_front();
                 }
@@ -440,6 +446,14 @@ mod format {
                 2
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            let mut changed = data();
+            changed["windows"][0]["usedPercent"] = json!(46);
+            for (delta, count) in [(600, 3), (700, 3), (30_600, 4)] {
+                let rows = append(&mut file, "expected", &changed, NOW + delta, 60_000, || true)
+                    .unwrap();
+                assert_eq!(rows.len(), count);
+                assert_eq!(rows.last().unwrap()["data"]["windows"][0]["usedPercent"], 46.);
+            }
             drop(file);
             fs::remove_file(&path).unwrap();
         }
