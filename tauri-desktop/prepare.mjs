@@ -63,11 +63,11 @@ if (legacyWidget) {
 // Daily overlays and the legacy history fallback both consume the same measured data.
 renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
 renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`  const showRecommendation = !series.lastWeek && !balance &&
-    prefs().showRecommended && (codex && prefs().predictRate ? series.guide.length > 1 : Boolean(series.recommended))
-  const predict = showRecommendation && codex && prefs().predictRate
+    (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
+  const predict = showRecommendation && codex
   const guidePoints = now => {
     if (!showRecommendation || now < series.start || now >= (series.creditTarget ?? series.end)) return []
-    if (predict) return series.guide
+    if (codex) return series.guide
     return [[now,series.recommended[0]],[series.end,series.recommended[0]]]
   }
 `)

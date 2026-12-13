@@ -33,16 +33,16 @@
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
-  const modes={off:'关闭',flat:'均摊',advanced:'高级',daily:'均分预测',adaptive:'自适应预测'}
+  const modes={off:'关闭',daily:'均分预测',advanced:'高级预测',adaptive:'自适应预测'}
   const old=saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
-    !state.preferences.showRecommended?'off':state.preferences.predictRate?'advanced':'flat'
+    state.preferences.showRecommended?'advanced':'off'
   if(!saved.preferences?.tuning) {
     state.preferences.tuning=window.QdPrefs.normalizeTuning({...saved.weighted,smoothMinutes:saved.smoothMinutes})
   }
   const tuning=()=>({...state.preferences.tuning,...adaptive})
   state.preferences.showRecommended=mode!=='off'
-  state.preferences.predictRate=mode!=='off'&&mode!=='flat'
+  state.preferences.predictRate=mode!=='off'
   let timer, pendingMove = false, chartVersion = 0, hasSnapshot = false
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
@@ -199,7 +199,7 @@
     }
     try {
       const plots = await invoke('codex_charts', {
-        mode:p.showRecommended && p.rateChart!=='off' && mode!=='flat' ? mode : 'off',
+        mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
         previous, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
       })
       if (version === chartVersion && !state.disconnected) state.charts = plots
@@ -323,10 +323,9 @@
     const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
     if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
     state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
-    if ('showRecommended' in received || 'predictRate' in received) {
-      mode = !state.preferences.showRecommended ? 'off' : state.preferences.predictRate ? 'advanced' : 'flat'
-      state.preferences.predictRate = mode === 'advanced'
-    }
+    if(received.showRecommended===false)mode="off"
+    else if(received.predictRate===true)mode="advanced"
+    else if(mode==="off")mode="daily"
     if (validLength(saved.edgeLength)) state.edgeLength=saved.edgeLength
     if (typeof saved.edgeAutoHide==='boolean') {
       state.edgeAutoHide=saved.edgeAutoHide
@@ -420,7 +419,7 @@
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
       autoConnect, setAutoConnect(value){autoConnect=value;persisted();emit()},
-      setMode(next){mode=next;patch({predictRate:mode!=='off'&&mode!=='flat',showRecommended:mode!=='off'})},
+      setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
       async inherit(){
