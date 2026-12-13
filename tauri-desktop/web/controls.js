@@ -28,13 +28,22 @@ window.quotaControls = function (host) {
     statuses[id]=error ? {kind:'error',text:/401|认证/.test(error)?'认证失败':/密钥|Key/.test(error)?'请检查 API Key':
       /429/.test(error)?'请求过于频繁':/超时/.test(error)?'请求超时':/登录/.test(error)?'请重新登录':'查询失败，请检查配置'} :
       provider?.data ? {kind:'ok',text:'已连接',updated:provider.dataAt?window.QuotaFormat.formatClock(provider.dataAt):null} :
+      source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
+  const notices=[s.configNotice,s.historyNotice,s.storageNotice].filter(Boolean)
+  for(const [id,label] of [['glm','GLM'],['codex','Codex']]){
+    const error=s.providers[id]?.error
+    if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
+    notices.push(label+'：'+(error.length>48?error.slice(0,48)+'…':error))
+  }
   const items=[
-    item('refresh','立即刷新',refresh,!s.disconnected&&!s.refreshing),
+    s.disconnected?{...item('connect','连接',host.connect,!s.demo&&!s.refreshing),id:'refresh'}:
+      item('refresh','立即刷新',refresh,!s.refreshing),
     group('interval','刷新间隔',radios('interval',Object.fromEntries([1,5,10,30].map(n=>[n,n+' 分钟'])),s.intervalMinutes,id=>interval(Number(id)))),
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
     group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
+      toggle('showLastWeek','显示上周用量'),
       item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
       item('openConfig','打开配置文件',()=>shell('config')),
@@ -44,7 +53,7 @@ window.quotaControls = function (host) {
         const view=displayFor(source)
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
-          option('test','测试连接',()=>host.test(source),!s.refreshing&&(id==='glm'||source.saved)),
+          option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
             ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
@@ -67,17 +76,17 @@ window.quotaControls = function (host) {
     group('window','窗口',[
       check('autoConnect','启动时自动连接',host.autoConnect,()=>host.setAutoConnect(!host.autoConnect)),
       check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
-      check('locked','锁定窗口',s.locked,()=>lock(!s.locked)),
+      check('locked','锁定窗口',s.locked,()=>{lock(!s.locked);shell('show')}),
       check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
     item('addSource','新增供应商',()=>open('@new')),
     item('inherit','沿用原版显示设置',host.inherit),
     item('settings','设置…',()=>open()),
+    ...notices.map(label=>({label,enabled:false})),
     item('hide','隐藏窗口',()=>shell('hide')),
     item('quit','退出',()=>shell('quit'))
   ]
-  if(s.historyNotice)items.push({label:s.historyNotice,enabled:false})
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/jingkewsword/quota-deck',
     appearance:appearanceValues(p),ranges:APPEARANCE_RANGES,tuning,

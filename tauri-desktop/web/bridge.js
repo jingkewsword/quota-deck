@@ -9,8 +9,9 @@
 
   const dark = matchMedia('(prefers-color-scheme: dark)')
   const storeKey = 'quota-deck-rust-display-v1'
-  let saved = {}
-  try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} } catch {}
+  let saved = {}, storageNotice=null
+  try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} }
+  catch { storageNotice='显示设置读取失败，本次使用默认设置' }
   const view=window.QdPrefs.normalizeSettingsView(saved.settingsView)
   const channel=window.BroadcastChannel ? new BroadcastChannel('quota-deck-settings-v2') : null
   let trayQueue=Promise.resolve()
@@ -28,8 +29,8 @@
     preferences: normalizePreferences(saved.preferences), providers:{},
     fetchedAt: null, nextRefreshAt: null, charts: [], extraCharts: {}, extraProviders: [], historyNotice:null,
   }
-  // Older profiles used a full-widget history toggle. Reports now live in their own window.
-  state.preferences.showLastWeek=false
+  state.storageNotice=storageNotice
+  const configFailure='额外供应商配置读取失败，请检查配置文件'
   const modes={off:'关闭',daily:'均分预测',advanced:'高级预测',adaptive:'自适应预测'}
   const old=saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
@@ -58,9 +59,10 @@
   async function refreshExtras() {
     const epoch=liveEpoch, generation=sourceGeneration
     let sources
-    try { sources=await invoke('list_electron_sources') } catch { sources=[] }
-    if (!Array.isArray(sources)) sources=[]
+    try { sources=await invoke('list_electron_sources') } catch { sources=null }
     if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration) return
+    state.configNotice=Array.isArray(sources)?null:configFailure
+    if (!Array.isArray(sources)) sources=[]
     knownSources=sources
     const enabled=sources.filter(s=>s.saved)
     for (const old of state.extraProviders) {
@@ -144,7 +146,8 @@
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
-    })) } catch {}
+    })); state.storageNotice=null }
+    catch { state.storageNotice='显示设置保存失败，重启后可能丢失更改' }
   }
   function snapshot() {
     state.resolvedTheme = state.preferences.theme === 'system' ? (dark.matches ? 'dark' : 'light') : state.preferences.theme
@@ -163,8 +166,9 @@
     return result
   }
   function emit() {
-    note.hidden = !state.historyNotice
-    note.textContent = state.historyNotice ?? ''
+    const notices=[state.historyNotice,state.configNotice,state.storageNotice].filter(Boolean)
+    note.hidden = !notices.length
+    note.textContent = notices.join(' · ')
     // A page rendering failure must not turn a successful refresh into a
     // false login error or discard the native snapshot.
     for (const listener of listeners) {
@@ -309,7 +313,6 @@
     const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
     if (Array.isArray(order)) merged.order = [...new Set([...order, ...state.preferences.order])]
     state.preferences = normalizePreferences(merged,knownSources.map(x=>x.id))
-    state.preferences.showLastWeek=false
     if(received.showRecommended===false)mode="off"
     else if(received.predictRate===true)mode="advanced"
     else if(mode==="off")mode="daily"
@@ -331,7 +334,9 @@
     const epoch=liveEpoch, generation=sourceGeneration
     const sources=await invoke('list_electron_sources').catch(()=>null)
     if(generation!==sourceGeneration)return
-    if(epoch!==liveEpoch||!Array.isArray(sources))return
+    if(epoch!==liveEpoch)return
+    state.configNotice=Array.isArray(sources)?null:configFailure
+    if(!Array.isArray(sources))return
     knownSources=sources
     const ids=new Set(sources.map(s=>s.id))
     for(const id of extraDisplay.keys())if(!ids.has(id))extraDisplay.delete(id)
@@ -387,7 +392,7 @@
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
-      weeklyView,weeklyReport,displayOption,hasSnapshot,
+      weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
       tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
       autoConnect, setAutoConnect(value){autoConnect=value;persisted();emit()},
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
@@ -410,14 +415,14 @@
     state.resolvedTheme=state.preferences.theme==='system'?(dark.matches?'dark':'light'):state.preferences.theme
     const {model}=controls()
     send('model',model)
-    const summary=['Quota Deck']
+    const summary=[state.demo?'演示 · Quota Deck':'Quota Deck']
     for(const id of state.preferences.visible){
       const p=state.providers[id]
       const w=p?.data?.tokenWindow||p?.data?.windows?.[0]
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
-      if(name&&p)summary.push(name+' '+(w?Math.round(w.usedPercent)+'%'+(w.resetAt>Date.now()?'，'+window.QuotaFormat.formatCountdown(w.resetAt-Date.now())+'后重置':'')+(p.error?'（沿用旧数据）':''):'离线'))
+      if(name)summary.push(name+' '+(Number.isFinite(w?.usedPercent)?Math.round(w.usedPercent)+'%'+(w.resetAt>Date.now()?'，'+window.QuotaFormat.formatCountdown(w.resetAt-Date.now())+'后重置':'')+(p.error?'（沿用旧数据）':''):p?.error?'离线':state.disconnected?'未连接':'…'))
     }
-    const payload={items:model.items.filter(i=>i.id&&i.id!=='inherit'),summary:summary.join(' · ').slice(0,120)}
+    const payload={items:model.items.filter(i=>i.id!=='inherit'),summary:summary.join(' · ').slice(0,120)}
     const signature=JSON.stringify(payload)
     if(signature!==traySignature){
       traySignature=signature
@@ -454,7 +459,7 @@
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
     weeklyView,
     async contextMenu(){
-      const items=controls().model.items.filter(i=>i.id&&i.id!=='inherit')
+      const items=controls().model.items.filter(i=>i.id!=='inherit')
       try { await invoke('widget_menu',{items}) } catch { await open() }
     },
     lock, refresh, preferences:patch, openSettings:()=>open(), onAppearance:()=>{},

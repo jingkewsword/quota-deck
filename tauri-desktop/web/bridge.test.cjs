@@ -10,9 +10,9 @@ const read=file=>fs.readFileSync(path.join(cwd,file),'utf8')
 const { buildSeries }=require('../../desktop/quota-history.cjs')
 const { samplesFrom }=require('../../desktop/quota-history.cjs')
 const HOUR=3600000
-function mock(response) {
-  const calls=[],storage=new Map(),timers=new Map(),native=new Map()
-  const element=()=>({value:"",children:[],events:{},dataset:{},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
+function mock(response,storage=new Map()) {
+  const calls=[],trays=[],timers=new Map(),native=new Map()
+  const element=()=>({value:"",children:[],events:{},dataset:{},click(){return this.events.click?.()},append(...a){this.children.push(...a)},prepend(x){this.children.unshift(x)},
     querySelectorAll(){return []},focus(){},replaceChildren(){this.children=[]},showModal(){this.open=true},close(){this.open=false},setAttribute(){},addEventListener(name,cb){this.events[name]=cb}})
   const footer=element(),surface=element()
   const document={body:element(),createElement:element,querySelector:()=>footer,getElementById:()=>surface}
@@ -25,15 +25,15 @@ function mock(response) {
       for(const peer of peers)if(peer!==this)peer.onmessage?.({data:structuredClone(data)})
     }
   }
-  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(['sync_tray','open_settings'].includes(name))return;calls.push([name,args]);return response(name,args)}},
+  const fakeWindow={BroadcastChannel,addEventListener(name,fn){events.set(name,fn)},requestAnimationFrame:fn=>fn(),__TAURI__:{core:{async invoke(name,args){if(name==='sync_tray'){trays.push(args);return}if(name==='open_settings')return;calls.push([name,args]);return response(name,args)}},
     window:{getCurrentWindow:()=>({setAlwaysOnTop:async()=>{},listen:async(name,cb)=>{native.set(name,cb)}})}}}
   const globals={window:fakeWindow,document,structuredClone,matchMedia:()=>({matches:true,addEventListener(){}}),
-    localStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
+    localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,v)},setTimeout:(f,t)=>{timers.set(f,t);return f},
     clearTimeout:f=>timers.delete(f),console}
   Object.assign(fakeWindow,globals)
   const context=vm.createContext(fakeWindow)
   for (const file of ['dist/quota-format.js','dist/upstream.js','dist/controls.js','dist/bridge.js','dist/settings-bridge.js']) vm.runInContext(read(file),context)
-  return { settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,storage,timers,native,dialog:document.body.children[0] }
+  return { settings:fakeWindow.settings,messages, events, surface, bridge:fakeWindow.quotaDeck,live:footer.children[0],calls,trays,storage,timers,native,dialog:document.body.children[0] }
 }
 test('normal startup has neither fabricated quotas nor network activity',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
@@ -329,6 +329,57 @@ test('widget and tray select the same week range without refreshing or replacing
   assert.deepEqual((await bridge.state()).charts,before.charts)
   assert.equal(calls.filter(([name])=>name==='refresh').length,1)
   assert.equal(calls.filter(([name])=>name==='codex_charts').length,1)
+})
+
+test('weekly display toggle persists beside the separate report and replots locally',async()=>{
+  const {native,settings,storage,live,calls,bridge}=mock((name,args)=>{
+    if(name==='refresh')return {providers:{}}
+    if(name==='list_electron_sources')return []
+    if(name==='codex_charts')return [{lastWeek:args.previous}]
+    assert.fail(name)
+  })
+  const codex=(await settings.read()).items.find(i=>i.id==='codex').children
+  assert.equal(codex.find(i=>i.id==='showLastWeek').checked,false)
+  assert.ok(codex.some(i=>i.id==='weeklyReport'))
+  await live.events.click()
+  await native.get('quota-action')({payload:'showLastWeek'})
+  await tick()
+  assert.equal((await bridge.state()).charts[0].lastWeek,true)
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
+  const restarted=mock(()=>assert.fail('network'),storage)
+  assert.equal((await restarted.bridge.state()).preferences.showLastWeek,true)
+})
+
+test('explicit tray connect reports configuration failures and clears notices on recovery',async()=>{
+  let broken=true
+  const {native,settings,trays,bridge,calls}=mock(name=>{
+    if(name==='refresh')return broken?{providers:{codex:{error:'请重新登录'}},historyNotice:'历史不可用'}:{providers:{}}
+    if(name==='list_electron_sources'){
+      if(broken)throw new Error('synthetic detail')
+      return [{id:'custom',name:'Example',saved:false,needsReview:true}]
+    }
+    if(name==='widget_menu')return
+    assert.fail(name)
+  })
+  assert.equal((await settings.read()).items.find(i=>i.id==='refresh').label,'连接')
+  assert.equal(calls.length,0)
+  await native.get('quota-action')({payload:'refresh'})
+  assert.equal(calls.length,0)
+  await native.get('quota-action')({payload:'connect'})
+  await tick()
+  await bridge.contextMenu()
+  for(const {items} of [trays.at(-1),calls.at(-1)[1]]){
+    const text=items.filter(i=>!i.enabled&&!i.id).map(i=>i.label).join(' ')
+    assert.match(text,/配置读取失败/)
+    assert.match(text,/历史不可用/)
+    assert.match(text,/Codex：请重新登录/)
+    assert.doesNotMatch(text,/synthetic detail/)
+  }
+  broken=false
+  await bridge.refresh()
+  await tick()
+  assert.deepEqual(structuredClone(trays.at(-1).items.filter(i=>!i.id)),[])
+  assert.equal((await bridge.state()).configNotice,null)
 })
 
 test('generated green forecast updates independently of the gold band',()=>{

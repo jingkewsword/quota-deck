@@ -170,6 +170,7 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
 settings=replace(settings,"mode.id === 'advanced' && mode.checked","['advanced','adaptive','daily'].includes(mode.id) && mode.checked")
 settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaMinutes', 'halfLifeDays'])",`
     const selected = modes.find(m=>m.checked).id
