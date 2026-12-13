@@ -461,14 +461,20 @@ impl Source<'_> {
     }
 }
 
+pub(crate) const MAX_SOURCES: usize = 20;
+pub(crate) const SOURCE_BYTES: usize = 128 * 1024;
+
 pub fn visible(config: &Value) -> Result<Vec<Source<'_>>, &'static str> {
     let a = config
         .as_array()
         .or_else(|| config["providers"].as_array())
-        .filter(|a| a.len() <= 24)
+        .filter(|a| a.len() <= MAX_SOURCES)
         .ok_or(INVALID)?;
     let mut ids = HashSet::new();
     for v in a {
+        if serde_json::to_vec(v).map_err(|_| INVALID)?.len() > SOURCE_BYTES {
+            return Err("单个供应商配置超过 128 KiB");
+        }
         if let Some(id) = v["id"].as_str() {
             if !ids.insert(id) {
                 return Err("供应商 ID 重复");
@@ -501,6 +507,20 @@ mod tests {
         "slots":[{"id":"primary","label":"调用","used":{"path":["used"],"unit":"count"},
             "limit":{"path":["limit"],"unit":"count"},"reset":{"path":["reset"],"unit":"in-seconds"}}]})
     }
+    #[test]
+    fn config_limits_include_hidden_sources_and_count_utf8_bytes() {
+        let mut source = json!({"visible":false,"padding":""});
+        let available = SOURCE_BYTES - source.to_string().len();
+        source["padding"] = json!("x".repeat(available));
+        let mut list = vec![source; MAX_SOURCES];
+        assert!(visible(&json!(list)).is_ok());
+        list.push(json!({"visible":false}));
+        assert!(visible(&json!(list)).is_err());
+        list.pop();
+        list[0]["padding"] = json!("文".repeat(available / 3 + 1));
+        assert!(visible(&json!(list)).is_err());
+    }
+
     #[test]
     fn maps_only_display_data() {
         let c = config();
