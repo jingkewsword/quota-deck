@@ -283,18 +283,33 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         }
     }
 
-    fn start_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_shell(&mut self, window: &mut Window, cx: &mut Context<Self>,
+        wake: Option<tokio::sync::mpsc::UnboundedReceiver<()>>) {
+        if let Some(mut wake) = wake {
+            cx.spawn_in(window, async move |this, cx| {
+                while wake.recv().await.is_some() {
+                    if this.update_in(cx, |deck, window, _| {
+                        windows_shell::restore_widget(window, deck.shell.topmost);
+                    }).is_err() { break; }
+                }
+            }).detach();
+        }
+        cx.observe_window_display(window, |deck, window, _| {
+            windows_shell::sync_widget(window, deck.shell.topmost);
+        }).detach();
         cx.observe_window_activation(window, |deck, window, cx| {
+            windows_shell::sync_widget(window, deck.shell.topmost);
             if !window.is_window_active() {
                 deck.dismiss_chart_hover(cx);
             }
         }).detach();
-        let _ = windows_shell::topmost(window, self.shell.topmost);
+        windows_shell::sync_widget(window, self.shell.topmost);
         if self.shell.locked {
             let _ = windows_shell::set_resizable(window, false);
         }
         windows_shell::hide_frame_border(window);
-        windows_shell::hide_from_taskbar(window);
+        // Set the tool-window style before Explorer first sees the widget.
+        window.activate_window();
         match windows_shell::create_tray() {
             Ok((tray, mut events)) => {
                 self.tray = Some(tray);
@@ -306,7 +321,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                         if this
                             .update_in(cx, |deck, window, cx| match action {
                                 TrayAction::Open => {
-                                    let _ = windows_shell::restore(window);
+                                    let _ = windows_shell::restore_widget(window, deck.shell.topmost);
                                 }
                                 TrayAction::Refresh => {
                                     deck.request_refresh(cx);
@@ -1118,7 +1133,8 @@ impl Render for Deck {
                 assert!(!windows_shell::is_topmost(window));
                 assert!(deck.tray.is_some(), "native notification-area icon");
                 assert!(windows_shell::hide(window));
-                assert!(windows_shell::restore(window));
+                assert!(windows_shell::restore_widget(window, deck.shell.topmost));
+                assert!(windows_shell::is_topmost(window));
                 deck.open_settings(window, cx, true);
             });
         }
@@ -1593,6 +1609,16 @@ impl Render for Deck {
 pub fn run() {
     let smoke = std::env::args().any(|a| a == "--smoke-test");
     let fixture = cfg!(debug_assertions) && std::env::args().any(|a| a == "--fixture-test");
+    let wake = if smoke || fixture { None } else {
+        match windows_shell::single_instance() {
+            Ok(Some(wake)) => Some(wake),
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("GPUI instance initialization failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    };
     let test_secondary = std::env::args().any(|a| a == "--test-secondary-display");
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -1609,6 +1635,8 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id,
                 titlebar: None,
+                show: false,
+                focus: false,
                 window_background: WindowBackgroundAppearance::Transparent,
                 window_min_size: Some(size(px(342.), px(widget_layout::MIN_HEIGHT))),
                 ..Default::default()
@@ -1675,7 +1703,7 @@ pub fn run() {
                     if !smoke && !fixture {
                         view.request_refresh(cx);
                     }
-                    view.start_shell(window, cx);
+                    view.start_shell(window, cx, wake);
                     if fixture || smoke { view.rebuild_analysis(cx); }
                     if !smoke { view.start_analysis_clock(cx); }
                     view

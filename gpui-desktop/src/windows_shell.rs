@@ -26,6 +26,44 @@ use windows_sys::Win32::{
     },
 };
 
+/// Auto-reset keeps a wake request pending during startup. The listener owns
+/// the session-local event until process exit and sleeps in the kernel.
+pub(crate) fn single_instance() -> std::io::Result<Option<UnboundedReceiver<()>>> {
+    instance_event(concat!("Local\\QuotaDeck.GPUI.", env!("CARGO_PKG_VERSION")))
+}
+
+fn instance_event(key: &str) -> std::io::Result<Option<UnboundedReceiver<()>>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, WAIT_OBJECT_0},
+        System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject},
+    };
+
+    let name: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let (raw, error) = unsafe {
+        let raw = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        (raw, GetLastError())
+    };
+    if raw.is_null() {
+        return Err(std::io::Error::from_raw_os_error(error as i32));
+    }
+    // SAFETY: CreateEventW returned a new non-null handle owned by this process.
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if error == ERROR_ALREADY_EXISTS {
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(None);
+    }
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::Builder::new().name("widget-wake".into()).spawn(move || {
+        while unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
+            if tx.send(()).is_err() { break; }
+        }
+    })?;
+    Ok(Some(rx))
+}
+
 pub(crate) enum TrayAction {
     Open,
     Refresh,
@@ -184,11 +222,16 @@ pub(crate) fn hide_frame_border(window: &Window) {
     }
 }
 
-pub(crate) fn hide_from_taskbar(window: &Window) {
+pub(crate) fn sync_widget(window: &Window, pinned: bool) {
+    if is_topmost(window) != pinned {
+        let _ = topmost(window, pinned);
+    }
     let Some(h) = hwnd(window) else { return };
     unsafe {
         let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize));
+        let desired = (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
+        if desired == style { return; }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, desired);
         SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0,
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -290,6 +333,13 @@ pub(crate) fn hide(window: &Window) -> bool {
         IsWindowVisible(h) == 0
     }
 }
+pub(crate) fn restore_widget(window: &Window, pinned: bool) -> bool {
+    sync_widget(window, pinned);
+    let visible = restore(window);
+    sync_widget(window, pinned);
+    visible
+}
+
 pub(crate) fn restore(window: &Window) -> bool {
     let Some(h) = hwnd(window) else {
         return false;
@@ -437,6 +487,20 @@ pub(crate) fn toggle(set: &mut BTreeSet<String>, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_launch_wakes_existing_session_before_ui_is_ready() {
+        let key = format!("Local\\QuotaDeck.GPUI.Test.{}", std::process::id());
+        let mut rx = instance_event(&key).unwrap().unwrap();
+        assert!(instance_event(&key).unwrap().is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while rx.try_recv().is_err() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(rx);
+        assert!(instance_event(&key).unwrap().is_none());
+    }
 
     #[test]
     fn legacy_preferences_preserve_defaults_and_round_trip_independent_card_state() {
