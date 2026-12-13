@@ -58,8 +58,16 @@ if (legacyWidget) {
   adapt('Math.min(100, Math.max(0, win.usedPercent))','displayPercent(win.usedPercent)')
   adapt('function renderFooter(now) {', "function renderFooter(now) {\n  if(state) { document.body.classList.toggle('show-remaining',prefs().showRemaining); updateEdgeTab(now) }")
   adapt('window.quotaDeck.subscribe(render)',await local('edge-tab.js')+'\nwindow.quotaDeck.subscribe(render)')
-  adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
 }
+// Native moves can consume pointerup. Clear a stale gesture before the
+// next press reaches a grip or the surface, even without an intervening move.
+if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
+  adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
+adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventListener('pointerdown', (event) => {
+  if (event.isPrimary && event.button === 0 && windowGesture?.pointerId === event.pointerId)
+    endWindowGesture()
+}, true)
+surface.addEventListener('pointerdown', (event) => {`)
 // Daily overlays and the legacy history fallback both consume the same measured data.
 renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
 renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`  const showRecommendation = !series.lastWeek && !balance &&

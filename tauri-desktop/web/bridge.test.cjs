@@ -450,6 +450,32 @@ test('scheduled takeover inherits a deadline while an explicit refresh bypasses 
   assert.deepEqual(calls.filter(([name])=>name==='refresh').map(([,args])=>args.automatic),[false,true,false])
 })
 
+test('native move survives capture loss and recovers a missing pointerup on the next press',()=>{
+  const source=read('dist/renderer.js')
+  const handlers=new Map()
+  let ends=0
+  const window={
+    addEventListener:(type,fn,capture)=>handlers.set(type,{fn,capture}),
+    quotaDeck:{gestureEnd(){ends++}}
+  }
+  const document={body:{classList:{remove(){}}}}
+  const gesture=source.match(/function endWindowGesture\(\) \{[^]*?\n\}/)[0]
+  const listeners=source.slice(source.indexOf("window.addEventListener('blur', () => {",source.indexOf(gesture)),
+    source.indexOf("surface.addEventListener('pointerdown'",source.indexOf(gesture)))
+  vm.runInNewContext(`let windowGesture={pointerId:1,target:{hasPointerCapture:()=>false}}
+    ${gesture}
+    ${listeners}`,{window,document})
+  assert.equal(handlers.has('lostpointercapture'),false)
+  const press=handlers.get('pointerdown')
+  assert.equal(press.capture,true)
+  press.fn({isPrimary:true,pointerId:2,button:0})
+  assert.equal(ends,0)
+  press.fn({isPrimary:true,pointerId:1,button:0})
+  assert.equal(ends,1)
+  handlers.get('pointerup').fn({pointerId:1})
+  assert.equal(ends,1)
+})
+
 test('remaining mode, edge length and native actions are display-only',async()=>{
   const storage=new Map()
   const {settings,bridge,calls,native,trays}=mock(name=>{

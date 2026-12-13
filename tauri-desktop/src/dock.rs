@@ -87,24 +87,43 @@ fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) ->
     }
 }
 
-// Do not immediately reopen if the release point lies on the folded tab.
-#[derive(Default)]
-struct Hover {
-    armed: bool,
-    since: Option<Instant>,
-}
-impl Hover {
-    fn due(&mut self, folded: bool, over: bool, now: Instant) -> bool {
-        if !over {
-            self.armed = true;
-        }
-        if over != folded || (folded && !self.armed) {
-            self.since = None;
-            return false;
-        }
-        let delay = Duration::from_millis(if folded { 150 } else { 550 });
-        now.duration_since(*self.since.get_or_insert(now)) >= delay
+mod hover;
+use hover::Hover;
+
+// WebView2 can miss pointerup during an OS move. Check the UI thread's
+// native move/menu loop as well as the physical button mapped to primary.
+#[cfg(windows)]
+fn interacting() -> bool {
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+            WindowsAndMessaging::{
+                GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, GUI_INMENUMODE, GUI_INMOVESIZE,
+                GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, SM_SWAPBUTTON,
+            },
+        },
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let modes = GUI_INMOVESIZE | GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+    // SAFETY: tick runs on the window thread. info is a sized, writable buffer.
+    unsafe {
+        let primary = if GetSystemMetrics(SM_SWAPBUTTON) == 0 {
+            VK_LBUTTON
+        } else {
+            VK_RBUTTON
+        };
+        GetAsyncKeyState(i32::from(primary)) < 0
+            || (GetGUIThreadInfo(GetCurrentThreadId(), &mut info) != 0 && info.flags & modes != 0)
     }
+}
+
+#[cfg(not(windows))]
+fn interacting() -> bool {
+    false
 }
 
 #[derive(Default)]
@@ -206,10 +225,10 @@ impl Dock {
     fn fold(&mut self, w: &WebviewWindow, now: Instant) {
         self.folded = true;
         self.shrink_at = Some(now + Duration::from_millis(170));
-        self.hover = Hover::default();
-        self.hover.armed = self
-            .attached
-            .is_some_and(|g| pointer(w).is_ok_and(|p| !inside(g.tab, p)));
+        self.hover = Hover::folded(
+            self.attached
+                .is_some_and(|g| pointer(w).is_ok_and(|p| !inside(g.tab, p))),
+        );
         self.notify(w);
     }
     fn expand(&mut self, w: &WebviewWindow, hold_ms: u64) -> Result<()> {
@@ -261,35 +280,27 @@ impl Dock {
     }
 
     fn tick(&mut self, w: &WebviewWindow) -> Result<()> {
-        if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+        if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) || interacting() {
+            self.hover.pause();
             return Ok(());
         }
         let now = Instant::now();
         if let Some(before) = self.dragging {
-            // WebView2 loses pointerup when the OS takes over a native move.
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                    GetAsyncKeyState, VK_LBUTTON,
-                };
-                // SAFETY: only query the mouse button during an explicit window drag.
-                if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0 {
-                    return Ok(());
-                }
-            }
-            self.dragging = None;
             let r = bounds(w)?;
-            let p = pointer(w)?;
-            let (area, dpi) = screen(w, Some(p))?;
             if (before.x, before.y) != (r.x, r.y) {
+                let p = pointer(w)?;
+                let (area, dpi) = screen(w, Some(p))?;
                 if let Some(side) = snap(r, area, p, dpi) {
                     let g = geometry(r, area, side, self.length, dpi);
                     place(w, g.full, false)?;
+                    self.dragging = None;
                     self.attached = Some(g);
                     self.fold(w, now);
                     return Ok(());
                 }
+                self.attached = None;
             }
+            self.dragging = None;
             self.notify(w);
             return Ok(());
         }
@@ -305,12 +316,16 @@ impl Dock {
         }
         if !self.folded
             && (self.hold_until.is_some_and(|t| now < t)
-                || w.get_webview_window("settings").is_some())
+                || w.get_webview_window("settings").is_some_and(|settings| {
+                    settings.is_visible().unwrap_or(false)
+                        && !settings.is_minimized().unwrap_or(true)
+                }))
         {
-            self.hover.since = None;
+            self.hover.pause();
             return Ok(());
         }
-        let over = inside(if self.folded { g.tab } else { g.full }, pointer(w)?);
+        // Windows can adjust the actual window after DPI or display changes.
+        let over = inside(bounds(w)?, pointer(w)?);
         if self.hover.due(self.folded, over, now) {
             if self.folded {
                 self.expand(w, 0)?;
@@ -337,7 +352,8 @@ fn watch(w: WebviewWindow) {
                 return;
             };
             if d.tick(&window).is_err() {
-                let _ = d.detach(&window);
+                // A transient cursor/monitor failure must not cancel docking.
+                d.hover.pause();
             }
             d.watching = d.attached.is_some() || d.dragging.is_some();
             let _ = send.send(d.watching);
@@ -375,7 +391,9 @@ pub(crate) fn dock_widget(
         "configure" | "detach" => d.detach(&window)?,
         "expand" => d.expand(&window, 600)?,
         "drag" if enabled => {
-            d.detach(&window)?;
+            // A click or cancelled native move may never change the position.
+            // Keep the original attachment until the release is observed.
+            d.expand(&window, 0)?;
             let before = bounds(&window)?;
             window.start_dragging().map_err(|_| "无法拖动")?;
             d.dragging = Some(before);
@@ -452,21 +470,5 @@ mod tests {
         let g = geometry(FULL, AREA, "bottom", 96, 1.25);
         assert_eq!(g.tab.width, 120);
         assert_eq!(g.logical_length, 96.);
-    }
-    #[test]
-    fn release_on_tab_requires_leaving_before_hover_and_cancels_transient_exit() {
-        let mut hover = Hover::default();
-        let t = Instant::now();
-        let at = |n| t + Duration::from_millis(n);
-        assert!(!hover.due(true, true, t));
-        assert!(!hover.due(true, true, at(300)));
-        assert!(!hover.due(true, false, at(310)));
-        assert!(!hover.due(true, true, at(320)));
-        assert!(hover.due(true, true, at(470)));
-        let mut open = Hover::default();
-        assert!(!open.due(false, false, at(480)));
-        assert!(!open.due(false, true, at(600)));
-        assert!(!open.due(false, false, at(900)));
-        assert!(open.due(false, false, at(1450)));
     }
 }
