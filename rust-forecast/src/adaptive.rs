@@ -60,6 +60,7 @@ pub(super) fn guide<T: TimeZone>(
         // Keep Advanced's observed daily rhythm, including quiet hours.
         // Only splitting that rhythm by day type needs multiple dates.
         let sigma = f64::from(opts.sigma_minutes);
+        let typical = d.all.mean();
         let today = date(tz, now as f64).map(ord);
         let week = today.and_then(|day| d.calendar.fit(day, sigma));
         let group_trust = d.calendar.group_coverage()
@@ -73,6 +74,14 @@ pub(super) fn guide<T: TimeZone>(
         let groups =
             (group_trust > 0.).then(|| d.groups.each_ref().map(|g| weighted::smooth(g, sigma)));
         let base = weighted::smooth(&d.all, sigma);
+        let recent = today.zip(d.recent_days.as_ref()).map(|(day, days)| {
+            let evidence = d
+                .calendar
+                .recent(day, local_hour(tz, now as f64 / HOUR as f64));
+            let profile =
+                (d.all.observed > DAY && days.mean() > 0.).then(|| weighted::smooth(days, sigma));
+            (evidence, profile)
+        });
         let expected = move |day: i32, h: f64| {
             let mut v = base.at(h);
             if let Some(groups) = &groups {
@@ -83,18 +92,32 @@ pub(super) fn guide<T: TimeZone>(
         };
         // Only adjust the rest of today, never future dates or the history.
         let factor = today.map_or(1., |day| {
-            d.calendar
-                .today_factor(day, d.all.mean(), |h| expected(day, h))
+            d.calendar.today_factor(day, typical, |h| expected(day, h))
         });
         move |t: f64| {
             let h = local_hour(tz, t / HOUR as f64);
             let day = date(tz, t).map(ord);
             let mut v = expected(day.unwrap_or_default(), h);
+            let ahead = (t - now as f64) / HOUR as f64;
+            if let Some((evidence, profile)) = &recent {
+                let (coverage, quiet) = evidence.evidence(h);
+                // Short horizons favor the latest matching clock times.
+                // Even a fully learned week should not erase a new routine.
+                let near = 0.9 * (-ahead / 36.).exp2();
+                if let Some(profile) = profile {
+                    v += (profile.at(h) - v) * coverage * near;
+                }
+                // Without reliable contrary evidence, keep measured rest
+                // across the full projection instead of filling it with noise.
+                let contrast = ((v / typical - 0.05) / 0.15).clamp(0., 1.);
+                let protect = 1. - contrast * (1. - near);
+                v *= 1. - quiet * coverage * protect;
+            }
             if day == today {
                 v *= factor;
             }
             if let Some(recent) = d.recent_rate {
-                let mix = 0.55 * (-(t - now as f64) / HOUR as f64).exp();
+                let mix = 0.55 * (-ahead).exp() * (1. - ahead / 6.).max(0.);
                 v += (recent - v) * mix;
             }
             v.max(0.)
@@ -180,7 +203,13 @@ mod tests {
                     .1
             };
             let ratio = at(4) / at(12);
-            assert!((ratio - advanced.at(4.) / advanced.at(12.)).abs() < 1e-5);
+            // A fully observed rest may reach zero even where Gaussian tails
+            // leave a small positive rate in Advanced.
+            assert!(ratio <= advanced.at(4.) / advanced.at(12.) + 1e-5);
+            if !offline && hours >= 24 {
+                assert_eq!(at(4), 0.);
+                assert_eq!(points[152].1, 0.); // second forecast night, 04:00
+            }
             assert!(if offline { ratio > 0.99 } else { ratio < 0.05 });
             assert!((area(&points) - remaining).abs() < 1e-8);
         }
@@ -331,8 +360,65 @@ mod tests {
             assert!((area(&p) - 50.).abs() < 1e-8);
             p[12 * 4].1 / p[36 * 4].1
         };
-        assert!((ratio(last_two) - 1.).abs() < 0.01);
-        assert!(ratio(&rows) > 7.);
+        // The near-term template blends out between Thursday and Friday.
+        // Both runs see the same three recent days. Only the longer one can
+        // distinguish these weekdays beyond that horizon-dependent effect.
+        let short = ratio(last_two);
+        let long = ratio(&rows);
+        assert!((0.8..1.25).contains(&short), "short {short}");
+        assert!(long > short * 1.7, "short {short}, long {long}");
+        let week = weighted::collect(&Utc, &rows, win, now, opts, true)
+            .unwrap()
+            .calendar
+            .fit(ord(date(&Utc, now as f64).unwrap()), 90.)
+            .unwrap();
+        let thu = ord(date(&Utc, now as f64).unwrap());
+        assert!(week.blend(thu, 12., 0.4) > 7. * week.blend(thu + 1, 12., 0.4));
+    }
+
+    #[test]
+    fn recent_schedule_change_wins_nearby_but_weekly_habits_return_later() {
+        let now = 8 * WEEK;
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: now + WEEK,
+        };
+        let mut rows = vec![];
+        // Eight weeks of even activity. Over the last three days the user
+        // starts sleeping at night and working more intensively at midday.
+        for w in 0..8 {
+            let mut left = 100.;
+            for h in 0..=168 {
+                let t = w * WEEK + h * HOUR;
+                rows.push(Sample {
+                    window: Window {
+                        reset: (w + 1) * WEEK,
+                        ..win
+                    },
+                    t,
+                    remaining: left,
+                    interval: HOUR,
+                    plan: None,
+                    capped: false,
+                });
+                left -= if t < now - 3 * DAY {
+                    0.3
+                } else {
+                    match h % 24 {
+                        0..=7 => 0.,
+                        8..=15 => 0.6,
+                        _ => 0.3,
+                    }
+                };
+            }
+        }
+        let p = guide(&Utc, &rows, win, now, win.reset, 75., Default::default());
+        let at = |day: usize, hour: usize| p[(day * 24 + hour) * 4].1;
+        assert!(at(0, 4) < 0.1 * at(0, 12));
+        assert!(at(1, 4) < at(3, 4) && at(3, 4) < at(6, 4));
+        assert!(at(1, 12) > at(3, 12) && at(3, 12) > at(6, 12));
+        assert!((area(&p) - 75.).abs() < 1e-8);
     }
 
     #[test]

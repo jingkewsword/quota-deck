@@ -23,6 +23,22 @@ struct Estimate {
 
 pub(super) struct Week(Vec<Estimate>);
 
+#[derive(Default, Clone, Copy)]
+struct Evidence {
+    coverage: f64,
+    quiet: f64,
+}
+pub(super) struct Recent(Vec<Evidence>);
+impl Recent {
+    pub fn evidence(&self, hour: f64) -> (f64, f64) {
+        let x = hour.rem_euclid(24.) * 12. - 0.5;
+        let left = (x.floor() as i32).rem_euclid(COUNT as i32) as usize;
+        let (a, b) = (self.0[left], self.0[(left + 1) % COUNT]);
+        let lerp = |x0: f64, x1: f64| x0 + (x1 - x0) * (x - x.floor());
+        (lerp(a.coverage, b.coverage), lerp(a.quiet, b.quiet))
+    }
+}
+
 impl Week {
     pub fn blend(&self, day: i32, hour: f64, baseline: f64) -> f64 {
         let x = day.rem_euclid(7) as f64 * COUNT as f64 + hour.rem_euclid(24.) * 12. - 0.5;
@@ -42,6 +58,50 @@ impl Calendar {
         let hours = ms as f64 / HOUR as f64;
         v.hours += hours;
         v.used += rate * hours;
+    }
+
+    // The nearest three occurrences of each local time. An observed zero is
+    // meaningful only inside a continuous quiet run. Taper over its shoulders
+    // to avoid a hard step at either end. No samples means no override.
+    pub fn recent(&self, today: i32, local_now: f64) -> Recent {
+        let end = today as i64 * COUNT as i64 + (local_now.rem_euclid(24.) * 12.).floor() as i64;
+        let mut slots = vec![Evidence::default(); COUNT];
+        let bucket = |i: i64| {
+            self.0
+                .get(&(i.div_euclid(COUNT as i64) as i32))
+                .map(|row| row[i.rem_euclid(COUNT as i64) as usize])
+        };
+        let mut run = 0;
+        // A window with two quiet hours either side is enough to reach zero.
+        // Keep the clock-time evidence local even across midnight.
+        let mut quiet = vec![0usize; 3 * COUNT];
+        for (offset, length) in quiet.iter_mut().enumerate() {
+            let t = end - (3 * COUNT) as i64 + offset as i64;
+            if bucket(t).is_some_and(|b| b.hours >= 0.99 / 12. && b.used == 0.) {
+                run += 1;
+            } else {
+                run = 0;
+            }
+            *length = run;
+        }
+        run = 0;
+        for (i, length) in quiet.into_iter().enumerate().rev() {
+            let t = end - (3 * COUNT) as i64 + i as i64;
+            run = if length == 0 { 0 } else { run + 1 };
+            let slot = &mut slots[t.rem_euclid(COUNT as i64) as usize];
+            if let Some(b) = bucket(t) {
+                let coverage = (12. * b.hours).min(1.) * 0.25_f64.powi(2 - (i / COUNT) as i32);
+                slot.coverage += coverage;
+                slot.quiet += coverage * ((length.min(run) as f64 - 12.) / 12.).clamp(0., 1.);
+            }
+        }
+        for v in &mut slots {
+            if v.coverage > 0. {
+                v.quiet /= v.coverage;
+                v.coverage = v.coverage.min(1.);
+            }
+        }
+        Recent(slots)
     }
 
     pub fn group_coverage(&self) -> f64 {

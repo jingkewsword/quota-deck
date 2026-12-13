@@ -76,6 +76,7 @@ pub(super) struct Distribution {
     pub groups: [Slots; 2],
     pub recent_rate: Option<f64>,
     pub calendar: super::weekly::Calendar,
+    pub recent_days: Option<Box<Slots>>,
 }
 
 pub(super) fn collect<T: TimeZone>(
@@ -93,6 +94,7 @@ pub(super) fn collect<T: TimeZone>(
     let latest = matching().next_back()?.t;
     let anchor = if adaptive { now } else { latest };
     let cutoff = anchor - i64::from(opts.history_days.clamp(1, 28)) * DAY;
+    let mut recent_days = adaptive.then(|| Box::new(Slots::new()));
     let mut calendar = super::weekly::Calendar::default();
     let start = if adaptive {
         now - 8 * super::WEEK
@@ -153,6 +155,15 @@ pub(super) fn collect<T: TimeZone>(
                     end - t,
                     day,
                 );
+                // Separate clock-time template for the next day. The most
+                // recent occurrence weighs four times as much as yesterday's.
+                if let Some(days) = &mut recent_days {
+                    let ms = (end - t.max(now - 3 * DAY)).max(0);
+                    if ms > 0 {
+                        let w = ms as f64 * ((mid - now as f64) / (12 * HOUR) as f64).exp2();
+                        days.add(i, delta * w, w / HOUR as f64, ms, day);
+                    }
+                }
                 let ms = (end - t.max(now - HOUR)).max(0);
                 recent += delta * ms as f64;
                 elapsed += ms;
@@ -164,6 +175,7 @@ pub(super) fn collect<T: TimeZone>(
         all,
         groups,
         calendar,
+        recent_days,
         recent_rate: (elapsed >= HOUR / 2).then(|| recent * HOUR as f64 / elapsed as f64),
     })
 }
