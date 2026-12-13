@@ -1,4 +1,4 @@
-//! Local-time, recency-weighted guidance adapted from Hanekit's Quota Deck PR 14.
+//! Local-time, recency-weighted guidance adapted from Hanekit's Quota Deck PRs 14 and 18.
 //! Split elapsed time before converting each midpoint to the local clock.
 use super::{DAY, HOUR, Sample, Window, local_hour};
 use chrono::TimeZone;
@@ -90,9 +90,6 @@ pub(super) fn collect<T: TimeZone>(
             .filter(|r| r.window.id == win.id && r.window.period == win.period && r.t <= now)
     };
     let latest = matching().next_back()?.t;
-    if !adaptive && latest - matching().next()?.t < DAY {
-        return None;
-    }
     let cutoff = latest - i64::from(opts.history_days.clamp(1, 28)) * DAY;
     let half_life = opts.half_life_days.clamp(0.5, 14.) * DAY as f64;
     if !half_life.is_finite() {
@@ -162,9 +159,9 @@ pub(super) fn fit<T: TimeZone>(
     opts: WeightedOptions,
 ) -> Option<DailyProfile> {
     let data = collect(tz, rows, win, now, opts, false)?;
-    // v0.3.0 counts actual observation time, not the span across offline gaps.
-    (data.all.observed >= DAY && data.all.mean() > 0.)
-        .then(|| smooth(&data.all, opts.sigma_minutes.into()))
+    // A single measured decline already supports a profile. The duration
+    // still weights the fit, but is not an eligibility threshold (upstream #18).
+    (data.all.mean() > 0.).then(|| smooth(&data.all, opts.sigma_minutes.into()))
 }
 
 pub(super) fn smooth(data: &Slots, sigma: f64) -> DailyProfile {
@@ -199,6 +196,38 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn short_history_needs_a_measured_decline_but_no_minimum_day() {
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: WEEK,
+        };
+        let sample = |t, remaining| Sample {
+            t,
+            remaining,
+            window: win,
+            interval: SLOT,
+            plan: None,
+            capped: false,
+        };
+        let profile = |rows: &[Sample<'_>]| fit(&Utc, rows, win, DAY + HOUR, Default::default());
+        let first = sample(0, 99.);
+        let second = sample(SLOT, 98.);
+        assert!(profile(&[first]).is_none());
+        assert!(profile(&[first, sample(SLOT, 99.)]).is_none());
+        assert!(profile(&[first, sample(SLOT, 100.)]).is_none());
+        assert!(profile(&[first, sample(DAY, 80.)]).is_none());
+        let mut reset = second;
+        reset.window.reset += 2000;
+        assert!(profile(&[first, reset]).is_none());
+        let rows = [first, second, sample(DAY + HOUR, 40.)];
+        for n in [2, 3] {
+            let shape = profile(&rows[..n]).unwrap();
+            assert!(shape.0.iter().all(|v| (v - 12.).abs() < 1e-9));
+        }
+    }
+
+    #[test]
     fn weights_observed_time_and_wraps_at_local_midnight() {
         let win = Window {
             id: "secondary_window",
@@ -225,17 +254,11 @@ mod tests {
             half_life_days: 1.,
             ..Default::default()
         };
-        assert!(fit(&Utc, &rows, win, DAY + HOUR, opts).is_none());
         let continuous: Vec<_> = (0..=24)
             .map(|i| sample(i * HOUR, 100. - i as f64))
             .collect();
         assert!(fit(&Utc, &continuous, win, DAY, opts).is_some());
-        let profile = smooth(
-            &collect(&Utc, &rows, win, DAY + HOUR, opts, false)
-                .unwrap()
-                .all,
-            90.,
-        );
+        let profile = fit(&Utc, &rows, win, DAY + HOUR, opts).unwrap();
         assert!((profile.at(0.5) - 7. / 3.).abs() < 1e-6);
         assert!(profile.at(12.5) < 0.001);
         assert!((profile.at(23.99999) - profile.at(0.00001)).abs() < 0.001);
@@ -247,7 +270,8 @@ mod tests {
             57.,
         );
         assert!((area(&points) - 57.).abs() < 1e-8);
-        assert!(fit(&Utc, &rows, win, 13 * HOUR, opts).is_none());
+        let partial = fit(&Utc, &rows, win, 13 * HOUR, opts).unwrap();
+        assert!(partial.at(0.5) > partial.at(12.5));
         // Across an offline gap or a reset, no observed drop is available.
         let mut reset = sample(DAY + HOUR, 30.);
         reset.window.reset += 2000;
