@@ -57,35 +57,47 @@ pub(super) fn guide<T: TimeZone>(
     }
     let data = weighted::collect(tz, rows, win, now, opts, true);
     let learned = data.as_ref().filter(|d| d.all.mean() > 0.).map(|d| {
-        let days = d.all.dates.len() as f64;
-        let trust = (d.all.observed as f64 / (2 * DAY) as f64).min(1.) * (days / 3.).min(1.);
-        // Sparse coverage needs more smoothing. Ease in a separate weekend
-        // shape only when both groups have several observed dates.
-        let sigma = opts.sigma_minutes as f64 * (1.6 - 0.6 * trust);
-        let group_trust = d
-            .groups
-            .iter()
-            .map(|g| {
-                (g.dates.len().saturating_sub(1) as f64 / 2.).min(1.)
-                    * (g.observed as f64 / DAY as f64).min(1.)
-            })
-            .fold(1., f64::min);
+        // Keep Advanced's observed daily rhythm, including quiet hours.
+        // Only splitting that rhythm by day type needs multiple dates.
+        let sigma = f64::from(opts.sigma_minutes);
+        let today = date(tz, now as f64).map(ord);
+        let week = today.and_then(|day| d.calendar.fit(day, sigma));
+        let group_trust = d.calendar.group_coverage()
+            * d.groups
+                .iter()
+                .map(|g| {
+                    (g.dates.len().saturating_sub(1) as f64 / 2.).min(1.)
+                        * (g.observed as f64 / DAY as f64).min(1.)
+                })
+                .fold(1., f64::min);
         let groups =
             (group_trust > 0.).then(|| d.groups.each_ref().map(|g| weighted::smooth(g, sigma)));
         let base = weighted::smooth(&d.all, sigma);
-        move |t: f64| {
-            let h = local_hour(tz, t / HOUR as f64);
+        let expected = move |day: i32, h: f64| {
             let mut v = base.at(h);
-            if let (Some(groups), Some(day)) = (&groups, date(tz, t)) {
-                let by_day = groups[weekend(ord(day)) as usize].at(h);
+            if let Some(groups) = &groups {
+                let by_day = groups[weekend(day) as usize].at(h);
                 v += (by_day - v) * group_trust;
             }
-            let mut weight = 1. - trust + trust * v / d.all.mean();
+            week.as_ref().map_or(v, |p| p.blend(day, h, v))
+        };
+        // Only adjust the rest of today, never future dates or the history.
+        let factor = today.map_or(1., |day| {
+            d.calendar
+                .today_factor(day, d.all.mean(), |h| expected(day, h))
+        });
+        move |t: f64| {
+            let h = local_hour(tz, t / HOUR as f64);
+            let day = date(tz, t).map(ord);
+            let mut v = expected(day.unwrap_or_default(), h);
+            if day == today {
+                v *= factor;
+            }
             if let Some(recent) = d.recent_rate {
                 let mix = 0.55 * (-(t - now as f64) / HOUR as f64).exp();
-                weight += (recent / d.all.mean() - weight) * mix;
+                v += (recent - v) * mix;
             }
-            weight.max(0.01)
+            v.max(0.)
         }
     });
     let span = end - now;
@@ -104,7 +116,9 @@ pub(super) fn guide<T: TimeZone>(
         // for the last minute. Soften isolated historical spikes as time runs out.
         let x = (*t - now as f64) / span as f64;
         let sustained = 1. - 0.55 * (2. * x - 1.).powi(4);
-        let relative = *v / mean;
+        // The entire remaining window can fall inside a learned idle period.
+        // In that case keep a finite budget and still apply deadline pressure.
+        let relative = if mean > f64::EPSILON { *v / mean } else { 1. };
         let habit = relative / (1. + mix * (relative - 1.).max(0.));
         *v = (1. - mix) * habit + mix * sustained;
     }
@@ -124,6 +138,80 @@ mod tests {
     use crate::{Mode, calculate_in};
     use chrono::Utc;
     use serde_json::json;
+
+    #[test]
+    fn measured_nights_follow_advanced_even_on_day_one_but_gaps_are_not_rest() {
+        // Sunday through Wednesday: only one weekend date, so no day-type split yet.
+        let now = 6 * DAY + 14 * HOUR;
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: now + 2 * DAY,
+        };
+        let opts = WeightedOptions::default();
+        for (hours, offline) in [(12, false), (24, false), (72, false), (72, true)] {
+            let mut rows = Vec::new();
+            let mut remaining = 100.;
+            for i in 0..=hours * 12 {
+                let t = now - hours * HOUR + i * HOUR / 12;
+                let hour = (t % DAY) / HOUR;
+                if offline && hour < 8 {
+                    continue;
+                }
+                rows.push(Sample {
+                    t,
+                    window: win,
+                    remaining,
+                    interval: HOUR / 12,
+                    plan: None,
+                    capped: false,
+                });
+                if hour >= 8 {
+                    remaining -= 0.05;
+                }
+            }
+            let advanced = weighted::fit(&Utc, &rows, win, now, opts).unwrap();
+            let points = guide(&Utc, &rows, win, now, win.reset, remaining, opts);
+            let at = |h: i64| {
+                points
+                    .iter()
+                    .find(|p| p.0 == (7 * DAY + h * HOUR) as f64)
+                    .unwrap()
+                    .1
+            };
+            let ratio = at(4) / at(12);
+            assert!((ratio - advanced.at(4.) / advanced.at(12.)).abs() < 1e-5);
+            assert!(if offline { ratio > 0.99 } else { ratio < 0.05 });
+            assert!((area(&points) - remaining).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn wholly_idle_horizon_keeps_the_budget_finite() {
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: WEEK,
+        };
+        let rows: Vec<_> = (0_i64..=26)
+            .map(|h| Sample {
+                t: h * HOUR,
+                window: win,
+                remaining: 100. - (h - 8).clamp(0, 16) as f64,
+                interval: HOUR,
+                plan: None,
+                capped: false,
+            })
+            .collect();
+        let opts = WeightedOptions {
+            sigma_minutes: 5,
+            ..Default::default()
+        };
+        let points = guide(&Utc, &rows, win, 26 * HOUR, 30 * HOUR, 84., opts);
+        assert!((area(&points) - 84.).abs() < 1e-8);
+        assert!(points[points.len() / 2].1 > points[0].1);
+    }
+
     #[test]
     fn only_adaptive_uses_next_weekly_credit_without_moving_reset() {
         let now = 1_800_000_000_000i64;
@@ -199,6 +287,52 @@ mod tests {
         assert_eq!(late.last().unwrap().1, late[0].1);
         assert!(late[late.len() / 2].1 > 2400.);
         assert!((area(&late) - 40.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn weekly_fit_learns_different_weekdays_without_changing_advanced() {
+        // Unix day zero is Thursday. Repeated busy Thursdays, quiet Fridays,
+        // including a single holiday on the most recent Thursday.
+        let now = 8 * WEEK;
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: now + WEEK,
+        };
+        let mut rows = vec![];
+        for w in 0..8 {
+            let mut remaining = 100.;
+            for h in 0..=168 {
+                rows.push(Sample {
+                    window: Window {
+                        reset: (w + 1) * WEEK,
+                        ..win
+                    },
+                    t: w * WEEK + h * HOUR,
+                    remaining,
+                    interval: HOUR,
+                    plan: None,
+                    capped: false,
+                });
+                remaining -= match h / 24 {
+                    0 if w == 7 => 0.,
+                    0 => 0.9,
+                    1 => 0.1,
+                    _ => 0.4,
+                };
+            }
+        }
+        let opts = WeightedOptions::default();
+        let last_two = &rows[6 * 169..];
+        let adv = |r: &[Sample<'_>]| weighted::fit(&Utc, r, win, now, opts).unwrap();
+        assert_eq!(adv(&rows).at(12.), adv(last_two).at(12.));
+        let ratio = |r: &[Sample<'_>]| {
+            let p = guide(&Utc, r, win, now, win.reset, 50., opts);
+            assert!((area(&p) - 50.).abs() < 1e-8);
+            p[12 * 4].1 / p[36 * 4].1
+        };
+        assert!((ratio(last_two) - 1.).abs() < 0.01);
+        assert!(ratio(&rows) > 7.);
     }
 
     #[test]

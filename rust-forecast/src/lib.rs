@@ -2,6 +2,7 @@
 //! Ported from the four-mode Quota Deck prototype (see the repository license).
 mod adaptive;
 pub mod balance;
+mod weekly;
 mod weighted;
 use quota_model::observation::{LiveQuota, Observations};
 
@@ -29,6 +30,7 @@ const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
 const BIN: i64 = HOUR / 4;
+// Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
 type Point = (f64, f64); // epoch milliseconds, percentage points per hour
 
@@ -559,6 +561,7 @@ pub fn calculate_observed<T: TimeZone>(
                     .copied()
                     .filter(|s| {
                         s.t <= now
+                            && (mode == Mode::Adaptive || s.t >= now - 4 * WEEK)
                             && s.window.id == win.id
                             && s.window.period == win.period
                             && (provider.plan.is_none()

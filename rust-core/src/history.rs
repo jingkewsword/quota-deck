@@ -11,10 +11,10 @@ mod format {
 
     const MAX_TAIL_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_LINE_BYTES: usize = 1024 * 1024;
-    const HISTORY_MS: u64 = 28 * 24 * 3600 * 1000;
-    const WEEK_MS: u64 = HISTORY_MS / 4;
-    // Original sample budget: at most two windows per record.
-    const ROW_LIMIT: usize = 80_640 / 2;
+    const WEEK_MS: u64 = crate::WEEK;
+    const HISTORY_MS: u64 = 8 * WEEK_MS;
+    // One scoped row per minute for eight weeks, still bounded by MAX_TAIL_BYTES.
+    const ROW_LIMIT: usize = 56 * 24 * 60 + 1;
 
     pub fn scope(key: &[u8; 32], workspace: &str, member: &str) -> String {
         let message = json!(["quota-deck-history-v2", workspace, member]).to_string();
@@ -385,6 +385,21 @@ mod format {
         }
 
         #[test]
+        fn eight_week_history_does_not_expand_the_quota_period() {
+            let row = |age: u64, period: u64| {
+                let t = NOW - age;
+                json!({"timestampMs":t,"provider":"codex","historyScope":"a",
+                    "data":{"windows":[{"id":"primary_window","periodMs":period,
+                    "usedPercent":10,"resetAt":t+60_000}]}})
+            };
+            let oldest = row(8 * WEEK_MS, WEEK_MS);
+            assert!(chart_row(&oldest, "a", NOW).is_some());
+            assert!(chart_row(&oldest, "b", NOW).is_none());
+            assert!(chart_row(&row(8 * WEEK_MS + 1, WEEK_MS), "a", NOW).is_none());
+            assert!(chart_row(&row(WEEK_MS, WEEK_MS + 1), "a", NOW).is_none());
+        }
+
+        #[test]
         fn chart_rows_keep_only_sanitized_forecast_metadata() {
             let row = json!({"timestampMs":NOW,"provider":"codex","historyScope":"expected",
             "data":{"planType":"plus","accountId":"do-not-emit","credits":2.0,"creditExpiries":[NOW+1000,"private"],"windows":[
@@ -419,7 +434,7 @@ mod format {
                 json!({"timestampMs":NOW - 85_000,"provider":"codex","data":data(),"historyScope":"different"}),
                 json!({"timestampMs":NOW - 80_000,"provider":"codex","data":data()}),
                 json!({"timestampMs":NOW - 75_000,"provider":"glm","data":data(),"historyScope":"expected"}),
-                json!({"timestampMs":NOW - 31 * 24 * 3600 * 1000,"provider":"codex","data":data(),"historyScope":"expected"}),
+                json!({"timestampMs":NOW - HISTORY_MS - 1,"provider":"codex","data":data(),"historyScope":"expected"}),
             ].map(|v| v.to_string()).join("\n") + "\n{incomplete";
             file.write_all(prefix.as_bytes()).unwrap();
             assert!(append(&mut file, "expected", &data(), NOW, 60_000, || false).is_err());

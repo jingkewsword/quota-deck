@@ -5,7 +5,7 @@ use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
 const SLOT: i64 = 5 * 60_000;
-const COUNT: usize = (DAY / SLOT) as usize;
+pub(super) const COUNT: usize = (DAY / SLOT) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -75,6 +75,7 @@ pub(super) struct Distribution {
     pub all: Slots,
     pub groups: [Slots; 2],
     pub recent_rate: Option<f64>,
+    pub calendar: super::weekly::Calendar,
 }
 
 pub(super) fn collect<T: TimeZone>(
@@ -90,7 +91,14 @@ pub(super) fn collect<T: TimeZone>(
             .filter(|r| r.window.id == win.id && r.window.period == win.period && r.t <= now)
     };
     let latest = matching().next_back()?.t;
-    let cutoff = latest - i64::from(opts.history_days.clamp(1, 28)) * DAY;
+    let anchor = if adaptive { now } else { latest };
+    let cutoff = anchor - i64::from(opts.history_days.clamp(1, 28)) * DAY;
+    let mut calendar = super::weekly::Calendar::default();
+    let start = if adaptive {
+        now - 8 * super::WEEK
+    } else {
+        cutoff
+    };
     let half_life = opts.half_life_days.clamp(0.5, 14.) * DAY as f64;
     if !half_life.is_finite() {
         return None;
@@ -105,7 +113,7 @@ pub(super) fn collect<T: TimeZone>(
         let prior = prev;
         prev = current;
         let dt = current.t - prior.t;
-        if current.t <= cutoff
+        if current.t <= start
             || dt <= 0
             || dt as f64 > current.interval as f64 * gap
             || (adaptive && (prior.capped || current.capped || prior.remaining <= 0.))
@@ -114,19 +122,27 @@ pub(super) fn collect<T: TimeZone>(
         {
             continue;
         }
-        let mut t = prior.t.max(cutoff);
+        let mut t = prior.t.max(start);
         while t < current.t {
             let end = ((t.div_euclid(SLOT) + 1) * SLOT).min(current.t);
+            let end = if t < cutoff { end.min(cutoff) } else { end };
             let mid = t as f64 + (end - t) as f64 / 2.;
             let local = local_hour(tz, mid / HOUR as f64).rem_euclid(24.);
             let i = (local * 12.) as usize % COUNT;
-            let weighted = (end - t) as f64 * ((mid - latest as f64) / half_life).exp2();
             let delta = (prior.remaining - current.remaining) / dt as f64;
             let day = if adaptive {
                 super::ord(super::date(tz, mid)?)
             } else {
                 0
             };
+            if adaptive {
+                calendar.add(day, i, end - t, delta * HOUR as f64);
+                if t < cutoff {
+                    t = end;
+                    continue;
+                }
+            }
+            let weighted = (end - t) as f64 * ((mid - latest as f64) / half_life).exp2();
             let duration = weighted / HOUR as f64;
             all.add(i, delta * weighted, duration, end - t, day);
             if adaptive {
@@ -147,6 +163,7 @@ pub(super) fn collect<T: TimeZone>(
     Some(Distribution {
         all,
         groups,
+        calendar,
         recent_rate: (elapsed >= HOUR / 2).then(|| recent * HOUR as f64 / elapsed as f64),
     })
 }
