@@ -120,6 +120,15 @@ impl Lease {
             *frame = json!({"v":1,"minutes":minutes.clamp(1,60),
                 "glm":display(&providers["glm"],true,now),"extra":extra});
         }
+        if let Some(at) = ["codex", "glm"]
+            .iter()
+            .map(|id| &providers[*id])
+            .filter(|p| p["data"].is_object() && p["error"].is_null() && p["stale"] != true)
+            .filter_map(|p| p["dataAt"].as_u64())
+            .max()
+        {
+            self.remember_poll(at, minutes);
+        }
         #[cfg(windows)]
         if let Ok(mut task) = self.relay.task.lock() {
             if task.as_ref().is_none_or(|h| h.is_finished()) {
@@ -135,8 +144,12 @@ impl Lease {
             return;
         };
         if let Ok(mut frame) = self.relay.state.lock() {
+            let minutes = frame["minutes"].as_u64().unwrap_or(5);
             if let Some(extra) = frame["extra"].as_object_mut() {
                 if let Some(row) = display(provider, false, quota_deck_core::providers::clock()) {
+                    if let Some(at) = row["dataAt"].as_u64() {
+                        self.remember_poll(at, minutes);
+                    }
                     extra.insert(id.into(), json!({"revision":rev,"provider":row}));
                 } else {
                     extra.remove(id);
@@ -347,6 +360,7 @@ mod tests {
         collector.disconnect();
         fs::remove_file(root.join("quota-collector.lock")).unwrap();
         fs::remove_file(root.join("quota-follow-v1")).unwrap();
+        fs::remove_file(root.join("quota-last-poll-v1")).unwrap();
         fs::remove_dir(root).unwrap();
     }
 
