@@ -113,7 +113,12 @@ mod desktop {
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
     ) -> Result<Vec<Value>, &'static str> {
-        let sources = service.list(&electron_dir(&app)?)?;
+        let profile = electron_dir(&app)?;
+        let sources = match profile.join("extra-providers.json").try_exists() {
+            Ok(false) => Vec::new(), // No declarations on first launch.
+            Ok(true) => service.list(&profile)?,
+            Err(_) => return Err("无法检查自定义供应商配置"),
+        };
         let state = app.state::<AppState>();
         let following = state.following.load(Ordering::Acquire);
         if let Some(lease) = state.collector.active() {
@@ -204,6 +209,9 @@ mod desktop {
         revision: String,
     ) -> Result<Value, &'static str> {
         let state = app.state::<AppState>();
+        if state.following.load(Ordering::Acquire) {
+            return Err("只读跟随中，未查询自定义供应商");
+        }
         let lease = state
             .collector
             .active()
@@ -283,6 +291,7 @@ mod desktop {
         state: tauri::State<'_, AppState>,
         interval_minutes: u64,
         extra_display: Option<Value>,
+        automatic: Option<bool>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
             return Err("已有额度查询在运行");
@@ -290,7 +299,13 @@ mod desktop {
         let _guard = Busy(&state.busy);
         *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
         let profile = electron_dir(&app)?;
-        let lease = state.collector.acquire(&profile)?;
+        use quota_app::collector::Turn;
+        let (lease, wait_until) =
+            match state.collector.turn(&profile, automatic.unwrap_or(false))? {
+                Turn::Collect(lease) => (Some(lease), None),
+                Turn::Follow => (None, None),
+                Turn::WaitUntil(at) => (None, Some(at)),
+            };
         if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
@@ -300,7 +315,8 @@ mod desktop {
             lease.publish_builtin(&profile, &data.display["providers"], interval_minutes);
             data
         } else {
-            let (mut data, rows) = quota_app::refresh::observe(&profile).await;
+            let (mut data, rows) =
+                quota_app::refresh::observe(&state.collector, &profile, wait_until).await;
             let minutes = data.display["sampleMinutes"].as_u64().unwrap_or(5);
             let overrides = extra_display.unwrap_or_default();
             let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;

@@ -423,3 +423,29 @@ test('followers only replot local readings and take over on the next poll',async
   assert.ok(calls.some(([name])=>name==='list_electron_sources'))
   assert.equal(timers.get(poll),300000)
 })
+
+test('scheduled takeover inherits a deadline while an explicit refresh bypasses waiting',async()=>{
+  const deadline = Date.now()+120000
+  let seen=0
+  const {bridge,live,calls,timers}=mock((name,args)=>{
+    if (name==='refresh') {
+      seen++
+      if(seen===1)return {observer:true,providers:{}}
+      if (args.automatic) return {observer:true,takeoverAt:deadline,providers:{glm:{data:{},dataAt:111}}}
+      return {providers:{codex:{data:{},dataAt:222}}}
+    }
+    if (name==='list_electron_sources') return []
+  })
+  await live.events.click()
+  const [poll]=[...timers.entries()].find(([,ms])=>ms===30000)
+  await poll()
+  assert.equal((await bridge.state()).nextRefreshAt,deadline)
+  assert.equal((await bridge.state()).fetchedAt,111)
+  assert.ok(!calls.some(([name])=>name==='list_electron_sources'))
+  await bridge.refresh()
+  const current=await bridge.state()
+  assert.equal(current.observer,false)
+  assert.equal(current.takeoverAt,null)
+  assert.equal(current.fetchedAt,222)
+  assert.deepEqual(calls.filter(([name])=>name==='refresh').map(([,args])=>args.automatic),[false,true,false])
+})

@@ -88,7 +88,7 @@ pnpm desktop:demo
 
 ## Windows Tauri 预览
 
-[Tauri 客户端](tauri-desktop/README.md)沿用现有 HTML 和 CSS，通过 WebView2 显示。采集、历史、蓝线、余额外推和消耗预测由 Rust 提供。默认离线等待连接，连接真实账号前请从托盘退出其他采集端。预览不改变正式版下载。
+[Tauri 客户端](tauri-desktop/README.md)沿用现有 HTML 和 CSS，通过 WebView2 显示。采集、历史、蓝线、余额外推和消耗预测由 Rust 提供。默认离线等待连接，只有支持采集互斥协议的客户端能同时运行，试用前请先退出未适配的旧版。预览不改变正式版下载。
 
 ## Star History
 

@@ -111,6 +111,7 @@
     if (state.demo) return
     state.disconnected = !state.disconnected
     state.observer = false
+    state.takeoverAt = null
     liveEpoch += 1
     extraResults.clear()
     extraPlots.clear()
@@ -224,21 +225,25 @@
   function doWindow(fn, respectLock=true) {
     if ((!respectLock || !state.locked) && appWindow) void fn(appWindow).catch(()=>{})
   }
+  const poll = () => refresh(true)
   function schedule() {
     clearTimeout(timer)
     state.nextRefreshAt = null
     if (!state.disconnected && !state.refreshing) {
-      const ms = state.observer ? 30_000 : state.intervalMinutes * 60_000
-      state.nextRefreshAt = Date.now()+ms
-      timer = setTimeout(refresh,ms)
+      const now = Date.now()
+      const ms = state.takeoverAt ? Math.min(3600000, Math.max(0,state.takeoverAt-now))
+        : state.observer ? 30_000 : state.intervalMinutes * 60_000
+      state.nextRefreshAt = now+ms
+      timer = setTimeout(poll,ms)
     }
   }
-  async function refresh() {
+  async function refresh(automatic=false) {
     if (state.refreshing) return
     clearTimeout(timer)
     ++chartVersion
     hasSnapshot = false
     state.refreshing = true
+    state.takeoverAt = null
     state.nextRefreshAt = null
     emit()
     try {
@@ -246,7 +251,8 @@
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
         state.charts = []
       } else {
-        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,extraDisplay:Object.fromEntries(extraDisplay)})
+        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,extraDisplay:Object.fromEntries(extraDisplay),automatic:automatic===true})
+        if (r.observer && Number.isSafeInteger(r.takeoverAt)) state.takeoverAt=r.takeoverAt
         const wasFollowing = state.observer
         state.observer = r.observer === true
         if (state.observer || wasFollowing) {
@@ -276,9 +282,8 @@
         if (state.observer) await replotSuppliers()
         else await refreshExtras()
       }
-      state.fetchedAt = state.observer
-        ? Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
-        : Object.values(state.providers).some(p=>p.data) ? Date.now() : null
+      // Replotting or displaying stale data does not advance its acquisition time.
+      state.fetchedAt = Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
     } catch {
       if (state.observer) { extraResults.clear(); extraPlots.clear(); state.extraProviders=[] }
       // Don't retain a previous account after an unsuccessful refresh.
