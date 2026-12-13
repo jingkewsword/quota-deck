@@ -197,7 +197,7 @@ test('native chart changes stay offline and stale replies cannot replace a newer
   await live.events.click()
   const model=await settings.read()
   const chart=model.items.find(x=>x.id==='rateChart')
-  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['off','daily','advanced','adaptive'])
+  assert.deepEqual(chart.children.find(x=>x.id==='rateMode').children.map(x=>x.id),['off','flat','advanced','daily','adaptive'])
   settings.select('rateMode:adaptive')
   settings.adjust('deadlineMinutes',90)
   assert.equal(calls.at(-1)[1].weighted.deadlineMinutes,90)
@@ -512,4 +512,33 @@ test('the mini tab prefers Codex weekly data and preserves time and warning leve
   assert.equal(edgeTab.dataset.level,'red')
   assert.deepEqual(marks.map(m=>m.style.left),ticks)
   assert.equal(quota.usedPercent,92)
+})
+
+test('Electron flat guidance imports exactly and never selects the daily peak model',async()=>{
+  let imported={showRecommended:true,predictRate:false}
+  const {bridge,live,calls,settings,storage}=mock((name,args)=>{
+    if(name==='read_electron_display')return {preferences:imported}
+    if(name==='list_electron_sources')return []
+    if(name==='refresh')return {providers:{}}
+    if(name==='codex_charts')return [{mode:args.mode,recommended:[2,1000],guide:[]}]
+    assert.fail(name)
+  })
+  const current=()=>JSON.parse(storage.get('quota-deck-rust-display-v1')).rateForecastMode
+  bridge.preferences({rateChart:'high'})
+  await live.events.click()
+  assert.equal(current(),'flat')
+  settings.select('rateMode:daily')
+  assert.equal(current(),'daily')
+  for(const [showRecommended,predictRate,expected] of [[true,false,'flat'],[true,true,'advanced'],[false,true,'off']]){
+    imported={showRecommended,predictRate}
+    settings.select('inherit')
+    await tick()
+    assert.equal(current(),expected)
+    const p=(await bridge.state()).preferences
+    assert.equal(p.showRecommended,showRecommended)
+    assert.equal(p.predictRate,expected==='advanced')
+    const last=calls.filter(([name])=>name==='codex_charts').at(-1)
+    assert.equal(last[1].mode,expected==='advanced'?'advanced':'off')
+  }
+  assert.equal(calls.filter(([name])=>name==='refresh').length,1)
 })

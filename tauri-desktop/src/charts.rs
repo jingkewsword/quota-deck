@@ -78,7 +78,7 @@ pub fn codex(
     weighted: quota_deck_forecast::WeightedOptions,
     smooth_minutes: u16,
 ) -> Vec<Value> {
-    series(snapshot.analyze(
+    let mut analysis = snapshot.analyze(
         now,
         Options {
             mode,
@@ -87,7 +87,22 @@ pub fn codex(
             smooth_minutes,
             interval_minutes: interval,
         },
-    ))
+    );
+    // Electron's flat recommendation is independent of the fitted modes.
+    // The UI chooses whether to paint it. Use the natural reset even in coupon view.
+    if mode == Mode::Off && !previous {
+        for item in &mut analysis {
+            let facts = &item.facts;
+            item.recommended = facts
+                .history
+                .runs
+                .last()
+                .and_then(|run| run.last())
+                .filter(|p| p.time <= now)
+                .and_then(|p| quota_deck_forecast::recommended(p.remaining, facts.span, now));
+        }
+    }
+    series(analysis)
 }
 
 #[cfg(test)]
@@ -135,6 +150,10 @@ mod tests {
         );
         let off = codex(&dataset, Mode::Off, false, now, 5, Default::default(), 20);
         assert_eq!(off[0]["guide"], json!([]));
+        assert_eq!(off[0]["recommended"], json!([78. / 24., now]));
+        assert!(chart["recommended"].is_null());
+        let previous = codex(&dataset, Mode::Off, true, now, 5, Default::default(), 20);
+        assert!(previous[0]["recommended"].is_null());
         assert_eq!(off[0]["rate"], chart["rate"]);
         assert_eq!(off[0]["forecastRate"], chart["forecastRate"]);
         let prior = codex(
