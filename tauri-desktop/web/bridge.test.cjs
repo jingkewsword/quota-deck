@@ -449,3 +449,67 @@ test('scheduled takeover inherits a deadline while an explicit refresh bypasses 
   assert.equal(current.fetchedAt,222)
   assert.deepEqual(calls.filter(([name])=>name==='refresh').map(([,args])=>args.automatic),[false,true,false])
 })
+
+test('remaining mode, edge length and native actions are display-only',async()=>{
+  const storage=new Map()
+  const {settings,bridge,calls,native,trays}=mock(name=>{
+    if(name==='dock_widget')return
+    assert.fail(name)
+  },storage)
+  const model=await settings.read()
+  assert.equal(model.appearance.edgeLength,96)
+  assert.equal(model.ranges.edgeLength.sliderMax,400)
+  settings.select('barMode:remaining')
+  settings.select('edgeAutoHide')
+  settings.adjust('edgeLength',1080)
+  settings.adjust('edgeLength',42)
+  await tick()
+  const persisted=await mock(()=>{},storage).bridge.state()
+  assert.equal(persisted.preferences.showRemaining,true)
+  assert.equal(persisted.edgeAutoHide,true)
+  assert.equal(persisted.edgeLength,1080)
+  assert.ok(!JSON.stringify(trays.at(-1)).includes('贴边条长度'))
+  let view
+  await bridge.onDock(next=>{view=next})
+  native.get('quota-dock')({payload:{edge:'right',folded:true,length:900}})
+  assert.equal(view.folded,true)
+  bridge.moveStart()
+  bridge.gestureStep()
+  bridge.gestureStep()
+  assert.equal(calls.filter(([name,args])=>name==='dock_widget'&&args.action==='drag').length,1)
+  bridge.expandDock()
+  settings.select('edgeAutoHide')
+  assert.equal(calls.at(-1)[1].enabled,false)
+  assert.ok(calls.every(([name])=>name==='dock_widget'))
+  assert.equal((await bridge.state()).disconnected,true)
+})
+
+test('the mini tab prefers Codex weekly data and preserves time and warning level in remaining mode',()=>{
+  const format=require('../../desktop/quota-format.js')
+  const now=Date.UTC(2026,11,13,12)
+  const week=7*format.DAY_MS
+  const quota={usedPercent:92,periodMs:week,resetAt:now+week/2}
+  const state={providers:{glm:{data:{tokenWindow:{usedPercent:5}}},
+    codex:{data:{windows:[{usedPercent:40},quota]}}}}
+  const prefs={order:['glm','codex'],visible:['glm','codex'],showRemaining:false}
+  const marks=[],value={},label={}
+  const meter={replaceChildren(){marks.length=0},append(n){marks.push(n)}}
+  const edgeTab={dataset:{},style:{setProperty(){}},setAttribute(){},
+    querySelector:s=>({'.edge-label':label,'.edge-meter':meter,'.edge-value':value})[s]}
+  const source=read('dist/renderer.js')
+  const fn=name=>source.match(new RegExp('function '+name+'\\([^]*?\\n}'))[0]
+  const context={edgeTab,state,prefs:()=>prefs,format,el:(_,cls)=>({cls,style:{}})}
+  const update=vm.runInNewContext(fn('displayPercent')+'\n'+fn('updateEdgeTab')+'\nupdateEdgeTab',context)
+  update(now)
+  assert.equal(value.textContent,'92%')
+  const ticks=marks.map(m=>m.style.left)
+  assert.ok(ticks.length>=7)
+  assert.equal(ticks.at(-1),'50%')
+  prefs.showRemaining=true
+  update(now)
+  assert.equal(value.textContent,'8%')
+  assert.equal(label.textContent,'周余量')
+  assert.equal(edgeTab.dataset.level,'red')
+  assert.deepEqual(marks.map(m=>m.style.left),ticks)
+  assert.equal(quota.usedPercent,92)
+})

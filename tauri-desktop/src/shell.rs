@@ -35,7 +35,15 @@ pub(crate) fn save(window: &WebviewWindow) -> io::Result<()> {
         width: size.width,
         height: size.height,
     };
-    let bytes = bounds.encode();
+    // Never persist the dimensions of the miniature tab as the full widget.
+    let bytes = if let Some((full, side)) = crate::dock::saved_bounds(window) {
+        serde_json::json!({"version":1,"x":full.x,"y":full.y,"width":full.width,
+            "height":full.height,"dockEdge":side})
+        .to_string()
+        .into_bytes()
+    } else {
+        bounds.encode()
+    };
     if Rect::decode(&bytes).is_none() {
         return Ok(());
     }
@@ -78,6 +86,7 @@ pub(crate) fn restore(window: &WebviewWindow) {
     let Some(saved) = Rect::decode(&bytes) else {
         return;
     };
+    crate::dock::restore(window, &bytes);
     let primary = window.primary_monitor().ok().flatten();
     let mut monitors = window.available_monitors().unwrap_or_default();
     monitors.sort_by_key(|m| {
@@ -206,6 +215,7 @@ fn maintain(window: &WebviewWindow) {
 #[cfg(windows)]
 pub(crate) fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        crate::dock::expand(&window);
         let _ = window.show();
         let _ = window.unminimize();
         maintain(&window);

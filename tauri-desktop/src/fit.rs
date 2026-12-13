@@ -21,6 +21,7 @@ pub(crate) async fn fit_widget_height(
     viewport_height: u32,
 ) -> tauri::Result<()> {
     if window.label() != "main"
+        || crate::dock::busy(&window)
         || window.is_minimized()?
         || window.is_maximized()?
         || window.is_fullscreen()?

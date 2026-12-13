@@ -1,0 +1,472 @@
+//! Native edge docking for the transparent main window. Geometry uses physical
+//! pixels; the persisted length and the snap threshold are logical pixels.
+use crate::window_layout::Rect;
+use serde_json::json;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+
+type Point = (i32, i32);
+type Result<T> = std::result::Result<T, &'static str>;
+const SIDES: [&str; 4] = ["left", "right", "top", "bottom"];
+
+fn inside(r: Rect, (x, y): Point) -> bool {
+    x >= r.x && y >= r.y && x.abs_diff(r.x) < r.width && y.abs_diff(r.y) < r.height
+}
+
+fn snap(r: Rect, work: Rect, (x, y): Point, scale: f64) -> Option<&'static str> {
+    let right = work.x + work.width as i32;
+    let bottom = work.y + work.height as i32;
+    let margin = (12. * scale).round() as i32;
+    [
+        ("left", r.x - work.x, x.abs_diff(work.x)),
+        ("right", right - r.x - r.width as i32, x.abs_diff(right)),
+        ("top", r.y - work.y, y.abs_diff(work.y)),
+        ("bottom", bottom - r.y - r.height as i32, y.abs_diff(bottom)),
+    ]
+    .into_iter()
+    .filter(|(_, gap, _)| *gap <= margin)
+    .min_by_key(|(_, _, distance)| *distance)
+    .map(|(side, _, _)| side)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Geometry {
+    side: &'static str,
+    full: Rect,
+    tab: Rect,
+    logical_length: f64,
+}
+
+fn geometry(r: Rect, work: Rect, side: &'static str, length: u64, scale: f64) -> Geometry {
+    let px = |n: f64| (n * scale).round() as u32;
+    let vertical = matches!(side, "left" | "right");
+    let mut full = r.restore(&[(work, (px(290.), px(140.)))]).unwrap_or(r);
+    let width = px(if vertical { 44. } else { length as f64 }).min(work.width);
+    let height = px(if vertical { length as f64 } else { 40. }).min(work.height);
+    let center = |pos: i32, size: u32, extent: u32, min: i32, range: u32| {
+        (pos + (size as i32 - extent as i32) / 2).clamp(min, min + (range - extent) as i32)
+    };
+    let (x, y) = if vertical {
+        let edge = |w| {
+            if side == "left" {
+                work.x
+            } else {
+                work.x + (work.width - w) as i32
+            }
+        };
+        full.x = edge(full.width);
+        (
+            edge(width),
+            center(full.y, full.height, height, work.y, work.height),
+        )
+    } else {
+        let edge = |h| {
+            if side == "top" {
+                work.y
+            } else {
+                work.y + (work.height - h) as i32
+            }
+        };
+        full.y = edge(full.height);
+        (
+            center(full.x, full.width, width, work.x, work.width),
+            edge(height),
+        )
+    };
+    Geometry {
+        side,
+        full,
+        tab: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        logical_length: f64::from(if vertical { height } else { width }) / scale,
+    }
+}
+
+// Do not immediately reopen if the release point lies on the folded tab.
+#[derive(Default)]
+struct Hover {
+    armed: bool,
+    since: Option<Instant>,
+}
+impl Hover {
+    fn due(&mut self, folded: bool, over: bool, now: Instant) -> bool {
+        if !over {
+            self.armed = true;
+        }
+        if over != folded || (folded && !self.armed) {
+            self.since = None;
+            return false;
+        }
+        let delay = Duration::from_millis(if folded { 150 } else { 550 });
+        now.duration_since(*self.since.get_or_insert(now)) >= delay
+    }
+}
+
+#[derive(Default)]
+struct Dock {
+    saved: Option<&'static str>,
+    dragging: Option<Rect>,
+    attached: Option<Geometry>,
+    length: u64,
+    folded: bool,
+    hover: Hover,
+    hold_until: Option<Instant>,
+    shrink_at: Option<Instant>,
+    watching: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct DockState(Mutex<Dock>);
+
+pub(crate) fn restore(w: &WebviewWindow, bytes: &[u8]) {
+    if w.label() != "main" {
+        return;
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        let side = SIDES.into_iter().find(|s| value["dockEdge"] == *s);
+        w.state::<DockState>().0.lock().unwrap().saved = side;
+    }
+}
+
+pub(crate) fn saved_bounds(w: &WebviewWindow) -> Option<(Rect, &'static str)> {
+    if w.label() != "main" {
+        return None;
+    }
+    let g = w.state::<DockState>().0.lock().ok()?.attached?;
+    Some((g.full, g.side))
+}
+
+pub(crate) fn busy(w: &WebviewWindow) -> bool {
+    let state = w.state::<DockState>();
+    let d = state.0.lock().unwrap();
+    d.dragging.is_some() || d.attached.is_some()
+}
+
+fn bounds(w: &WebviewWindow) -> Result<Rect> {
+    let p = w.outer_position().map_err(|_| "无法读取位置")?;
+    let s = w.inner_size().map_err(|_| "无法读取尺寸")?;
+    Ok(Rect {
+        x: p.x,
+        y: p.y,
+        width: s.width,
+        height: s.height,
+    })
+}
+
+fn place(w: &WebviewWindow, r: Rect, small: bool) -> Result<()> {
+    let minimum = if small { (1., 1.) } else { (290., 140.) };
+    w.set_min_size(Some(LogicalSize::new(minimum.0, minimum.1)))
+        .and_then(|_| w.set_size(PhysicalSize::new(r.width, r.height)))
+        .and_then(|_| w.set_position(PhysicalPosition::new(r.x, r.y)))
+        .map_err(|_| "无法设置窗口位置")
+}
+
+fn pointer(w: &WebviewWindow) -> Result<Point> {
+    let p = w.cursor_position().map_err(|_| "无法读取指针位置")?;
+    Ok((p.x.round() as i32, p.y.round() as i32))
+}
+
+fn screen(w: &WebviewWindow, point: Option<Point>) -> Result<(Rect, f64)> {
+    let monitor = match point {
+        Some((x, y)) => w.monitor_from_point(x.into(), y.into()),
+        None => w.current_monitor(),
+    }
+    .ok()
+    .flatten()
+    .ok_or("未找到显示器")?;
+    let area = monitor.work_area();
+    Ok((
+        Rect {
+            x: area.position.x,
+            y: area.position.y,
+            width: area.size.width,
+            height: area.size.height,
+        },
+        monitor.scale_factor(),
+    ))
+}
+
+impl Dock {
+    fn notify(&self, w: &WebviewWindow) {
+        let _ = w.emit(
+            "quota-dock",
+            json!({
+                "edge":self.attached.map(|g|g.side),
+                "folded":self.folded,
+                "length":self.attached.map_or(self.length as f64,|g|g.logical_length)
+            }),
+        );
+    }
+
+    fn fold(&mut self, w: &WebviewWindow, now: Instant) {
+        self.folded = true;
+        self.shrink_at = Some(now + Duration::from_millis(170));
+        self.hover = Hover::default();
+        self.hover.armed = self
+            .attached
+            .is_some_and(|g| pointer(w).is_ok_and(|p| !inside(g.tab, p)));
+        self.notify(w);
+    }
+    fn expand(&mut self, w: &WebviewWindow, hold_ms: u64) -> Result<()> {
+        let Some(g) = self.attached else {
+            return Ok(());
+        };
+        if self.folded {
+            place(w, g.full, false)?;
+        }
+        self.folded = false;
+        self.shrink_at = None;
+        self.hover = Hover::default();
+        self.hold_until = Some(Instant::now() + Duration::from_millis(hold_ms));
+        self.notify(w);
+        Ok(())
+    }
+    fn detach(&mut self, w: &WebviewWindow) -> Result<()> {
+        self.saved = None;
+        self.dragging = None;
+        if self.attached.is_some() {
+            self.expand(w, 0)?;
+            self.attached = None;
+            self.notify(w);
+        }
+        Ok(())
+    }
+    fn configure(&mut self, w: &WebviewWindow) -> Result<()> {
+        let Some(side) = self.attached.map(|g| g.side).or(self.saved.take()) else {
+            return Ok(());
+        };
+        let (area, dpi) = screen(w, None)?;
+        let full = match self.attached {
+            Some(g) => g.full,
+            None => bounds(w)?,
+        };
+        let g = geometry(full, area, side, self.length, dpi);
+        if self.attached.is_none() {
+            place(w, g.full, false)?;
+            self.attached = Some(g);
+            self.fold(w, Instant::now());
+        } else {
+            if self.folded {
+                place(w, g.tab, true)?;
+            }
+            self.attached = Some(g);
+            self.notify(w);
+        }
+        Ok(())
+    }
+
+    fn tick(&mut self, w: &WebviewWindow) -> Result<()> {
+        if !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(true) {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if let Some(before) = self.dragging {
+            // WebView2 loses pointerup when the OS takes over a native move.
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, VK_LBUTTON,
+                };
+                // SAFETY: only query the mouse button during an explicit window drag.
+                if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0 {
+                    return Ok(());
+                }
+            }
+            self.dragging = None;
+            let r = bounds(w)?;
+            let p = pointer(w)?;
+            let (area, dpi) = screen(w, Some(p))?;
+            if (before.x, before.y) != (r.x, r.y) {
+                if let Some(side) = snap(r, area, p, dpi) {
+                    let g = geometry(r, area, side, self.length, dpi);
+                    place(w, g.full, false)?;
+                    self.attached = Some(g);
+                    self.fold(w, now);
+                    return Ok(());
+                }
+            }
+            self.notify(w);
+            return Ok(());
+        }
+        let Some(g) = self.attached else {
+            return Ok(());
+        };
+        if let Some(at) = self.shrink_at {
+            if now >= at {
+                place(w, g.tab, true)?;
+                self.shrink_at = None;
+            }
+            return Ok(());
+        }
+        if !self.folded
+            && (self.hold_until.is_some_and(|t| now < t)
+                || w.get_webview_window("settings").is_some())
+        {
+            self.hover.since = None;
+            return Ok(());
+        }
+        let over = inside(if self.folded { g.tab } else { g.full }, pointer(w)?);
+        if self.hover.due(self.folded, over, now) {
+            if self.folded {
+                self.expand(w, 0)?;
+            } else {
+                self.fold(w, now);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Poll only during an explicit move or while docked. At most one pending UI task.
+fn watch(w: WebviewWindow) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(80));
+        let (send, recv) = std::sync::mpsc::channel();
+        let window = w.clone();
+        if w.run_on_main_thread(move || {
+            let state = window.state::<DockState>();
+            // A settings command may be moving the window from another thread.
+            // Never block the native event loop waiting for that operation.
+            let Ok(mut d) = state.0.try_lock() else {
+                let _ = send.send(true);
+                return;
+            };
+            if d.tick(&window).is_err() {
+                let _ = d.detach(&window);
+            }
+            d.watching = d.attached.is_some() || d.dragging.is_some();
+            let _ = send.send(d.watching);
+        })
+        .is_err()
+            || recv.recv() != Ok(true)
+        {
+            break;
+        }
+    });
+}
+
+pub(crate) fn expand(w: &WebviewWindow) {
+    let _ = w.state::<DockState>().0.lock().unwrap().expand(w, 1500);
+}
+pub(crate) fn detach(w: &WebviewWindow) -> Result<()> {
+    w.state::<DockState>().0.lock().unwrap().detach(w)
+}
+
+#[tauri::command]
+pub(crate) fn dock_widget(
+    window: WebviewWindow,
+    action: String,
+    enabled: bool,
+    length: u64,
+) -> Result<()> {
+    if window.label() != "main" || !(80..=9_007_199_254_740_991).contains(&length) {
+        return Err("贴边参数无效");
+    }
+    let state = window.state::<DockState>();
+    let mut d = state.0.lock().unwrap();
+    d.length = length;
+    match action.as_str() {
+        "configure" if enabled => d.configure(&window)?,
+        "configure" | "detach" => d.detach(&window)?,
+        "expand" => d.expand(&window, 600)?,
+        "drag" if enabled => {
+            d.detach(&window)?;
+            let before = bounds(&window)?;
+            window.start_dragging().map_err(|_| "无法拖动")?;
+            d.dragging = Some(before);
+        }
+        _ => return Err("无效的窗口操作"),
+    }
+    if !d.watching && (d.attached.is_some() || d.dragging.is_some()) {
+        d.watching = true;
+        watch(window.clone());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const AREA: Rect = Rect {
+        x: -1600,
+        y: -120,
+        width: 1600,
+        height: 1020,
+    };
+    const FULL: Rect = Rect {
+        x: -800,
+        y: 300,
+        width: 500,
+        height: 520,
+    };
+    #[test]
+    fn snap_on_release_uses_dip_and_nearest_edge_at_corners() {
+        let corner = Rect {
+            x: -1583,
+            y: -110,
+            ..FULL
+        };
+        assert_eq!(snap(corner, AREA, (-1599, -80), 1.5), Some("left"));
+        assert_eq!(snap(corner, AREA, (-1599, -80), 1.), Some("top"));
+        assert_eq!(snap(FULL, AREA, (-700, 440), 1.5), None);
+    }
+    #[test]
+    fn tab_is_clamped_but_preferred_length_and_expanded_dimensions_survive() {
+        for side in SIDES {
+            let g = geometry(FULL, AREA, side, 1200, 1.5);
+            assert_eq!((g.full.width, g.full.height), (500, 520));
+            let t = g.tab;
+            assert!(inside(AREA, (t.x, t.y)));
+            assert!(inside(
+                AREA,
+                (t.x + t.width as i32 - 1, t.y + t.height as i32 - 1)
+            ));
+            match side {
+                "right" => assert_eq!(
+                    t,
+                    Rect {
+                        x: -66,
+                        y: -120,
+                        width: 66,
+                        height: 1020
+                    }
+                ),
+                "left" => assert_eq!(t.x, -1600),
+                "top" => assert_eq!(t.y, -120),
+                _ => assert_eq!(
+                    t,
+                    Rect {
+                        x: -1600,
+                        y: 840,
+                        width: 1600,
+                        height: 60
+                    }
+                ),
+            }
+        }
+        let g = geometry(FULL, AREA, "bottom", 96, 1.25);
+        assert_eq!(g.tab.width, 120);
+        assert_eq!(g.logical_length, 96.);
+    }
+    #[test]
+    fn release_on_tab_requires_leaving_before_hover_and_cancels_transient_exit() {
+        let mut hover = Hover::default();
+        let t = Instant::now();
+        let at = |n| t + Duration::from_millis(n);
+        assert!(!hover.due(true, true, t));
+        assert!(!hover.due(true, true, at(300)));
+        assert!(!hover.due(true, false, at(310)));
+        assert!(!hover.due(true, true, at(320)));
+        assert!(hover.due(true, true, at(470)));
+        let mut open = Hover::default();
+        assert!(!open.due(false, false, at(480)));
+        assert!(!open.due(false, true, at(600)));
+        assert!(!open.due(false, false, at(900)));
+        assert!(open.due(false, false, at(1450)));
+    }
+}

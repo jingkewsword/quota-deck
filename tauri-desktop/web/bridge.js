@@ -21,7 +21,9 @@
     creditDeadline:saved.weighted?.creditDeadline!==false,
     deadlineMinutes:Number.isInteger(saved.weighted?.deadlineMinutes)?Math.min(360,Math.max(5,saved.weighted.deadlineMinutes)):60
   }
+  const validLength=n=>Number.isSafeInteger(n)&&n>=80
   const state = {
+    edgeAutoHide:saved.edgeAutoHide===true,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
@@ -144,6 +146,7 @@
   function persisted() {
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,autoConnect,
+      edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
@@ -310,6 +313,8 @@
     if (['showRecommended','showLastWeek','balanceChart','rateChart','tuning'].some(k=>Object.hasOwn(update,k))) updatePlots()
     emit()
   }
+  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:state.edgeLength})
+    .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
   function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
   function inheritDisplay(saved) {
     const received = saved?.preferences
@@ -321,6 +326,11 @@
     if(received.showRecommended===false)mode="off"
     else if(received.predictRate===true)mode="advanced"
     else if(mode==="off")mode="daily"
+    if (validLength(saved.edgeLength)) state.edgeLength=saved.edgeLength
+    if (typeof saved.edgeAutoHide==='boolean') {
+      state.edgeAutoHide=saved.edgeAutoHide
+      void dock('configure')
+    }
     if (typeof saved.locked === 'boolean') state.locked = saved.locked
     if (typeof saved.alwaysOnTop === 'boolean') {
       state.alwaysOnTop = saved.alwaysOnTop
@@ -370,6 +380,14 @@
     persisted();chart();emit()
   }
   function adjust(key,value){
+    if(key==='edgeLength') {
+      if(!validLength(value)||value===state.edgeLength)return
+      state.edgeLength=value
+      persisted()
+      if(state.edgeAutoHide)void dock('configure')
+      publish()
+      return
+    }
     if(key==='creditDeadline' && typeof value==='boolean') adaptive.creditDeadline=value
     else if(key==='deadlineMinutes' && Number.isInteger(value)&&value>=5&&value<=360) adaptive.deadlineMinutes=value
     else if(Object.hasOwn(window.QdPrefs.TUNING_RANGES,key))return patch({tuning:{[key]:value}})
@@ -384,8 +402,9 @@
     emit()
   }
   function displayOption(key,value) {
-    if(!['balanceBackfill','floatingFooter'].includes(key))return
+    if(!['balanceBackfill','floatingFooter','edgeAutoHide'].includes(key))return
     state[key]=value===true
+    if(key==='edgeAutoHide')void dock('configure')
     persisted()
     emit()
   }
@@ -415,6 +434,10 @@
       }
     })
   }
+  function nativeItems(model) {
+    return model.items.filter(i=>i.id!=='inherit').map(item=>item.id==='window'?
+      {...item,children:item.children.filter(c=>!c.settingsOnly)}:item)
+  }
   function publish(){
     if(!channel)return
     state.resolvedTheme=state.preferences.theme==='system'?(dark.matches?'dark':'light'):state.preferences.theme
@@ -425,9 +448,17 @@
       const p=state.providers[id]
       const w=p?.data?.tokenWindow||p?.data?.windows?.[0]
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
-      if(name)summary.push(name+' '+(Number.isFinite(w?.usedPercent)?Math.round(w.usedPercent)+'%'+(w.resetAt>Date.now()?'，'+window.QuotaFormat.formatCountdown(w.resetAt-Date.now())+'后重置':'')+(p.error?'（沿用旧数据）':''):p?.error?'离线':state.disconnected?'未连接':'…'))
+      if(!name)continue
+      let value=p?.error?'离线':state.disconnected?'未连接':'…'
+      if(Number.isFinite(w?.usedPercent)){
+        value=state.preferences.showRemaining?'余 '+Math.round(100-w.usedPercent)+'%':Math.round(w.usedPercent)+'%'
+        const until=w.resetAt-Date.now()
+        if(until>0)value+='，'+window.QuotaFormat.formatCountdown(until)+'后重置'
+        if(p.error)value+='（沿用旧数据）'
+      }
+      summary.push(name+' '+value)
     }
-    const payload={items:model.items.filter(i=>i.id!=='inherit'),summary:summary.join(' · ').slice(0,120)}
+    const payload={items:nativeItems(model),summary:summary.join(' · ').slice(0,120)}
     const signature=JSON.stringify(payload)
     if(signature!==traySignature){
       traySignature=signature
@@ -464,7 +495,7 @@
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
     weeklyView,
     async contextMenu(){
-      const items=controls().model.items.filter(i=>i.id!=='inherit')
+      const items=nativeItems(controls().model)
       try { await invoke('widget_menu',{items}) } catch { await open() }
     },
     lock, refresh, preferences:patch, openSettings:()=>open(), onAppearance:()=>{},
@@ -473,9 +504,24 @@
       const s=state.extraProviders.find(x=>x.id===id && x.hasWebsite)
       if(s) void invoke('open_extra_website',{id:s.id,revision:s.revision}).catch(()=>{})
     },
+    async onDock(listener){
+      if(!appWindow?.listen)return
+      await appWindow.listen('quota-dock',e=>listener(e.payload))
+      if(state.edgeAutoHide)await dock('configure')
+    },
+    expandDock(){void dock('expand')},
     moveStart(){pendingMove=true},
-    resizeStart(edge){if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))},
-    gestureStep(){if(pendingMove){pendingMove=false;doWindow(w=>w.startDragging())}},
+    resizeStart(edge){
+      if (Object.hasOwn(directions,edge)) doWindow(async w=>{
+        if(state.edgeAutoHide)await dock('detach')
+        await w.startResizeDragging(directions[edge])
+      })
+    },
+    gestureStep(){
+      if(!pendingMove)return
+      pendingMove=false
+      doWindow(w=>state.edgeAutoHide?dock('drag'):w.startDragging())
+    },
     gestureEnd(){pendingMove=false},
   }
   doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)

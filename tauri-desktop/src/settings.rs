@@ -12,6 +12,7 @@ pub async fn open_settings(app: AppHandle) -> Result<(), &'static str> {
         return w.set_focus().map_err(|_| "设置窗口不可用");
     }
     let main = app.get_webview_window("main").ok_or("主窗口不可用")?;
+    crate::dock::expand(&main);
     let popup =
         WebviewWindowBuilder::new(&app, "settings", WebviewUrl::App("settings.html".into()))
             .title("Quota Deck 设置")
@@ -165,6 +166,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
     let main = app.get_webview_window("main").ok_or("主窗口不可用")?;
     match action.as_str() {
         "reset" => {
+            crate::dock::detach(&main)?;
             let _ = main.set_size(tauri::LogicalSize::new(390., 390.));
             let _ = main.center();
             #[cfg(windows)]

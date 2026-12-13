@@ -62,7 +62,8 @@ window.quotaControls = function (host) {
         ])
       })
     ]),
-    group('appearance','外观',[choose('theme','主题',THEMES),choose('fontSize','字号',named(FONT_SIZES)),choose('cardOpacity','卡片不透明度',named(CARD_OPACITIES))]),
+    group('appearance','外观',[choose('theme','主题',THEMES),choose('fontSize','字号',named(FONT_SIZES)),choose('cardOpacity','卡片不透明度',named(CARD_OPACITIES)),
+      group('barMode','额度进度条',radios('barMode',{used:'用量模式',remaining:'余量模式'},p.showRemaining?'remaining':'used',mode=>patch({showRemaining:mode==='remaining'})))]),
     group('balanceChart','余额趋势图',[
       ...radios('balanceChart',CHART_HEIGHTS,p.balanceChart,balanceChart=>patch({balanceChart})),toggle('showForecast','余额预测线'),
       check('backfill','回溯到 100%',s.balanceBackfill,()=>host.displayOption('balanceBackfill',!s.balanceBackfill))
@@ -77,6 +78,8 @@ window.quotaControls = function (host) {
       check('autoConnect','启动时自动连接',host.autoConnect,()=>host.setAutoConnect(!host.autoConnect)),
       check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
       check('locked','锁定窗口',s.locked,()=>{lock(!s.locked);shell('show')}),
+      check('edgeAutoHide','贴边自动隐藏',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
+      ...(s.edgeAutoHide?[{id:'edgeLength',label:'贴边条长度',settingsOnly:true}]:[]),
       check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
@@ -89,7 +92,9 @@ window.quotaControls = function (host) {
   ]
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/jingkewsword/quota-deck',
-    appearance:appearanceValues(p),ranges:APPEARANCE_RANGES,tuning,
+    appearance:{...appearanceValues(p),edgeLength:s.edgeLength},
+    ranges:{...APPEARANCE_RANGES,edgeLength:{initial:96,min:80,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
+      hint:'左右贴边时调节高度，上下贴边时调节宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
     tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}
   return {model,select:key=>actions.get(key)?.()}
 }

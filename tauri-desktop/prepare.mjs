@@ -4,18 +4,26 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 const base = new URL('../desktop/', import.meta.url)
 const dist = new URL('./dist/', import.meta.url)
 const read = async name => (await readFile(new URL(name, base),'utf8')).replaceAll('\r\n','\n')
+const local = name => readFile(new URL('web/'+name,import.meta.url),'utf8')
+const legacyWidget = !(await read('index.html')).includes('id="edge-tab"')
 const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
 for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
+if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
 const exportModule = (name,code) => {
   if (!code.includes('module.exports = ')) throw Error('Missing exports in '+name)
   return '(() => {\n'+code.replace('module.exports = ','window.'+name+' = ')+'\n})();\n'
 }
-await put('upstream.js',exportModule('QdPrefs',await read('preferences.cjs'))+exportModule('QdDemo',await read('demo.cjs')))
+let preferences=await read('preferences.cjs')
+if (legacyWidget) {
+  preferences=replace(preferences,'codexDaily: true,','codexDaily: true, showRemaining: false,')
+  preferences=replace(preferences,"'predictRate', 'showLastWeek']","'predictRate', 'showLastWeek', 'showRemaining']")
+}
+await put('upstream.js',exportModule('QdPrefs',preferences)+exportModule('QdDemo',await read('demo.cjs')))
 function replace(text,from,to) {
   if (!text.includes(from)) throw Error('Upstream integration point changed: '+from)
   return text.replaceAll(from,()=>to)
@@ -33,6 +41,7 @@ for (const page of ['index','settings']) {
     .replace('../assets/icon.png','icon.png')
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
   if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n</head>')
+  if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
   const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
@@ -41,6 +50,15 @@ const adapt=(from,to)=>{
   if(renderer.indexOf(from)!==renderer.lastIndexOf(from))
     throw Error('Ambiguous renderer hook: '+from)
   renderer=replace(renderer,from,to)
+}
+// The source pages may already include #18. Never install a second tab or event handler.
+if (legacyWidget) {
+  adapt('Math.round(window.usedPercent)', 'Math.round(displayPercent(window.usedPercent))')
+  adapt('Math.round(win.usedPercent)', 'Math.round(displayPercent(win.usedPercent))')
+  adapt('Math.min(100, Math.max(0, win.usedPercent))','displayPercent(win.usedPercent)')
+  adapt('function renderFooter(now) {', "function renderFooter(now) {\n  if(state) { document.body.classList.toggle('show-remaining',prefs().showRemaining); updateEdgeTab(now) }")
+  adapt('window.quotaDeck.subscribe(render)',await local('edge-tab.js')+'\nwindow.quotaDeck.subscribe(render)')
+  adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
 }
 // Daily overlays and the legacy history fallback both consume the same measured data.
 renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
@@ -170,6 +188,7 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
 settings=replace(settings,"mode.id === 'advanced' && mode.checked","['advanced','adaptive','daily'].includes(mode.id) && mode.checked")
 settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaMinutes', 'halfLifeDays'])",`

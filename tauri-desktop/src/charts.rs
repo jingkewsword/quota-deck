@@ -129,7 +129,10 @@ mod tests {
         assert_eq!(chart["lookbackMs"], 14_400_000);
         assert_eq!(chart["rate"][0][0][1], 3.);
         assert!(!chart["daily"].as_array().unwrap().is_empty());
-        assert!(chart["guide"].as_array().unwrap().len() >= 2);
+        assert!(
+            chart["guide"].as_array().unwrap().len() > 2,
+            "four hours of valid use fit the advanced profile"
+        );
         let off = codex(&dataset, Mode::Off, false, now, 5, Default::default(), 20);
         assert_eq!(off[0]["guide"], json!([]));
         assert_eq!(off[0]["rate"], chart["rate"]);

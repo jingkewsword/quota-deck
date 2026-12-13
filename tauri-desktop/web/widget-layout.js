@@ -27,7 +27,7 @@
     scheduled = true
     requestAnimationFrame(() => {
       scheduled = false
-      if (waitingForData || !window.innerWidth || !window.innerHeight) return
+      if (surface.inert || document.body.dataset?.dock || waitingForData || !window.innerWidth || !window.innerHeight) return
       const scale = window.devicePixelRatio
       const height = Math.ceil(contentHeight() * scale)
       const viewportWidth = Math.round(window.innerWidth * scale)

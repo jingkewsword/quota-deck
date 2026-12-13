@@ -11,6 +11,8 @@ mod weekly_report;
 fn main() {}
 
 #[cfg(feature = "desktop")]
+mod dock;
+#[cfg(feature = "desktop")]
 mod legacy_layout;
 #[cfg(feature = "desktop")]
 mod settings;
@@ -454,6 +456,7 @@ mod desktop {
                 }
                 Ok(())
             })
+            .manage(super::dock::DockState::default())
             .manage(ExtraService::default())
             .manage(AppState {
                 busy: AtomicBool::new(false),
@@ -472,6 +475,7 @@ mod desktop {
                 crate::settings::edit_source,
                 crate::settings::delete_source,
                 crate::shell::widget_menu,
+                crate::dock::dock_widget,
                 crate::fit::fit_widget_height,
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,

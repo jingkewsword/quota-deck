@@ -42,7 +42,7 @@ function widget() {
     ResizeObserver: Observer, MutationObserver: Observer
   })
   const state = { preferences: { collapsed: { codex: true } }, providers: {} }
-  return { state, window, card, label, calls, classes, ...window.quotaLayout }
+  return { state, window, card, label, calls, classes, body:document.body, ...window.quotaLayout }
 }
 
 test('fit content on layout changes, preserving vertical and diagonal resizes and lock', () => {
@@ -90,4 +90,14 @@ test('collapsed offline status and 24-hour credit warning follow the renderer cl
   render(state, 86400001)
   assert.equal(label['data-expiring'], false)
   assert.equal(label.dataset.tooltip, undefined)
+})
+
+test('only undocked content measurements can resize the native widget',()=>{
+  const {state,render,body,calls}=widget()
+  body.dataset={dock:'left'}
+  render(state,0)
+  assert.equal(calls.length,0)
+  delete body.dataset.dock
+  render(state,1)
+  assert.equal(calls.length,1)
 })

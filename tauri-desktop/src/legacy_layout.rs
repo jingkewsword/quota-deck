@@ -27,6 +27,7 @@ pub fn for_display(bytes: &[u8]) -> Option<Value> {
     }
     for key in [
         "showLastWeek",
+        "showRemaining",
         "showMcp",
         "codexDaily",
         "showForecast",
@@ -98,7 +99,13 @@ pub fn for_display(bytes: &[u8]) -> Option<Value> {
         prefs.insert("collapsed".into(), json!(collapsed));
     }
     let mut out = json!({"preferences": prefs});
-    for key in ["alwaysOnTop", "locked"] {
+    if let Some(length) = value["edgeLength"]
+        .as_u64()
+        .filter(|n| (80..=9_007_199_254_740_991).contains(n))
+    {
+        out["edgeLength"] = json!(length);
+    }
+    for key in ["alwaysOnTop", "locked", "edgeAutoHide"] {
         if let Some(v) = value[key].as_bool() {
             out[key] = json!(v);
         }
@@ -117,16 +124,16 @@ mod tests {
     use super::*;
     #[test]
     fn reads_only_allowlisted_display_values() {
-        let source = br#"{"bounds":{"x":1},"apiKey":"DO NOT RETURN","intervalMinutes":10,"locked":true,
+        let source = br#"{"bounds":{"x":1},"apiKey":"DO NOT RETURN","intervalMinutes":10,"locked":true,"edgeLength":980,"edgeAutoHide":true,
         "preferences":{"visible":["untrusted","codex","codex"],"order":["codex","glm"],"theme":"dark",
         "fontSize":"private string","rateChart":"high","collapsed":{"codex":true,"unknown":true},
-        "showForecast":false,"history":"never"}}"#;
+        "showRemaining":true,"showForecast":false,"history":"never"}}"#;
         assert_eq!(
             for_display(source).unwrap(),
             json!({
                 "preferences":{"visible":["codex"],"order":["codex","glm"],"theme":"dark",
-                    "rateChart":"high","collapsed":{"codex":true},"showForecast":false},
-                "intervalMinutes":10, "locked":true
+                    "rateChart":"high","collapsed":{"codex":true},"showRemaining":true,"showForecast":false},
+                "intervalMinutes":10, "locked":true,"edgeLength":980,"edgeAutoHide":true
             })
         );
         assert!(for_display(b"{").is_none());
