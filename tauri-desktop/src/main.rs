@@ -419,10 +419,23 @@ mod desktop {
     }
 
     pub fn run() {
+        #[cfg(windows)]
+        let instance = if smoke_test() {
+            None
+        } else {
+            match super::shell::instance().expect("无法初始化窗口唤起事件") {
+                Some(event) => Some(event),
+                None => return,
+            }
+        };
         let client = providers::client().expect("HTTPS client");
         tauri::Builder::default()
-            .setup(|app| {
+            .setup(move |app| {
                 super::shell::setup(app);
+                #[cfg(windows)]
+                if let Some(event) = instance {
+                    super::shell::watch(app.handle().clone(), event);
+                }
                 Ok(())
             })
             .manage(ExtraService::default())

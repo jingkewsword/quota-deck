@@ -167,9 +167,14 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
         "reset" => {
             let _ = main.set_size(tauri::LogicalSize::new(390., 390.));
             let _ = main.center();
+            #[cfg(windows)]
+            shell::show(&app);
+            #[cfg(not(windows))]
             let _ = main.show();
-            let _ = shell::save(&main);
+            shell::save(&main).map_err(|_| "窗口布局保存失败")?;
         }
+        #[cfg(windows)]
+        "show" => shell::show(&app),
         "hide" => {
             let _ = main.close();
         }
@@ -253,7 +258,7 @@ fn append_item(
         return append(&menu);
     }
     let Some(key) = item["key"].as_str() else {
-        return Ok(());
+        return append(&MenuItem::new(app, label, false, None::<&str>)?);
     };
     let id = format!("action:{key}");
     if let Some(checked) = item["checked"].as_bool() {

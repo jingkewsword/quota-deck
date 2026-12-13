@@ -111,10 +111,104 @@ pub(crate) fn restore(window: &WebviewWindow) {
 }
 
 #[cfg(windows)]
-fn show(app: &AppHandle) {
+pub(crate) fn instance() -> io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+        System::Threading::{CreateEventW, SetEvent},
+    };
+    // An auto-reset event doubles as the per-session instance guard. A launch
+    // during setup stays signalled until the first window is ready.
+    let name: Vec<_> = r"Local\io.github.jingkewsword.quota-deck-tauri.show"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: the name is NUL terminated and CreateEventW returns an owned handle.
+    let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if existing {
+        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(None);
+    }
+    Ok(Some(event))
+}
+
+#[cfg(windows)]
+pub(crate) fn watch(app: AppHandle, event: std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::Threading::WaitForSingleObject,
+    };
+    // tray-icon handles TaskbarCreated. Reapply the window flags separately,
+    // including when the WebView's timers have been suspended.
+    std::thread::spawn(move || loop {
+        // SAFETY: this thread owns the event for the entire wait.
+        let result = unsafe { WaitForSingleObject(event.as_raw_handle(), 2000) };
+        let handle = app.clone();
+        if app
+            .run_on_main_thread(move || match result {
+                WAIT_OBJECT_0 => show(&handle),
+                WAIT_TIMEOUT => {
+                    if let Some(main) = handle.get_webview_window("main") {
+                        maintain(&main);
+                    }
+                    if let Some(settings) = handle.get_webview_window("settings") {
+                        let _ = settings.set_skip_taskbar(true);
+                    }
+                }
+                _ => {}
+            })
+            .is_err()
+            || !matches!(result, WAIT_OBJECT_0 | WAIT_TIMEOUT)
+        {
+            break;
+        }
+    });
+}
+
+#[cfg(windows)]
+fn maintain(window: &WebviewWindow) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WS_EX_TOPMOST,
+    };
+    let _ = window.set_skip_taskbar(true);
+    // Tao caches the requested flag. Windows can drop the actual style
+    // independently, so repeating set_always_on_top(true) may be a no-op.
+    if !window.is_visible().unwrap_or(false) || !window.is_always_on_top().unwrap_or(false) {
+        return;
+    }
+    if let Ok(hwnd) = window.hwnd() {
+        // SAFETY: called on the UI thread for the live main window.
+        unsafe {
+            if GetWindowLongW(hwnd.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST == 0 {
+                SetWindowPos(
+                    hwnd.0,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
+        maintain(&window);
         let _ = window.set_focus();
     }
 }
@@ -214,6 +308,10 @@ pub fn setup(app: &mut App) {
     let can_hide = false;
     let observed = window.clone();
     window.on_window_event(move |event| {
+        #[cfg(windows)]
+        if matches!(event, tauri::WindowEvent::Focused(true)) {
+            maintain(&observed);
+        }
         if let tauri::WindowEvent::CloseRequested { api, .. } = event {
             let _ = save(&observed);
             if let Some(w) = observed.app_handle().get_webview_window("settings") {
