@@ -1,0 +1,55 @@
+/* Both modes reserve the toolbar's real height, even while it fades out. */
+#cards {
+  justify-content: flex-start;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--ink-rgb) / .25) transparent;
+}
+body.floating-footer #cards {
+  flex: 0 1 auto;
+}
+body.floating-footer #footer {
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+body.floating-footer #surface:hover #footer,
+body.floating-footer #footer:has(:focus-visible) {
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  body.floating-footer #footer { transition: none }
+}
+.rust-history-note { flex: none }
+body:not(.floating-footer) #footer { order: 1 }
+.head-summary[data-level='offline'] { color: var(--yellow) }
+.head-summary[data-expiring]::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  vertical-align: middle;
+  margin-right: 9px;
+  background: #66aeff;
+  box-shadow: 0 0 0 3px #66aeff30;
+}
+
+/* Mini keeps the same material as the main cards, with no status outline on mouse hover. */
+#edge-tab { background: rgb(var(--panel-rgb) / var(--card-alpha)); }
+#edge-tab:hover:not(:focus-visible) { border-color: var(--card-border-hover); }
+#footer .footer-button[hidden] { display: none; }
+
+/* Hit targets are a little larger than the rendered bars without changing layout. */
+.chart-daily-hit { fill: transparent; pointer-events: all; }
+.bar-row[data-tooltip] { cursor: help; }
+.bar-row[data-tooltip]::before { content: ''; position: absolute; inset: -3px 0; }
+
+/* Include Windows' non-client resize strip in the same outline as WebView hover. */
+body.native-resize-hover:not(.locked):not(.folded) #surface {
+  outline-color: rgb(var(--ink-rgb) / 0.16);
+}
+body.native-resize-hover:not(.locked):not(.folded) #surface .resize {
+  background: rgb(var(--ink-rgb) / 0.28);
+  opacity: 1;
+}

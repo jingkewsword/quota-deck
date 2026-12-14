@@ -1,5 +1,8 @@
 //! One authoritative request path per source. The host owns connection policy.
-use crate::Dataset;
+use crate::{
+    Dataset,
+    collector::{Collector, Turn},
+};
 use quota_deck_core::{extra_service::ExtraService, providers};
 use serde_json::Value;
 use std::{
@@ -20,8 +23,57 @@ pub async fn builtin(
     snapshot(providers::refresh(client, profile, minutes.clamp(1, 60)).await)
 }
 
-pub fn observe(profile: &Path) -> Snapshot {
-    snapshot(providers::observe(profile))
+pub const FOLLOW_MS: u64 = 30_000;
+
+/// A waiting owner can keep its last display but never relay it or use it
+/// as a fresh sample. Recheck Codex independently against the current login.
+pub async fn observe(
+    collector: &Collector,
+    profile: &Path,
+    wait_until: Option<u64>,
+) -> (Snapshot, Vec<Supplier>) {
+    let frame = if wait_until.is_some() {
+        collector
+            .observed
+            .lock()
+            .ok()
+            .and_then(|previous| {
+                previous
+                    .as_ref()
+                    .filter(|(path, _)| path == profile)
+                    .map(|(_, v)| v.clone())
+            })
+            .unwrap_or_default()
+    } else {
+        let frame = crate::follow::receive(profile).await;
+        if let Ok(mut last) = collector.observed.lock() {
+            *last = Some((profile.to_owned(), frame.clone()));
+        }
+        frame
+    };
+    let mut result = snapshot(providers::observe(profile));
+    let now = providers::clock();
+    if let Some(glm) = crate::follow::glm(&frame, now) {
+        result.display["providers"]["glm"] = glm;
+    }
+    if let Some(at) = wait_until {
+        result.display["takeoverAt"] = at.into();
+        result.display["historyNotice"] = "已接管采集，等待上次采集的刷新间隔结束".into();
+    }
+    result.display["followMs"] = FOLLOW_MS.into();
+    result.display["sampleMinutes"] = frame["minutes"].as_u64().unwrap_or(5).clamp(1, 60).into();
+    let suppliers = quota_deck_core::extra_service::display_sources(profile)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut meta| {
+            // Do not connect samples across two owners with different credentials.
+            meta["followSession"] = frame["session"].clone();
+            let provider = crate::follow::extra(&frame, &meta, now)
+                .unwrap_or_else(|| providers::sample(Err("等待采集端提供数据")));
+            Supplier { meta, provider }
+        })
+        .collect();
+    (result, suppliers)
 }
 
 fn snapshot(mut display: Value) -> Snapshot {
@@ -47,16 +99,24 @@ pub async fn all(
     service: Arc<ExtraService>,
     profile: Result<PathBuf, &'static str>,
     minutes: u64,
+    automatic: bool,
 ) -> Result<(Snapshot, Vec<Supplier>), &'static str> {
     let path = profile.as_deref().map_err(|e| *e)?;
-    let Some(_lease) = collector.acquire(path)? else {
-        return Ok((observe(path), Vec::new()));
+    let lease = match collector.turn(path, automatic)? {
+        Turn::Collect(lease) => lease,
+        Turn::Follow => return Ok(observe(&collector, path, None).await),
+        Turn::WaitUntil(at) => return Ok(observe(&collector, path, Some(at)).await),
     };
     let client = providers::client().map_err(|_| "无法创建 HTTPS 客户端")?;
-    Ok(tokio::join!(
+    let (snapshot, suppliers) = tokio::join!(
         builtin(&client, profile.as_deref().map_err(|e| *e), minutes),
         approved_sources(service, profile.clone().ok())
-    ))
+    );
+    lease.publish_builtin(path, &snapshot.display["providers"], minutes);
+    for item in &suppliers {
+        lease.publish_extra(&item.meta, &item.provider);
+    }
+    Ok((snapshot, suppliers))
 }
 
 pub struct Supplier {

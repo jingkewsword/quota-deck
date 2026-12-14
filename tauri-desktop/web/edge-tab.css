@@ -1,0 +1,104 @@
+/* 贴边后只保留小窗，展开时沿所在屏幕边缘滑入。 */
+body[data-dock] #surface { transition: transform 150ms ease-out; }
+body[data-dock='left'].folded #surface { transform: translateX(-100%); }
+body[data-dock='right'].folded #surface { transform: translateX(100%); }
+body[data-dock='top'].folded #surface { transform: translateY(-100%); }
+body[data-dock='bottom'].folded #surface { transform: translateY(100%); }
+#edge-tab {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0;
+  width: 44px;
+  height: var(--edge-length);
+  flex-direction: column;
+  overflow: hidden;
+  white-space: nowrap;
+  background: rgb(var(--panel-rgb) / .97);
+  color: var(--muted);
+  border: 1px solid var(--card-border-hover);
+  font: 10px/1.1 var(--font-sans);
+  cursor: pointer;
+}
+#edge-tab[data-level='yellow'] { --level: var(--yellow); }
+#edge-tab[data-level='red'] { --level: var(--red); }
+#edge-tab[hidden] { display: none; }
+#edge-tab:hover, #edge-tab:focus-visible { color: var(--foreground); border-color: var(--level); }
+#edge-tab .edge-value {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+/* 同一条时间轴在左右侧逆时针旋转，零点和白线共用主图的时间比例。 */
+.edge-meter {
+  position: absolute;
+  top: 50%;
+  left: 5px;
+  width: calc(var(--edge-length) - 14px);
+  height: 5px;
+  transform: translate(-50%, -50%) rotate(-90deg);
+  border-radius: 3px;
+  background: var(--track);
+}
+.edge-meter::before {
+  content: '';
+  display: block;
+  height: 100%;
+  width: var(--edge-percent);
+  border-radius: inherit;
+  background: var(--level);
+}
+/* 余量从时间轴终点向起点填充，时间标记始终按原方向排列。 */
+.show-remaining .bar-fill,
+.show-remaining .edge-meter::before { margin-left: auto; }
+.edge-day, .edge-now {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgb(var(--panel-rgb));
+}
+.edge-now {
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / .42);
+}
+[data-dock='left'] #edge-tab, [data-dock='right'] #edge-tab { top: 50%; transform: translateY(-50%); }
+[data-dock='left'] #edge-tab { left: 0; border-radius: 0 11px 11px 0; padding-left: 9px; }
+[data-dock='right'] #edge-tab { right: 0; border-radius: 11px 0 0 11px; padding-right: 9px; }
+[data-dock='right'] .edge-meter { left: calc(100% - 5px); }
+[data-dock='right'] #edge-tab svg { transform: rotate(180deg); }
+[data-dock='top'] #edge-tab, [data-dock='bottom'] #edge-tab {
+  left: 50%;
+  transform: translateX(-50%);
+  width: var(--edge-length);
+  height: 32px;
+  flex-direction: row;
+  gap: clamp(1px, calc(var(--edge-length) - 79px), 5px);
+}
+[data-dock='top'] #edge-tab { top: 0; border-radius: 0 0 10px 10px; padding-top: 7px; }
+[data-dock='bottom'] #edge-tab { bottom: 0; border-radius: 10px 10px 0 0; padding-bottom: 7px; }
+[data-dock='top'] #edge-tab svg { transform: rotate(90deg); }
+[data-dock='bottom'] #edge-tab svg { transform: rotate(-90deg); }
+[data-dock='top'] .edge-meter, [data-dock='bottom'] .edge-meter {
+  left: 50%;
+  width: calc(var(--edge-length) - 16px);
+  height: 4px;
+  transform: translate(-50%, -50%);
+}
+[data-dock='top'] .edge-meter { top: 4px; }
+[data-dock='bottom'] .edge-meter { top: calc(100% - 4px); }
+@media (prefers-reduced-motion: reduce) {
+  body[data-dock] #surface { transition: none; }
+}
+
+/* Keep the numeric field in place even when the reset button is hidden. */
+.range-control { grid-template-columns: minmax(112px, 31%) 24px minmax(46px, 1fr) 84px; }
+.range-control .slider { grid-column: 3; }

@@ -6,6 +6,11 @@
   const MIN_HEIGHT = 180
   const DEFAULT_WIDTH = 400
   const DEFAULT_HEIGHT = 360
+  const EDGE_LENGTH = { min: 80, sliderMax: 400, max: Number.MAX_SAFE_INTEGER, initial: 96, unit: 'px', hint: '左右贴边时调节高度，上下贴边时调节宽度。可输入超过 400 px 的整数，实际长度不超过屏幕可用范围。' }
+
+  function normalizeEdgeLength(value, fallback = EDGE_LENGTH.initial) {
+    return Number.isInteger(value) && value >= EDGE_LENGTH.min && value <= EDGE_LENGTH.max ? value : fallback
+  }
 
   function resizeBounds(start, edge, dx, dy, workArea) {
     let left = start.x
@@ -78,5 +83,43 @@
     return proposed
   }
 
-  return { MIN_WIDTH, MIN_HEIGHT, DEFAULT_WIDTH, DEFAULT_HEIGHT, moveBounds, resizeBounds, restoreBounds }
+  // 所有坐标均为工作区内的 DIP，副屏坐标可以为负。角落优先吸附到指针更近的一边。
+  function dockEdge(bounds, area, point) {
+    const right = area.x + area.width
+    const bottom = area.y + area.height
+    const edges = [
+      ['left', bounds.x - area.x, Math.abs(point.x - area.x)],
+      ['right', right - bounds.x - bounds.width, Math.abs(point.x - right)],
+      ['top', bounds.y - area.y, Math.abs(point.y - area.y)],
+      ['bottom', bottom - bounds.y - bounds.height, Math.abs(point.y - bottom)]
+    ]
+    return edges.filter(([, gap]) => gap <= 12).sort((a, b) => a[2] - b[2])[0]?.[0] ?? null
+  }
+
+  function dockBounds(bounds, area, edge, length) {
+    if (!['left', 'right', 'top', 'bottom'].includes(edge)) return null
+    const vertical = edge === 'left' || edge === 'right'
+    const full = restoreBounds(bounds, [area])
+    const size = normalizeEdgeLength(length)
+    const width = vertical ? 44 : Math.min(size, area.width)
+    // Windows 可能强制最小窗口高度为 39 DIP，横条保留 32 DIP 可见高度。
+    const height = vertical ? Math.min(size, area.height) : 40
+    if (vertical) full.x = edge === 'left' ? area.x : area.x + area.width - full.width
+    else full.y = edge === 'top' ? area.y : area.y + area.height - full.height
+    // 短窗口配长贴边条时，沿工作区边缘平移，避免两端越界。
+    const center = (start, span, size, min, available) =>
+      Math.max(min, Math.min(start + Math.round((span - size) / 2), min + available - size))
+    const x = vertical ? (edge === 'left' ? area.x : area.x + area.width - width)
+      : center(full.x, full.width, width, area.x, area.width)
+    const y = vertical ? center(full.y, full.height, height, area.y, area.height)
+      : (edge === 'top' ? area.y : area.y + area.height - height)
+    return { edge, full, tab: { x, y, width, height } }
+  }
+
+  function containsPoint(bounds, point) {
+    return point.x >= bounds.x && point.x < bounds.x + bounds.width &&
+      point.y >= bounds.y && point.y < bounds.y + bounds.height
+  }
+
+  return { MIN_WIDTH, MIN_HEIGHT, DEFAULT_WIDTH, DEFAULT_HEIGHT, moveBounds, resizeBounds, restoreBounds, dockEdge, dockBounds, containsPoint, EDGE_LENGTH, normalizeEdgeLength }
 })

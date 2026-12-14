@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('quotaDeck', {
   openExtraWebsite: (id) => ipcRenderer.send('quota:extra-website', id),
   setIntervalMinutes: (minutes) => ipcRenderer.send('quota:interval', minutes),
   preferences: (update) => ipcRenderer.send('quota:preferences', update),
+  expandDock: () => ipcRenderer.send('quota:expand-dock'),
+  onDock: listener => ipcRenderer.on('quota:dock', (_event, view) => listener(view)),
   moveStart: () => ipcRenderer.send('quota:move-start'),
   resizeStart: (edge) => ipcRenderer.send('quota:resize-start', edge),
   gestureStep: () => ipcRenderer.send('quota:gesture-step'),

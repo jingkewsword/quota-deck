@@ -30,9 +30,10 @@ impl SupplierHistory {
             return;
         }
         let (revision, rows) = self.entries.entry(id.to_owned()).or_default();
-        if *revision != meta["revision"] {
+        let session = json!([meta["revision"], meta["followSession"]]);
+        if *revision != session {
             rows.clear();
-            *revision = meta["revision"].clone();
+            *revision = session;
         }
         if meta["display"]["balance"] != true && meta["display"]["rate"] != true {
             return;
@@ -43,6 +44,14 @@ impl SupplierHistory {
         ) else {
             return;
         };
+        // A local follower may read the same sample more often than it was collected.
+        if rows
+            .last()
+            .and_then(|row| row["timestampMs"].as_u64())
+            .is_some_and(|last| t <= last)
+        {
+            return;
+        }
         rows.push(
             json!({"timestampMs": t, "sampleIntervalMs": refresh_minutes.saturating_mul(60_000),
                          "data":{"windows": windows}}),
@@ -83,10 +92,15 @@ mod tests {
         meta["display"]["balance"] = json!(true);
         let provider = json!({"dataAt":6_600_000,"data":{"windows":[{"id":"primary"}]}});
         history.record(&meta, &provider, 5);
+        history.record(&meta, &provider, 5);
         assert_eq!(history.get("example").unwrap().len(), 11);
         meta["display"] = json!({"balance":false,"rate":false});
         history.record(&meta, &provider, 5);
         assert_eq!(history.get("example").unwrap().len(), 11);
+        meta["display"]["rate"] = json!(true);
+        meta["followSession"] = json!("new owner");
+        history.record(&meta, &provider, 5);
+        assert_eq!(history.get("example").unwrap().len(), 1);
     }
 
     #[test]

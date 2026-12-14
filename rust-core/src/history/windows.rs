@@ -153,20 +153,16 @@ fn aead(key: &[u8]) -> io::Result<LessSafeKey> {
     ))
 }
 
-fn history_key(profile: &Path) -> io::Result<Zeroizing<[u8; 32]>> {
-    history_key_with_mode(profile, true)
-}
-
-fn history_key_with_mode(profile: &Path, writable: bool) -> io::Result<Zeroizing<[u8; 32]>> {
+fn history_key(
+    profile: &Path,
+    mut history_for_initialization: Option<&mut File>,
+) -> io::Result<Zeroizing<[u8; 32]>> {
     let encrypted = profile.join("history-scope.enc");
-    let history = profile.join("quota-history.jsonl");
-    let may_initialize = writable && match fs::metadata(&history) {
-        Ok(meta) => meta.is_file() && meta.len() == 0,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e),
-    };
     let blob = match read_bounded(&encrypted, 4096) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound && may_initialize => {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && history_for_initialization.is_some() => {
+            if !format::only_unscoped_glm(history_for_initialization.take().unwrap())? {
+                return Err(invalid());
+            }
             let key = os_key(profile, true)?;
             let nonce = random::<12>()?;
             let seed = Zeroizing::new(random::<32>()?);
@@ -213,7 +209,7 @@ pub fn read_only(
     member: &str,
     now: u64,
 ) -> io::Result<Vec<Value>> {
-    let scope = format::scope(&*history_key_with_mode(profile, false)?, workspace, member);
+    let scope = format::scope(&*history_key(profile, None)?, workspace, member);
     let mut file = File::open(profile.join("quota-history.jsonl"))?;
     format::read_only(&mut file, &scope, now)
 }
@@ -228,7 +224,6 @@ pub fn record(
     same_account: impl FnOnce() -> bool,
 ) -> io::Result<Vec<Value>> {
     fs::create_dir_all(profile)?;
-    let scope = format::scope(&*history_key(profile)?, workspace, member);
     // FILE_SHARE_READ only. Exclude other opens for append/write/replacement
     // for the scan + append, including another copy of either runtime.
     let mut file = OpenOptions::new()
@@ -237,6 +232,7 @@ pub fn record(
         .create(true)
         .share_mode(1)
         .open(profile.join("quota-history.jsonl"))?;
+    let scope = format::scope(&*history_key(profile, Some(&mut file))?, workspace, member);
     format::append(&mut file, &scope, data, now, interval, same_account)
 }
 
@@ -262,7 +258,7 @@ pub fn record_glm(
         .share_mode(1)
         .open(profile.join("quota-history.jsonl"))?;
     if file.metadata()?.len() == 0 {
-        history_key(profile)?;
+        history_key(profile, Some(&mut file))?;
     }
     format::append_glm(&mut file, &record, still_current)
 }
@@ -312,6 +308,60 @@ mod tests {
         fs::remove_dir_all(profile).unwrap();
     }
 
+    const LEGACY_GLM: &[u8] = br#"{"timestampMs":1800000000000,"sampleIntervalMs":60000,"provider":"glm","data":{"level":"lite","tokenWindow":{"usedPercent":12,"resetAt":1800000060000,"periodMs":18000000},"others":[]}}
+"#;
+
+    fn first_codex(profile: &Path) -> io::Result<Vec<Value>> {
+        record(profile, "fixture-workspace", "fixture-member",
+            &json!({"windows":[{"id":"primary_window","usedPercent":20,
+                "periodMs":18_000_000,"resetAt":1_800_000_060_000_u64}]}),
+            1_800_000_000_000_u64, 60_000, || true)
+    }
+
+    #[test]
+    fn electron_glm_only_profile_can_start_codex_without_rewriting_old_rows() {
+        let profile = std::env::temp_dir().join(format!(
+            "qd-legacy-glm-{}", format::hex(&random::<8>().unwrap())
+        ));
+        fs::create_dir(&profile).unwrap();
+        let history = profile.join("quota-history.jsonl");
+        fs::write(&history, [LEGACY_GLM, LEGACY_GLM].concat()).unwrap();
+        let before = fs::read(&history).unwrap();
+        assert!(read_only(&profile, "fixture-workspace", "fixture-member", 1).is_err());
+        assert!(!profile.join("history-scope.enc").exists());
+        assert_eq!(first_codex(&profile).unwrap().len(), 1);
+        assert!(profile.join("history-scope.enc").is_file());
+        let after = fs::read(&history).unwrap();
+        assert!(after.starts_with(&before));
+        assert_eq!(serde_json::from_slice::<Value>(&after[before.len()..]).unwrap()["provider"], "codex");
+        assert!(read_only(&profile, "other-workspace", "fixture-member", 1_800_000_000_000).unwrap().is_empty());
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn missing_key_does_not_bless_scoped_unknown_or_partial_history() {
+        let scoped = br#"{"timestampMs":1800000000000,"sampleIntervalMs":60000,"provider":"glm","data":{},"historyScope":"v2:old"}
+"#;
+        let codex = br#"{"timestampMs":1800000000000,"provider":"codex","data":{}}
+"#;
+        let invalid = b"{\n";
+        let partial = &LEGACY_GLM[..LEGACY_GLM.len() - 1];
+        for row in [scoped.as_slice(), codex.as_slice(), invalid.as_slice(), partial] {
+            let profile = std::env::temp_dir().join(format!(
+                "qd-legacy-unsafe-{}", format::hex(&random::<8>().unwrap())
+            ));
+            fs::create_dir(&profile).unwrap();
+            let history = profile.join("quota-history.jsonl");
+            let before = [LEGACY_GLM, row].concat();
+            fs::write(&history, &before).unwrap();
+            assert!(first_codex(&profile).is_err());
+            assert_eq!(fs::read(&history).unwrap(), before);
+            assert!(!profile.join("history-scope.enc").exists());
+            assert!(!profile.join("Local State").exists());
+            fs::remove_dir_all(profile).unwrap();
+        }
+    }
+
     #[test]
     fn no_new_key_when_existing_nonempty_history_lost_its_key() {
         let profile = std::env::temp_dir().join(format!(
@@ -320,7 +370,8 @@ mod tests {
         ));
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join("quota-history.jsonl"), b"old rows").unwrap();
-        assert!(history_key(&profile).is_err());
+        let mut file = File::open(profile.join("quota-history.jsonl")).unwrap();
+        assert!(history_key(&profile, Some(&mut file)).is_err());
         assert!(!profile.join("history-scope.enc").exists());
         assert!(!profile.join("Local State").exists());
         fs::remove_dir_all(&profile).unwrap();
@@ -335,16 +386,18 @@ mod tests {
         fs::create_dir(&profile).unwrap();
         assert!(read_only(&profile, "workspace", "member", 1).is_err());
         assert_eq!(fs::read_dir(&profile).unwrap().count(), 0);
-        let key = history_key(&profile).unwrap();
+        fs::write(profile.join("quota-history.jsonl"), b"").unwrap();
+        let mut history = File::open(profile.join("quota-history.jsonl")).unwrap();
+        let key = history_key(&profile, Some(&mut history)).unwrap();
         let path = profile.join("history-scope.enc");
         let state = fs::read(profile.join("Local State")).unwrap();
         let original = fs::read(&path).unwrap();
-        assert_eq!(&*history_key(&profile).unwrap(), &*key);
+        assert_eq!(&*history_key(&profile, None).unwrap(), &*key);
         assert_eq!(fs::read(&path).unwrap(), original);
         let mut broken = original;
         *broken.last_mut().unwrap() ^= 1;
         fs::write(&path, &broken).unwrap();
-        assert!(history_key(&profile).is_err());
+        assert!(history_key(&profile, Some(&mut history)).is_err());
         assert_eq!(fs::read(&path).unwrap(), broken);
         assert_eq!(fs::read(profile.join("Local State")).unwrap(), state);
         fs::remove_dir_all(&profile).unwrap();

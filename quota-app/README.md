@@ -30,3 +30,15 @@ a clock tick. Each span lazily builds its measured runs and totals once. Only
 the most recent smoothing setting is retained per span. Projections read the
 original observations. A hover, resize or repaint needs no analysis call.
 Run cargo test --locked --features providers in this directory.
+
+## Collection and read-only following
+
+On Windows the first connected host holds a handle to `quota-collector.lock` in the profile. Rust denies sharing, Electron also requires its own single-instance lock. A busy handle means follow locally. A permissions error stops queries. Followers retry every 30 seconds or on refresh. At disconnect Rust keeps the handle alive through pending requests. Process exit, including a crash, releases it. Never delete lock files or steal the role from a slow process.
+
+Codex stays in scoped JSONL. Followers must match both user and workspace and recheck identity after the read. They do not initialize a key. For GLM and custom meters, the leader publishes a bounded display-only frame in memory. The user profile's quota-follow-v1 contains 64 random hex characters. The first half identifies a local Windows pipe and the second half is the 32-byte ASCII proof sent before receiving a single newline-terminated JSON frame. A reader acknowledges with a dot. Only trust the local user's private profile. A stale token has no authority over the lock.
+
+Frame v1 contains v, minutes, glm and extra indexed by visible provider ID. Each extra entry carries the SHA-256 of compact recursively sorted configuration JSON and the provider sample. The receiver rebuilds labels locally. Only successful, recent readings are eligible. Do not copy free-form custom details, raw responses, credentials, endpoint URLs or account identifiers. Keep the original timestamp and interval. Repeated polls must not add samples. When changing roles clear per-session custom history. The Electron adapter is maintained separately from these crates. Old binaries do not participate.
+
+### Taking over a scheduled refresh
+
+Only a successful live sample advances `quota-last-poll-v1`. The optional UTF-8 JSON marker contains only `{"v":1,"at":<Unix milliseconds>,"minutes":<1..60>}`. A scheduled follower that wins the real file lock may hold it until the previous interval expires. A manual refresh bypasses the delay but never the lock. A cold start, corrupt or missing marker, future timestamp or expired interval does not delay polling. An inherited frame keeps its original timestamp and is never published as new data. The new collector uses its own credentials.

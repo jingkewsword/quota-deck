@@ -17,7 +17,7 @@ const { requestIdentity } = require('./extra-request-identity.cjs')
 const { createHistoryScopeStore } = require('./history-scope.cjs')
 const { loadSamples, samplesFrom, buildSeries, limitSamples, HISTORY_MS } = require('./quota-history.cjs')
 const QuotaFormat = require('./quota-format.js')
-const { moveBounds, resizeBounds, restoreBounds, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
+const { moveBounds, resizeBounds, restoreBounds, dockEdge, dockBounds, containsPoint, EDGE_LENGTH, normalizeEdgeLength, MIN_WIDTH, MIN_HEIGHT } = require('./layout.js')
 const {
   FONT_SIZES,
   APPEARANCE_RANGES,
@@ -51,6 +51,12 @@ const smokeUserData =
 // Smoke and demo never read the real Codex home.
 const { configurePaths } = require('./startup-paths.cjs')
 const isolatedHome = configurePaths(app, { smoke, demo, env: process.env, smokeUserData })
+const { createDiagnostics, errorDetails } = require('./diagnostics.cjs')
+const diagnostics = createDiagnostics(app.getPath('userData'))
+const diagnosticSources = ['main.cjs', 'renderer.js', 'preload.cjs', 'glm-key-preload.cjs', 'glm-key.js']
+  .map(file => path.join(__dirname, file))
+  .concat(['quota.cjs', 'extra-providers.cjs'].map(file => path.join(__dirname, '..', 'src', file)))
+const diagnosticUrls = new Map(diagnosticSources.map(file => [pathToFileURL(file).href, path.basename(file)]))
 const layoutFile = path.join(app.getPath('userData'), 'layout.json')
 const historyFile = path.join(app.getPath('userData'), 'quota-history.jsonl')
 const extraConfigFile = path.join(app.getPath('userData'), 'extra-providers.json')
@@ -86,6 +92,11 @@ let keySaving = false
 let tray
 let intervalMinutes = DEFAULT_INTERVAL
 let locked = false
+let edgeAutoHide = false
+let edgeLength = EDGE_LENGTH.initial
+let dock = null
+let dockTimer = null
+let foldTimer = null
 let alwaysOnTop = true
 let preferences = normalizePreferences(null)
 let providers = { glm: { data: null, error: null, needsAuthorization: true }, codex: null }
@@ -304,7 +315,9 @@ function saveLayout() {
 }
 
 function queueLayoutSave() {
-  const data = { bounds: win.getBounds(), alwaysOnTop, locked, intervalMinutes, preferences, settingsView }
+  // 收起时原生窗口只有贴边条大小，保存布局必须用展开前的尺寸。
+  const data = { bounds: dock?.full ?? win.getBounds(), alwaysOnTop, locked, intervalMinutes,
+    edgeAutoHide, edgeLength, dockEdge: dock?.edge ?? null, preferences, settingsView }
   saving = saving
     .catch(() => {})
     .then(async () => {
@@ -323,9 +336,112 @@ function scheduleSave() {
   saveTimer = setTimeout(saveLayout, 300)
 }
 
-function stopGesture() {
+function sendDockView() {
+  const vertical = dock?.edge === 'left' || dock?.edge === 'right'
+  win.webContents.send('quota:dock', {
+    edge: dock?.edge ?? null, folded: Boolean(dock?.folded),
+    length: dock ? (vertical ? dock.tab.height : dock.tab.width) : edgeLength
+  })
+}
+
+function expandDock(graceMs = 0) {
+  if (!dock) return
+  clearTimeout(foldTimer)
+  dock.deadline = 0
+  dock.keepOpenUntil = graceMs ? Date.now() + graceMs : 0
+  if (!dock.folded) return
+  dock.folded = false
+  win.setBounds(dock.full)
+  win.setMinimumSize(MIN_WIDTH, MIN_HEIGHT)
+  sendDockView()
+}
+
+function detachDock() {
+  if (!dock) return
+  clearInterval(dockTimer)
+  expandDock()
+  dock = null
+  sendDockView()
+  scheduleSave()
+}
+
+function foldDock() {
+  if (!dock || dock.folded || gesture) return
+  dock.folded = true
+  dock.deadline = 0
+  // 松手后指针可能正好压在贴边条上。先移出再悬停，避免刚收起又展开。
+  dock.armed = !containsPoint(dock.tab, screen.getCursorScreenPoint())
+  sendDockView()
+  clearTimeout(foldTimer)
+  foldTimer = setTimeout(() => {
+    foldTimer = null
+    if (!dock?.folded || win.isDestroyed() || shutdownStarted) return
+    win.setMinimumSize(1, 1)
+    win.setBounds(dock.tab)
+  }, 170)
+}
+
+// 透明区域不一定能收到鼠标进出事件。仅在停靠期间按屏幕坐标检查。
+function trackDock(point, now) {
+  if (!dock || gesture || shutdownStarted) return
+  if (dock.folded) {
+    if (!containsPoint(dock.tab, point)) {
+      dock.armed = true
+      dock.deadline = 0
+    } else if (dock.armed) {
+      if (!dock.deadline) dock.deadline = now + 150
+      if (now >= dock.deadline) expandDock()
+    }
+  } else if (containsPoint(dock.full, point) || settingsWindow || keyDialog || now < dock.keepOpenUntil) {
+    dock.deadline = 0
+  } else {
+    if (!dock.deadline) dock.deadline = now + 550
+    if (now >= dock.deadline) foldDock()
+  }
+}
+
+function setEdgeLength(value) {
+  const next = normalizeEdgeLength(value, edgeLength)
+  if (next === edgeLength) return
+  edgeLength = next
+  scheduleSave()
+  if (!dock || gesture) return
+  const area = screen.getDisplayMatching(dock.full).workArea
+  dock.tab = dockBounds(dock.full, area, dock.edge, edgeLength).tab
+  if (!dock.folded) return foldDock()
+  if (!foldTimer) win.setBounds(dock.tab)
+  sendDockView()
+}
+
+function attachDock(bounds, area, edge, folded = true) {
+  const next = dockBounds(bounds, area, edge, edgeLength)
+  if (!next) return
+  clearInterval(dockTimer)
+  clearTimeout(foldTimer)
+  dock = { ...next, folded: false, deadline: 0, keepOpenUntil: 0 }
+  win.setBounds(next.full)
+  win.setMinimumSize(MIN_WIDTH, MIN_HEIGHT)
+  if (folded) foldDock()
+  else sendDockView()
+  dockTimer = setInterval(() => {
+    if (!win.isDestroyed() && win.isVisible() && !win.isMinimized())
+      trackDock(screen.getCursorScreenPoint(), Date.now())
+  }, 80)
+  dockTimer.unref()
+  scheduleSave()
+}
+
+function stopGesture(released = false) {
   if (!gesture) return
+  const { moved, edge } = gesture
   gesture = null
+  if (released && moved && !edge && edgeAutoHide && !locked) {
+    const bounds = win.getBounds()
+    const point = screen.getCursorScreenPoint()
+    const area = screen.getDisplayNearestPoint(point).workArea
+    const side = dockEdge(bounds, area, point)
+    if (side) attachDock(bounds, area, side)
+  }
   scheduleSave()
 }
 
@@ -354,6 +470,7 @@ function maintainWindowFlags() {
 
 function show() {
   if (win.isMinimized()) win.restore()
+  expandDock(1500)
   win.showInactive()
 }
 
@@ -567,9 +684,11 @@ function appendHistory(records) {
 async function refresh(context) {
   if (refreshing || shutdownStarted) return
   refreshing = true
+  const startedAt = Date.now()
+  diagnostics.write('refresh-start')
   const sampleIntervalMs = intervalMinutes * 60000
-  publish()
   try {
+    publish()
     if (demo && !smoke) {
       providers = demoQuota()
       fetchedAt = Date.now()
@@ -619,6 +738,12 @@ async function refresh(context) {
       console.log(
         `[refresh] glm=${providers.glm?.error || 'ok'} codex=${providers.codex?.error || 'ok'}`
       )
+    diagnostics.write('refresh-complete', {
+      elapsedMs: Date.now() - startedAt, rssMiB: Math.round(process.memoryUsage.rss() / 1048576)
+    })
+  } catch (error) {
+    diagnostics.write('refresh-failed', errorDetails(error, diagnosticSources), true)
+    throw error
   } finally {
     refreshing = false
     if (refreshAfterCurrent && !shutdownStarted) {
@@ -961,6 +1086,15 @@ function menuTemplate({ forSettings = false } = {}) {
     },
     appearanceMenu('fontSize', '字号', FONT_SIZES),
     appearanceMenu('cardOpacity', '卡片不透明度', CARD_OPACITIES),
+    {
+      id: 'barMode', label: '额度进度条',
+      submenu: [false, true].map(showRemaining => ({
+        label: showRemaining ? '余量模式' : '用量模式',
+        type: 'radio',
+        checked: preferences.showRemaining === showRemaining,
+        click: () => setPreferences({ showRemaining })
+      }))
+    },
     ] },
     ...[['balanceChart', '余额趋势图'], ['rateChart', '消耗速率图']].map(([key, label]) => ({
       id: key, label,
@@ -1010,6 +1144,18 @@ function menuTemplate({ forSettings = false } = {}) {
       }
     },
     {
+      id: 'edgeAutoHide', label: '贴边自动隐藏',
+      type: 'checkbox',
+      checked: edgeAutoHide,
+      click: () => {
+        edgeAutoHide = !edgeAutoHide
+        if (!edgeAutoHide) detachDock()
+        scheduleSave()
+        publish()
+      }
+    },
+    ...(forSettings && edgeAutoHide ? [{ id: 'edgeLength', label: '贴边条长度' }] : []),
+    {
       label: '始终置顶',
       type: 'checkbox',
       checked: alwaysOnTop,
@@ -1023,6 +1169,8 @@ function menuTemplate({ forSettings = false } = {}) {
     {
       label: '重置窗口布局',
       click: () => {
+        stopGesture()
+        detachDock()
         win.setBounds(restoreBounds(null, [screen.getPrimaryDisplay().workArea]))
         show()
         setLocked(false)
@@ -1048,7 +1196,15 @@ function menuTemplate({ forSettings = false } = {}) {
         win.hide()
       }
     },
-    { id: 'quit', label: '退出', click: () => app.quit() }
+    ...(forSettings ? [] : [{ id: 'openDiagnostics', label: '打开诊断日志目录', click: () => {
+      void shell.openPath(diagnostics.directory).then(error => {
+        if (error) return dialog.showMessageBox({ type: 'warning', message: '无法打开诊断日志目录', detail: diagnostics.directory })
+      }).catch(() => {})
+    } }]),
+    { id: 'quit', label: '退出', click: () => {
+      if (!forSettings) diagnostics.write('tray-quit')
+      app.quit()
+    } }
   ]
 }
 
@@ -1106,7 +1262,8 @@ function settingsModel(actions = new Map()) {
     page: settingsView.page, chartPage: settingsView.chartPage,
     statuses: Object.fromEntries([...PROVIDER_IDS, ...extraIds()].map(id => [id, providerStatus(id, providers[id])])),
     version: require('../package.json').version, repositoryUrl,
-    appearance: appearanceValues(preferences), ranges: APPEARANCE_RANGES,
+    appearance: { ...appearanceValues(preferences), edgeLength },
+    ranges: { ...APPEARANCE_RANGES, edgeLength: EDGE_LENGTH },
     tuning: preferences.tuning, tuningRanges: TUNING_RANGES
   }
 }
@@ -1118,6 +1275,7 @@ function fromSettings(event) {
 }
 
 async function openSettings() {
+  expandDock()
   if (keyDialog && !keyDialog.isDestroyed()) return keyDialog.focus()
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     if (settingsWindow.isMinimized()) settingsWindow.restore()
@@ -1192,6 +1350,7 @@ async function openGlmKeyDialog(extraConfig = null) {
     if (!smoke) keyDialog.focus()
     return
   }
+  expandDock()
   if (!smoke && !win.isVisible()) show()
   const activeTheme = resolvedTheme()
   const dialog = new BrowserWindow({
@@ -1215,6 +1374,7 @@ async function openGlmKeyDialog(extraConfig = null) {
       session: session.fromPartition('glm-key-dialog')
     }
   })
+  observeWindow(dialog, 'key-dialog')
   keyDialog = dialog
   keyDialogProvider = extraConfig
   const query = { theme: activeTheme, ...(extraConfig ? { extra: '1' } : {}) }
@@ -1310,6 +1470,51 @@ async function runSettingsSmoke() {
     setTimeout(() => { clearInterval(timer); reject(new Error('settings did not load')) }, 5000)
   })`)
   await captureSmokeOutput('settings', popup)
+  assert.equal(await query(`document.querySelector('button[aria-label="用量模式"]').getAttribute('aria-pressed')`), 'true')
+  for (const label of ['余量模式', '用量模式']) {
+    await query(`document.querySelector('button[aria-label="${label}"]').click()`)
+    await query('window.settings.read()')
+    assert.equal(preferences.showRemaining, label === '余量模式')
+  }
+  assert.equal(edgeAutoHide, false)
+  for (const target of [true, false]) {
+    await query(`Array.from(document.querySelectorAll('main .toggle')).find(row => row.textContent === '贴边自动隐藏').click()`)
+    await query('window.settings.read()')
+    assert.equal(edgeAutoHide, target)
+    assert.equal(await query('Boolean(document.querySelector("#edgeLength"))'), target)
+    if (target) {
+      await query(`(() => {
+        const slider = document.querySelector('#edgeLength').closest('.row').querySelector('.slider')
+        slider.value = 180
+        slider.dispatchEvent(new Event('input'))
+      })()`)
+      assert.equal((await query('window.settings.read()')).appearance.edgeLength, 180)
+      assert.equal(await query('document.querySelector("#edgeLength").valueAsNumber'), 180)
+      const typed = await query(`(() => {
+        const field = document.querySelector('#edgeLength')
+        const slider = field.closest('.row').querySelector('.slider')
+        field.focus()
+        field.value = '1200'
+        field.dispatchEvent(new Event('input'))
+        field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+        return [field.valueAsNumber, slider.valueAsNumber, slider.style.getPropertyValue('--fill')]
+      })()`)
+      assert.deepEqual(typed, [1200, 400, '100%'])
+      assert.equal((await query('window.settings.read()')).appearance.edgeLength, 1200)
+      assert.equal(await query(`(() => {
+        const row = document.querySelector('#edgeLength').closest('.range-control')
+        const bounds = (node, selector) => node.querySelector(selector).getBoundingClientRect()
+        const slider = bounds(row, '.slider')
+        const box = bounds(row, '.value-box')
+        return bounds(row, '.reset-item').right < slider.left &&
+          Array.from(document.querySelectorAll('.range-control')).every(other =>
+            bounds(other, '.slider').left === slider.left && bounds(other, '.value-box').right === box.right)
+      })()`), true, 'reset sits before slider and all values align even when reset is hidden')
+      await captureSmokeOutput('edge-length', popup)
+      await query(`document.querySelector('#edgeLength').closest('.row').querySelector('.reset-item').click()`)
+      assert.equal((await query('window.settings.read()')).appearance.edgeLength, EDGE_LENGTH.initial)
+    }
+  }
   const values = await query(`(() => {
     const size = document.querySelector('#fontSize')
     const opacity = document.querySelector('#cardOpacity')
@@ -1322,13 +1527,13 @@ async function runSettingsSmoke() {
   })()`)
   assert.deepEqual(values, [19, 73])
   const adjusted = await query('window.settings.read()')
-  assert.deepEqual(adjusted.appearance, { fontSize: 19, cardOpacity: 73 })
+  assert.deepEqual(adjusted.appearance, { fontSize: 19, cardOpacity: 73, edgeLength: 96 })
   await probeWhen(`p => getComputedStyle(document.body).fontSize === '19px' &&
     document.body.style.getPropertyValue('--card-alpha') === '0.73'`)
   assert.equal(await query('document.querySelectorAll(".reset-item:not([hidden])").length'), 2)
   await query(`document.querySelectorAll('.reset-item').forEach(button => button.click())`)
   const restored = await query('window.settings.read()')
-  assert.deepEqual(restored.appearance, { fontSize: 15, cardOpacity: 82 })
+  assert.deepEqual(restored.appearance, { fontSize: 15, cardOpacity: 82, edgeLength: 96 })
   assert.equal(await query('document.querySelectorAll(".reset-item:not([hidden])").length'), 0)
   setPreferences({ fontSize: 'medium', cardOpacity: 'medium' })
   await query(`document.querySelector('button[aria-label="浅色"]').click()`)
@@ -1526,6 +1731,161 @@ async function runSettingsSmoke() {
   await done
 }
 
+async function runDockSmoke() {
+  const original = win.getBounds()
+  const area = screen.getDisplayMatching(original).workArea
+  const previous = providers
+  const previousPreferences = preferences
+  const wasLocked = locked
+  const query = source => win.webContents.executeJavaScript(source)
+  // 在隔离的测试进程里模拟屏幕坐标，不移动系统鼠标。
+  const dragBy = async dx => {
+    const cursor = screen.getCursorScreenPoint
+    const { x, y } = win.getBounds()
+    let pointer = { x: x + 36, y: y + 50 }
+    try {
+      screen.getCursorScreenPoint = () => pointer
+      await query('window.quotaDeck.moveStart(); window.quotaDeck.state()')
+      pointer = { x: pointer.x + dx, y: pointer.y }
+      await query('window.quotaDeck.gestureStep(); window.quotaDeck.gestureEnd(); window.quotaDeck.state()')
+    } finally {
+      screen.getCursorScreenPoint = cursor
+    }
+  }
+  const waitForTab = async () => {
+    await new Promise(resolve => setTimeout(resolve, 260))
+    await probeWhen(`p => !document.querySelector('#edge-tab').hidden && document.querySelector('#surface').inert`)
+    assert.deepEqual(win.getBounds(), dock.tab)
+  }
+  try {
+    providers = demoQuota()
+    edgeAutoHide = true
+    setLocked(false)
+    const centerX = area.x + Math.round((area.width - original.width) / 2)
+    const rightX = area.x + area.width - original.width
+    win.setBounds({ ...original, x: rightX, y: area.y + 32 })
+    await dragBy(0)
+    assert.equal(dock, null, 'a click at the edge does not dock')
+    win.setBounds({ ...original, x: centerX, y: area.y + 32 })
+    // 先展开卡片验证主窗口的两种填充方向，收起后再测贴边条。
+    for (const remaining of [true, false]) {
+      setPreferences({ showRemaining: remaining, collapsed: { codex: false } })
+      await probeWhen(`p => {
+        const card = document.querySelector('[data-provider="codex"]')
+        const fill = card.querySelector('.bar-fill')
+        const expected = '${remaining ? 62 : 38}%'
+        return card.querySelector('.window-percent').textContent === expected &&
+          card.querySelector('.head-summary').textContent === expected &&
+          fill.style.width === expected && fill.offsetWidth > 0 &&
+          (parseFloat(getComputedStyle(fill).marginLeft) > 0) === ${remaining}
+      }`)
+      await captureSmokeOutput(remaining ? 'bar-remaining' : 'bar-used')
+    }
+    await dragBy(rightX - centerX)
+    assert.equal(dock?.edge, 'right')
+    await waitForTab()
+    for (const remaining of [false, true]) {
+      if (remaining) setPreferences({ showRemaining: true })
+      const percent = remaining ? 62 : 38
+      await probeWhen(`p => {
+        const meter = document.querySelector('.edge-meter')
+        const edge = getComputedStyle(meter, '::before')
+        const expected = '${percent}%'
+        return document.querySelector('.edge-label').textContent === '${remaining ? '周余量' : '周用量'}' &&
+          document.querySelector('.edge-value').textContent === expected &&
+          Math.abs(parseFloat(edge.width) - meter.offsetWidth * ${percent} / 100) < 1 &&
+          (parseFloat(edge.marginLeft) > 0) === ${remaining}
+      }`)
+    }
+    const marks = await query(`(() => {
+      const meter = document.querySelector('.edge-meter')
+      const { resetAt, periodMs } = state.providers.codex.data.windows[0]
+      const now = resetAt - periodMs / 3
+      updateEdgeTab(now)
+      const rect = meter.getBoundingClientRect()
+      const marker = meter.querySelector('.edge-now').getBoundingClientRect()
+      const midnight = Array.from(meter.querySelectorAll('.edge-day'), mark =>
+        new Date(resetAt - periodMs + Math.round(periodMs * parseFloat(mark.style.left) / 100)))
+      const fraction = (rect.bottom - marker.y - marker.height / 2) / rect.height
+      updateEdgeTab()
+      return [midnight.length, midnight.every(time => time.getHours() === 0 && time.getMinutes() === 0 ||
+        time.getHours() === 23 && time.getMinutes() === 59), fraction]
+    })()`)
+    assert.ok(marks[0] >= 6 && marks[0] <= 7 && marks[1])
+    assert.ok(Math.abs(marks[2] - 2 / 3) < 0.02)
+    const beforeResize = dock.full
+    setEdgeLength(184)
+    assert.equal(win.getBounds().height, 184)
+    assert.deepEqual(dock.full, beforeResize)
+    await probeWhen(`p => document.querySelector('#edge-tab').offsetHeight === 184 &&
+      document.querySelector('.edge-meter').offsetWidth === 170`)
+    await captureSmokeOutput('dock-right')
+    setEdgeLength(1200)
+    assert.equal(win.getBounds().height, Math.min(area.height, 1200))
+    queueLayoutSave()
+    await saving
+    const layout = JSON.parse(await fs.readFile(layoutFile, 'utf8'))
+    assert.deepEqual(layout.bounds, dock.full)
+    assert.equal(layout.dockEdge, 'right')
+    assert.equal(layout.edgeAutoHide, true)
+    assert.equal(layout.edgeLength, 1200)
+    setEdgeLength(184)
+
+    const outside = { x: area.x - 1, y: area.y - 1 }
+    const inside = { x: dock.tab.x + 8, y: dock.tab.y + 10 }
+    trackDock(outside, 1000)
+    trackDock(inside, 1100)
+    assert.ok(dock.folded)
+    trackDock(inside, 1300)
+    assert.equal(dock.folded, false)
+    assert.deepEqual(win.getBounds(), dock.full)
+    trackDock(outside, 1400)
+    assert.equal(dock.folded, false)
+    trackDock(outside, 2000)
+    assert.ok(dock.folded, 'leaving the dock folds it again')
+    await waitForTab()
+    await query(`document.querySelector('#edge-tab').click()`)
+    await probeWhen(`p => document.querySelector('#edge-tab').hidden`)
+    assert.deepEqual(win.getBounds(), dock.full)
+
+    await dragBy(centerX - rightX)
+    assert.equal(dock, null, 'dragging away cancels auto-hide')
+    assert.ok(Math.abs(win.getBounds().x - centerX) <= 1)
+    providers.codex.data.windows[0].usedPercent = 0
+    publish()
+    attachDock(original, area, 'top')
+    await waitForTab()
+    assert.equal(await query(`document.querySelector('.edge-value').textContent`), '100%')
+    assert.equal(win.getBounds().width, 184)
+    await captureSmokeOutput('dock-top')
+    setEdgeLength(80)
+    await probeWhen(`p => document.querySelector('#edge-tab').offsetWidth === 80`)
+    attachDock(original, area, 'bottom')
+    await waitForTab()
+    await captureSmokeOutput('dock-bottom')
+    providers.codex.error = '请求超时'
+    publish()
+    await probeWhen(`p => document.querySelector('.edge-label').textContent === '旧数据'`)
+    attachDock(original, area, 'left')
+    await waitForTab()
+    await captureSmokeOutput('dock-left')
+    const expanded = dock.full
+    menuTemplate().find(item => item.id === 'window').submenu.find(item => item.id === 'edgeAutoHide').click()
+    assert.equal(dock, null)
+    assert.equal(edgeAutoHide, false)
+    assert.deepEqual(win.getBounds(), expanded)
+  } finally {
+    detachDock()
+    edgeAutoHide = false
+    edgeLength = EDGE_LENGTH.initial
+    preferences = previousPreferences
+    locked = wasLocked
+    providers = previous
+    win.setBounds(original)
+    publish()
+  }
+}
+
 async function runDragSmoke() {
   const contents = win.webContents
   const query = (source) => contents.executeJavaScript(source)
@@ -1624,6 +1984,10 @@ async function runSmoke() {
   await reloadExtraProviders()
   await runSettingsSmoke()
   const items = menu().items
+  assert.ok(items.some(item => item.id === 'openDiagnostics'))
+  const settingsActions = settingsModel().items
+  assert.ok(settingsActions.some(item => item.id === 'quit'))
+  assert.ok(!settingsActions.some(item => item.id === 'openDiagnostics'))
   assert.equal(items.some(item => item.label === '配置 GLM API Key'), false)
   const glmMenu = items.find(item => item.label === '额外供应商').submenu.items.find(item => item.label === 'GLM Coding Plan')
   assert.ok(glmMenu.submenu.items.some(item => item.label === '配置 API'))
@@ -2167,6 +2531,7 @@ async function runSmoke() {
   expect('stale glm error', staleProbe.glm.error, '网络请求失败')
   expect('stale codex used', staleProbe.codex.used, 28)
   await runDragSmoke()
+  await runDockSmoke()
   queueLayoutSave()
   await saving
   assert.equal(storageError, false, 'layout can be saved in the user data directory')
@@ -3005,23 +3370,37 @@ async function runSmoke() {
   } else console.log('Quota Deck smoke passed')
 }
 
-// Hold a shared Windows handle until process exit. The Rust clients open
-// this same empty file with no sharing. Electron's own lock excludes its peers.
-let collectorHandle
+function observeWindow(window, surface) {
+  const contents = window.webContents
+  let lastRendererError
+  let lastRendererErrorAt = 0
+  contents.on('console-message', (event, level, _message, line, sourceId) => {
+    const details = typeof event?.level === 'string' ? event : null
+    const severity = details?.level ?? level
+    if (severity !== 'error' && severity !== 3) return
+    const source = diagnosticUrls.get(details?.sourceId ?? sourceId)
+    const lineNumber = source ? (details?.lineNumber ?? line) : undefined
+    const now = Date.now()
+    // Avoid writing every frame if a renderer enters an error loop.
+    if (now - lastRendererErrorAt < 10000) return
+    const fingerprint = source + ':' + lineNumber
+    if (fingerprint === lastRendererError && now - lastRendererErrorAt < 60000) return
+    diagnostics.write('renderer-error', { surface, source, line: lineNumber })
+    lastRendererError = fingerprint
+    lastRendererErrorAt = now
+  })
+  contents.on('render-process-gone', (_event, details) =>
+    diagnostics.write('renderer-exit', { surface, reason: details.reason, exitCode: details.exitCode }, true))
+  contents.on('did-fail-load', (_event, code, _description, _url, isMain) => {
+    if (isMain && code !== -3) diagnostics.write('page-load-failed', { surface, exitCode: code }, true)
+  })
+  contents.on('preload-error', (_event, _path, error) =>
+    diagnostics.write('preload-failed', { surface, ...errorDetails(error, diagnosticSources) }, true))
+  window.on('unresponsive', () => diagnostics.write('renderer-unresponsive', { surface }, true))
+  window.on('responsive', () => diagnostics.write('renderer-responsive', { surface }))
+}
+
 async function start() {
-  if (process.platform === 'win32' && !smoke && !demo) {
-    try {
-      await fs.mkdir(app.getPath('userData'), { recursive: true })
-      collectorHandle = await fs.open(path.join(app.getPath('userData'), 'quota-collector.lock'), 'a+')
-    } catch (error) {
-      const busy = error.code === 'EBUSY'
-      dialog.showErrorBox('Quota Deck', busy
-        ? '另一个版本正在采集。请从托盘退出该版本后再启动。'
-        : '无法锁定采集目录，已暂停查询。请检查数据目录的权限。')
-      app.exit(busy ? 0 : 1)
-      return
-    }
-  }
   let saved = null
   if (!demo || smoke) {
     try { displayOverrides = await displayStore.load(); displaySettingsReady = true } catch { displaySettingsError = true }
@@ -3037,6 +3416,8 @@ async function start() {
   settingsView = normalizeSettingsView(saved?.settingsView)
   alwaysOnTop = saved?.alwaysOnTop !== false
   locked = saved?.locked === true
+  edgeAutoHide = saved?.edgeAutoHide === true
+  edgeLength = normalizeEdgeLength(saved?.edgeLength)
   preferences = normalizePreferences(duplicateGlmExample && saved?.preferences ? migrateGlmExamplePreferences(saved.preferences) : saved?.preferences, extraIds())
   intervalMinutes = INTERVAL_CHOICES.includes(saved?.intervalMinutes)
     ? saved.intervalMinutes
@@ -3073,26 +3454,22 @@ async function start() {
   // 新任务栏会重新登记所有可见窗口（托盘图标由 Chromium 自行恢复），所以定期重申，
   // 让托盘始终是唯一入口。
   win.on('show', maintainWindowFlags)
+  win.on('show', () => diagnostics.write('window-shown'))
+  win.on('hide', () => diagnostics.write('window-hidden'))
   setInterval(maintainWindowFlags, TASKBAR_REASSERT_MS).unref()
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   win.webContents.on('will-navigate', (event) => event.preventDefault())
-  // 渲染进程的警告／错误与崩溃原因进主进程日志，便于真实模式排障。
-  win.webContents.on('console-message', (event) => {
-    const level = event?.level ?? event?.sender?.level
-    const message = event?.message ?? event?.sender?.message
-    // 0/1 是 info 与 warning，2/3 是 error 与 warning（旧签名）。
-    if ((Number.isFinite(level) && level >= 2) || String(message).includes('Uncaught'))
-      console.log(`[renderer] ${message}`)
-  })
-  win.webContents.on('render-process-gone', (_event, details) =>
-    console.error(`renderer gone: ${details.reason}`)
-  )
-  win.webContents.on('did-fail-load', (_event, code, description, url, isMain) => {
-    if (isMain) console.error(`load failed ${code} ${description} ${url}`)
-  })
+  observeWindow(win, 'widget')
   win.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) =>
     callback(false)
   )
+  function refitDock() {
+    if (!dock || win.isDestroyed() || shutdownStarted) return
+    const area = screen.getDisplayMatching(dock.full).workArea
+    attachDock(dock.full, area, dock.edge, dock.folded)
+  }
+  screen.on('display-removed', refitDock)
+  screen.on('display-metrics-changed', refitDock)
   win.on('move', scheduleSave)
   win.on('resize', scheduleSave)
   win.on('blur', () => {
@@ -3128,6 +3505,7 @@ async function start() {
   })
   ipcMain.on('settings:adjust', (event, key, value) => {
     if (!fromSettings(event) || shutdownStarted || typeof key !== 'string') return
+    if (key === 'edgeLength') return setEdgeLength(value)
     if (Object.hasOwn(TUNING_RANGES, key)) {
       const tuning = normalizeTuning({ [key]: value }, preferences.tuning)
       if (tuning[key] === preferences.tuning[key]) return
@@ -3218,8 +3596,11 @@ async function start() {
   ipcMain.on('glm-key:cancel', (event) => {
     if (fromKeyDialog(event)) keyDialog.close()
   })
+  ipcMain.on('quota:expand-dock', event => {
+    if (fromWindow(event)) expandDock(600)
+  })
   ipcMain.on('quota:move-start', (event) => {
-    if (!fromWindow(event) || locked) return
+    if (!fromWindow(event) || locked || dock?.folded) return
     stopGesture()
     gesture = {
       edge: null,
@@ -3231,7 +3612,7 @@ async function start() {
   ipcMain.on('quota:resize-start', (event, edge) => {
     if (
       !fromWindow(event) ||
-      locked ||
+      locked || dock?.folded ||
       !['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].includes(edge)
     )
       return
@@ -3249,6 +3630,12 @@ async function start() {
     const point = screen.getCursorScreenPoint()
     const dx = point.x - gesture.point.x
     const dy = point.y - gesture.point.y
+    if (!gesture.moved) {
+      if (!dx && !dy) return
+      if (dock && !gesture.edge && Math.hypot(dx, dy) < 4) return
+      gesture.moved = true
+      detachDock()
+    }
     const bounds = gesture.edge
       ? resizeBounds(
           gesture.bounds,
@@ -3261,7 +3648,7 @@ async function start() {
     win.setBounds(bounds)
   })
   ipcMain.on('quota:gesture-end', (event) => {
-    if (fromWindow(event)) stopGesture()
+    if (fromWindow(event)) stopGesture(true)
   })
   if (!smoke || app.isPackaged) {
     tray = new Tray(process.platform === 'win32'
@@ -3272,11 +3659,16 @@ async function start() {
     tray.on('right-click', () => menu().popup())
   }
   await win.loadFile(path.join(__dirname, 'index.html'))
+  diagnostics.write('ready')
   publish()
   if (!smoke) {
     if (!demo && persistentApprovals) for (const config of [glmConfig, ...extraProviders]) await restoreExtraApproval(config)
     if (shutdownStarted) return
     show()
+    if (edgeAutoHide && saved?.dockEdge) {
+      const bounds = win.getBounds()
+      attachDock(bounds, screen.getDisplayMatching(bounds).workArea, saved.dockEdge)
+    }
     scheduleNextRefresh()
     void refresh()
   } else {
@@ -3296,6 +3688,17 @@ async function start() {
 
 if (!smoke && !app.requestSingleInstanceLock()) app.quit()
 else {
+  diagnostics.start({
+    mode: smoke ? 'smoke' : demo ? 'demo' : 'app',
+    appVersion: app.getVersion(), electronVersion: process.versions.electron,
+    platform: process.platform, arch: process.arch
+  })
+  // Use the monitor, not an exception handler that changes fatal-error behavior.
+  process.on('uncaughtExceptionMonitor', (error, origin) =>
+    diagnostics.write('main-uncaught', { origin, ...errorDetails(error, diagnosticSources) }, true))
+  app.on('child-process-gone', (_event, details) =>
+    diagnostics.write('child-exit', { type: details.type, reason: details.reason, exitCode: details.exitCode, systemErrorCode: details.systemErrorCode }, true))
+  app.once('quit', (_event, exitCode) => diagnostics.finish(process.exitCode || exitCode))
   app.on('second-instance', () => {
     if (win) show()
   })
@@ -3303,6 +3706,7 @@ else {
     .whenReady()
     .then(start)
     .catch((error) => {
+      diagnostics.write('startup-failed', errorDetails(error, diagnosticSources), true)
       console.error('Quota Deck failed to start. Check the Electron runtime.')
       if (smoke) console.error(error)
       process.exitCode = 1
@@ -3317,6 +3721,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (shutdownStarted) return
   shutdownStarted = true
+  diagnostics.write('quit-requested')
   const retainedApprovals = [...approvedExtras.entries()].map(([id, approval]) => ({ id, approval, securityRevision: extraSecurityRevisions.get(id) || 0 }))
   const refreshJobs = [...extraRefreshes.values()].map(job => job.promise)
   for (const id of new Set([...approvedExtras.keys(), ...pendingExtras.keys(), ...automaticExtraRefreshes.keys()])) revokeExtra(id, { persist: false })
@@ -3340,6 +3745,7 @@ app.on('before-quit', (event) => {
       try { await waitForAllApprovalRevocations() } catch { approvalFailed = true }
     }
     if (approvalFailed) {
+      diagnostics.write('quit-blocked')
       shutdownStarted = false
       publish()
       const options = { type: 'error', message: '无法安全保存供应商授权，应用未退出', detail: '请修复用户数据目录权限，重试撤销或授权后再退出。' }

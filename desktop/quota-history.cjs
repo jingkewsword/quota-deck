@@ -182,7 +182,7 @@ function consumptionProfile(samples, win, tuning) {
     inSampleWindow(p.t, p.resetAt, p.periodMs)
   const latest = samples.findLast(matches)
   const dayMs = 24 * HOUR_MS
-  if (!latest || latest.t - samples.find(matches).t < dayMs) return null
+  if (!latest) return null
 
   const cutoff = latest.t - tuning.historyDays * dayMs
   const slotMs = 5 * 60000
@@ -190,7 +190,6 @@ function consumptionProfile(samples, win, tuning) {
   const used = new Float64Array(count)
   const hours = new Float64Array(count)
   let previous
-  let observedMs = 0
   for (const sample of samples) {
     if (sample.id !== win.id || sample.periodMs !== win.periodMs) continue
     const prior = previous
@@ -201,7 +200,6 @@ function consumptionProfile(samples, win, tuning) {
         sample.interval > MAX_INTERVAL_MS || dt <= 0 || dt > sample.interval * tuning.gapFactor ||
         sample.x > prior.x || Math.abs(sample.resetAt - prior.resetAt) > WINDOW_TOLERANCE_MS) continue
     const from = Math.max(prior.t, cutoff)
-    observedMs += sample.t - from
     for (let t = from; t < sample.t;) {
       const end = Math.min(sample.t, (Math.floor(t / slotMs) + 1) * slotMs)
       const mid = (t + end) / 2
@@ -216,8 +214,8 @@ function consumptionProfile(samples, win, tuning) {
   }
 
   const total = used.reduce((sum, value) => sum + value, 0)
-  // 离线时段和重置边界不计入有效观测。沿用旧版至少 24 小时实测的门槛。
-  if (observedMs < dayMs || !(total > 0)) return null
+  // 只要有效采样区间内有消耗，就按已有记录预测。
+  if (!(total > 0)) return null
   const mean = total / hours.reduce((sum, value) => sum + value, 0)
   // 环形距离使午夜两侧相邻。附近没有观测的时段回退到全局均值。
   const kernel = Array.from({ length: count }, (_, i) => {

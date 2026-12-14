@@ -1,0 +1,67 @@
+#tooltip { white-space:pre-line }
+.rust-history-note { color:inherit; text-align:center; font-size:11px; padding:4px }
+#footer .footer-actions button:first-child { min-width:32px }
+.settings dialog {
+  color:inherit; background:rgb(var(--panel-rgb)); border:1px solid var(--card-border);
+  border-radius:14px; width:min(410px,calc(100% - 34px)); max-height:calc(100% - 40px);
+  overflow:auto; padding:18px; box-shadow:0 12px 44px #0004
+}
+.settings dialog::backdrop {background:#0004}
+.settings dialog {
+  scrollbar-width:thin;
+  scrollbar-color:rgb(var(--ink-rgb) / .22) transparent;
+  overscroll-behavior:contain;
+}
+/* WebView2: the standard non-auto properties override scrollbar pseudo-elements. */
+@supports selector(::-webkit-scrollbar) {
+  .settings dialog {scrollbar-width:auto;scrollbar-color:auto}
+  .settings dialog::-webkit-scrollbar {width:6px;height:6px}
+  .settings dialog::-webkit-scrollbar-button {display:none;width:0;height:0}
+  .settings dialog::-webkit-scrollbar-track,
+  .settings dialog::-webkit-scrollbar-corner {background:transparent}
+  .settings dialog::-webkit-scrollbar-thumb {background:rgb(var(--ink-rgb) / .22);border-radius:99px}
+  .settings dialog::-webkit-scrollbar-thumb:hover {background:rgb(var(--ink-rgb) / .4)}
+}
+.settings dialog .dialog-actions,
+.settings dialog .dialog-buttons {
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;
+}
+.settings dialog .dialog-actions {margin-top:16px;padding-top:14px;border-top:1px solid var(--card-border)}
+.settings dialog .dialog-buttons {margin-inline-start:auto}
+.settings dialog .dialog-actions .action {
+  min-height:34px;min-width:68px;padding:7px 14px;border-radius:8px;
+  font-size:13px;font-weight:500;white-space:normal;overflow-wrap:anywhere;
+}
+.settings dialog .dialog-actions .dialog-save {
+  background:var(--green);color:rgb(var(--panel-rgb));border-color:transparent;font-weight:650;
+}
+.settings dialog .dialog-actions .dialog-save:enabled:hover {
+  background:color-mix(in srgb,var(--green) 88%,var(--foreground));
+}
+.settings dialog .dialog-actions .dialog-clear {
+  margin-inline-end:auto;padding-inline:6px;background:transparent;border-color:transparent;
+  color:color-mix(in srgb,var(--red) 85%,var(--muted));
+}
+.settings dialog .dialog-actions .dialog-clear:enabled:hover {
+  color:var(--red);background:color-mix(in srgb,var(--red) 10%,transparent);
+}
+.settings dialog .dialog-actions .action:focus-visible {outline:2px solid var(--green);outline-offset:3px}
+.settings dialog label {display:grid;grid-template-columns:6em minmax(0,1fr);gap:8px;align-items:center;margin-block:9px}
+.settings dialog small {display:block;margin:12px 0;line-height:1.6;overflow-wrap:anywhere}
+.settings dialog input,.settings dialog select {font:inherit;color:inherit;border:1px solid var(--card-border);background:rgb(var(--panel-rgb));border-radius:7px;padding:7px;min-width:0}
+.settings dialog .actions,.settings .choices {flex-wrap:wrap}
+.settings-notice {position:fixed;bottom:12px;left:5%;right:5%;text-align:center;background:rgb(var(--panel-rgb));padding:10px;border:1px solid var(--card-border);border-radius:10px}
+
+.week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
+.week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
+.week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
+.actual-pace {color:#74b5ff}
+.target-pace {color:#e5bd72;margin-inline-start:7px}
+body[data-theme=light] .actual-pace {color:#1564ad}
+body[data-theme=light] .target-pace {color:#936115}
+.chart-caption {align-items:baseline;flex-wrap:wrap}
+.chart-caption .chart-value {margin-left:auto}
+.chart-gap-line.chart-backfill {stroke-dasharray:2 1.5}
+.chart-credit-mean {stroke:#d39a39;stroke-opacity:.58;stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
+.chart-recommended {stroke-opacity:.85}
+.provider-card.dragging {position:relative;z-index:5;will-change:transform}

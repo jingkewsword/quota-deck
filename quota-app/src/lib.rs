@@ -4,6 +4,8 @@
 pub mod refresh;
 #[cfg(feature = "providers")]
 pub mod collector;
+#[cfg(feature = "providers")]
+mod follow;
 pub mod supplier;
 
 use chrono::{DateTime, Datelike, Local};
