@@ -1,0 +1,174 @@
+name: Quota Deck Tauri
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+            arch: x86_64
+          - platform: macos-arm64
+            runner: macos-15
+            arch: arm64
+          - platform: macos-x64
+            runner: macos-15-intel
+            arch: x86_64
+    defaults:
+      run:
+        working-directory: tauri-desktop
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+      - name: Verify package versions and tag
+        shell: bash
+        run: node ../scripts/check-tauri-release.mjs
+      - name: Test renderer and bridge
+        run: node --test web/bridge.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs
+      - name: Test macOS core and desktop
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          keychain="$RUNNER_TEMP/quota-deck-ci.keychain-db"
+          password=$(uuidgen)
+          old_default=$(security default-keychain -d user | sed -E 's/^[[:space:]]*"([^"]*)" *$/\1/')
+          old_search=()
+          while IFS= read -r k; do old_search+=("$k"); done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"([^"]*)" *$/\1/')
+          cleanup() {
+            security default-keychain -d user -s "$old_default"
+            security list-keychains -d user -s "${old_search[@]}"
+            security delete-keychain "$keychain"
+          }
+          security create-keychain -p "$password" "$keychain"
+          trap cleanup EXIT
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "${old_search[@]}"
+          security default-keychain -d user -s "$keychain"
+          unset password
+          cargo test --locked --manifest-path ../rust-core/Cargo.toml --features providers
+          cargo test --locked --bin quota-deck-tauri
+      - name: Test Windows desktop
+        if: runner.os == 'Windows'
+        run: cargo test --locked --bin quota-deck-tauri
+      - name: Build the Tauri installer
+        shell: bash
+        run: npx --yes @tauri-apps/cli@2.13.0 build --ci -- --locked
+      - name: Install the Windows package and check WebView startup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = node -p "require('./tauri.conf.json').version"
+          $pkg = @(Get-ChildItem target/release/bundle/nsis -Filter '*-setup.exe')
+          if ($pkg.Count -ne 1) { throw 'Expected one NSIS package' }
+          $scratch = Join-Path $env:RUNNER_TEMP ('qd-tauri-' + [guid]::NewGuid())
+          $install = Join-Path $scratch 'app'
+          New-Item -ItemType Directory $scratch | Out-Null
+          $env:QUOTA_DECK_HOME_DIR = $scratch
+          $env:CODEX_HOME = $scratch
+          $env:QUOTA_DECK_USER_DATA_DIR = $scratch
+          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $scratch 'webview'
+          Remove-Item Env:GLM_API_KEY,Env:OPENAI_API_KEY,Env:CODEX_ACCESS_TOKEN -ErrorAction SilentlyContinue
+          $p = Start-Process $pkg[0].FullName -ArgumentList "/S /D=$install" -WindowStyle Hidden -PassThru
+          if (!$p.WaitForExit(120000)) { $p.Kill($true); throw 'NSIS installer timed out' }
+          if ($p.ExitCode -ne 0) { throw "NSIS installer exited $($p.ExitCode)" }
+          node ../scripts/smoke-tauri-package.mjs (Join-Path $install 'quota-deck-tauri.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory ../release-packages -Force | Out-Null
+          Copy-Item $pkg[0].FullName "../release-packages/Quota-Deck-$version-windows-x64-setup.exe"
+      - name: Mount the macOS package and check its WebView startup
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          version=$(node -p "require('./tauri.conf.json').version")
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          shopt -s nullglob
+          dmg=(target/release/bundle/dmg/*.dmg)
+          test "${#dmg[@]}" = 1
+          scratch=$(mktemp -d)
+          mount="$scratch/mount"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "${dmg[0]}"
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/Quota Deck.app"
+          plist="$app/Contents/Info.plist"
+          bin="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$plist")"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist")" = "$version"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$plist")" = io.github.moyf.quota-deck-rust
+          test "$(lipo -archs "$bin")" = "$EXPECTED_ARCH"
+          codesign --verify --deep --strict "$app"
+          unset GLM_API_KEY OPENAI_API_KEY CODEX_ACCESS_TOKEN
+          export QUOTA_DECK_HOME_DIR="$scratch/profile"
+          export QUOTA_DECK_USER_DATA_DIR="$scratch/profile"
+          export CODEX_HOME="$scratch/codex"
+          node ../scripts/smoke-tauri-package.mjs "$bin"
+          mkdir -p ../release-packages
+          cp "${dmg[0]}" "../release-packages/Quota-Deck-$version-$PLATFORM.dmg"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: quota-deck-tauri-${{ matrix.platform }}
+          path: release-packages/Quota-Deck-*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check that the release commit belongs to main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: quota-deck-tauri-*
+          path: packages
+          merge-multiple: true
+      - name: Publish only once all three Tauri installers pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          windows="packages/Quota-Deck-$version-windows-x64-setup.exe"
+          arm="packages/Quota-Deck-$version-macos-arm64.dmg"
+          intel="packages/Quota-Deck-$version-macos-x64.dmg"
+          test -s "$windows" && test -s "$arm" && test -s "$intel"
+          awk -v version="$version" '
+            index($0, "## [" version "] ") == 1 { found++; notes=1; next }
+            /^## / { notes=0 }
+            notes { print }
+            END { if (found != 1) exit 1 }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+          gh release create "$GITHUB_REF_NAME" "$windows" "$arm" "$intel" \
+            --verify-tag --title "Quota Deck $GITHUB_REF_NAME" --notes-file release-notes.md

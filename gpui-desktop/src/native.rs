@@ -132,19 +132,40 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 fn profile() -> Result<PathBuf, &'static str> {
-    let (var, suffix) = if std::env::var_os("QUOTA_DECK_USER_DATA_DIR").is_some() {
-        ("QUOTA_DECK_USER_DATA_DIR", None)
-    } else {
-        ("APPDATA", Some("quota-deck-community"))
-    };
-    let p = std::env::var_os(var)
-        .map(PathBuf::from)
+    profile_path(
+        std::env::var_os("QUOTA_DECK_USER_DATA_DIR").map(PathBuf::from),
+        dirs::data_local_dir,
+    )
+}
+
+// The collector lock, read-only feed and samples must resolve to the same
+// profile as the Windows Tauri host. Keep UI preferences separate.
+fn profile_path(
+    custom: Option<PathBuf>,
+    local: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, &'static str> {
+    custom
+        .or_else(|| local().map(|p| p.join("io.github.moyf.quota-deck-rust").join("profile")))
         .filter(|p| p.is_absolute())
-        .ok_or("原版数据目录无效")?;
-    Ok(match suffix {
-        Some(s) => p.join(s),
-        None => p,
-    })
+        .ok_or("额度数据目录必须为绝对路径")
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::profile_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn shares_tauri_profile_and_respects_explicit_overrides() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../../tauri-desktop/tauri.conf.json")).unwrap();
+        let root = PathBuf::from(r"C:\fixture\Local");
+        let expected = root.join(conf["identifier"].as_str().unwrap()).join("profile");
+        assert_eq!(profile_path(None, || Some(root)).unwrap(), expected);
+        let custom = PathBuf::from(r"D:\fixture\shared");
+        assert_eq!(profile_path(Some(custom.clone()), || None).unwrap(), custom);
+        assert!(profile_path(Some("relative".into()), || Some(expected)).is_err());
+    }
 }
 fn settings_path() -> Option<PathBuf> {
     let root = PathBuf::from(std::env::var_os("APPDATA")?);

@@ -551,6 +551,10 @@ impl SettingsPanel {
                     .text_color(muted)
                     .child(self.form.glm_status.clone()),
             )
+            .when(!self.fixture, |el| {
+                el.child(div().text_size(px(12.)).text_color(muted)
+                    .child("与 Tauri 共用本机 Key。更换或忘记会同时影响两端。"))
+            })
             .child(Input::new(&self.form.glm_key).content_type(InputContentType::Password))
             .child(
                 div().flex().flex_wrap().gap(px(8.)).children(

@@ -2,6 +2,7 @@
 
 const format = window.QuotaFormat
 const surface = document.querySelector('#surface')
+const edgeTab = document.querySelector('#edge-tab')
 const cards = document.querySelector('#cards')
 const footerText = document.querySelector('#footer-text')
 const refreshButton = document.querySelector('#refresh')
@@ -89,6 +90,12 @@ function prefs() {
   )
 }
 
+// 只切换显示口径，告警色和历史图始终使用原始用量。
+function displayPercent(usedPercent) {
+  const used = Math.min(100, Math.max(0, usedPercent))
+  return prefs().showRemaining ? 100 - used : used
+}
+
 // 折叠时标题行右侧的摘要：主窗口百分比，离线或无数据时降级显示。
 function providerSummary(provider) {
   if (!provider) return { text: '…', level: null }
@@ -97,7 +104,7 @@ function providerSummary(provider) {
   const window = data?.tokenWindow || data?.windows?.[0]
   if (!window) return { text: '—', level: null }
   return {
-    text: `${Math.round(window.usedPercent)}%`,
+    text: `${Math.round(displayPercent(window.usedPercent))}%`,
     level: format.levelForUsed(window.usedPercent)
   }
 }
@@ -416,14 +423,15 @@ function windowBlock(win, now, options = {}) {
   // 按天显示只对周窗口有意义：切成 7 个时间块，下方逐块标日期。
   const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS
   if (daily) node.classList.add('window-daily')
+  const percent = displayPercent(win.usedPercent)
   const head = el('div', 'window-head')
   head.append(
     el('span', 'window-label', win.label),
-    el('span', 'window-percent', `${Math.round(win.usedPercent)}%`)
+    el('span', 'window-percent', `${Math.round(percent)}%`)
   )
   const bar = el('div', 'bar')
   const fill = el('div', 'bar-fill')
-  fill.style.width = `${Math.min(100, Math.max(0, win.usedPercent))}%`
+  fill.style.width = `${percent}%`
   bar.append(fill)
   // 时间进度预估层：按窗口已流逝比例推算的预期用量位置。
   if (node.dataset.resetAt && node.dataset.periodMs) bar.append(el('div', 'bar-expected'))
@@ -754,10 +762,55 @@ function applyAppearance({ fontSize, cardOpacity }) {
   document.body.style.setProperty('--card-alpha', String(cardOpacity / 100))
 }
 
+function updateEdgeTab(now = Date.now()) {
+  if (!state || edgeTab.hidden) return
+  const visible = prefs().order.filter(id => prefs().visible.includes(id))
+  const ids = visible.includes('codex') ? ['codex', ...visible.filter(id => id !== 'codex')] : visible
+  let label = '额度'
+  let value = '—'
+  let percent = 0
+  let level = 'unknown'
+  const meter = edgeTab.querySelector('.edge-meter')
+  meter.replaceChildren()
+  for (const id of ids) {
+    const provider = state.providers?.[id]
+    const data = provider?.data
+    const weekly = data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
+    const quota = weekly ?? data?.tokenWindow ?? data?.windows?.[0]
+    if (!Number.isFinite(quota?.usedPercent)) continue
+    percent = displayPercent(quota.usedPercent)
+    level = format.levelForUsed(quota.usedPercent)
+    const metric = prefs().showRemaining ? '余量' : '用量'
+    label = provider.error ? '旧数据' : weekly ? '周' + metric : metric
+    value = Math.round(percent) + '%'
+    const { resetAt, periodMs } = quota
+    const elapsed = format.expectedPercent(resetAt, periodMs, now)
+    if (elapsed != null) {
+      if (periodMs === 7 * format.DAY_MS) {
+        for (const { end } of format.daySegments(resetAt, periodMs).slice(0, -1)) {
+          const mark = el('span', 'edge-day')
+          mark.style.left = format.expectedPercent(resetAt, periodMs, end) + '%'
+          meter.append(mark)
+        }
+      }
+      const cursor = el('span', 'edge-now')
+      cursor.style.left = elapsed + '%'
+      meter.append(cursor)
+    }
+    break
+  }
+  edgeTab.querySelector('.edge-label').textContent = label
+  edgeTab.querySelector('.edge-value').textContent = value
+  edgeTab.dataset.level = level
+  edgeTab.style.setProperty('--edge-percent', percent + '%')
+  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quota Deck')
+}
+
 function render(next) {
   state = next
   const now = Date.now()
   document.body.classList.toggle('locked', state.locked)
+  document.body.classList.toggle('show-remaining', prefs().showRemaining === true)
   document.body.dataset.theme = state.resolvedTheme ?? (prefs().theme === 'light' ? 'light' : 'dark')
   lockButton.setAttribute('aria-pressed', String(state.locked))
   lockButton.dataset.tooltip = state.locked ? '解锁位置和大小' : '锁定位置和大小'
@@ -765,6 +818,7 @@ function render(next) {
   document.body.classList.toggle('refreshing', state.refreshing === true)
   document.body.dataset.demo = String(state.demo)
   applyAppearance(state.appearance)
+  updateEdgeTab()
   document.title = state.demo ? 'Quota Deck · 演示' : 'Quota Deck'
   const order = prefs().order
   const visible = prefs().visible || []
@@ -813,6 +867,7 @@ function renderFooter(now) {
 function tick() {
   if (!state) return
   const now = Date.now()
+  updateEdgeTab(now)
   for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)
   for (const node of cards.querySelectorAll('.history-period')) updateTimeProgress(node, now)
   renderFooter(now)
@@ -876,7 +931,7 @@ window.addEventListener('pointermove', (event) => {
   }
   window.quotaDeck.gestureStep()
 })
-for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+for (const type of ['pointerup', 'pointercancel']) {
   window.addEventListener(type, (event) => {
     if (windowGesture?.pointerId === event.pointerId) endWindowGesture()
   })
@@ -896,6 +951,18 @@ surface.addEventListener('pointerdown', (event) => {
   beginWindowGesture(event, handle || surface, { edge: handle?.dataset.edge })
 })
 
+edgeTab.addEventListener('click', () => window.quotaDeck.expandDock())
+window.quotaDeck.onDock(({ edge, folded, length }) => {
+  edgeTab.style.setProperty('--edge-length', length + 'px')
+  hideTooltip()
+  if (edge) document.body.dataset.dock = edge
+  else delete document.body.dataset.dock
+  document.body.classList.toggle('folded', folded)
+  surface.inert = folded
+  edgeTab.hidden = !folded
+  if (folded) updateEdgeTab()
+  else tick()
+})
 window.quotaDeck.onAppearance(values => {
   if (state) state.appearance = values
   applyAppearance(values)

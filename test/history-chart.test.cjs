@@ -363,7 +363,9 @@ test('同时段曲线学习每日高峰，按非整日剩余时间分配额度',
   assert.ok(Math.abs(area - 17) < 1e-9)
   assert.deepEqual(predictedRates(profile, end, end, 17), [])
   assert.deepEqual(predictedRates(profile, now, end, 0), [[now,0],[end,0]])
-  assert.equal(buildSeries(samples.slice(0, 20), win, true).rateProfile, null)
+  const partial = buildSeries(samples.slice(0, 20), win, true).rateProfile
+  assert.ok(partial)
+  assert.ok(rateAtHour(partial, 6) > rateAtHour(partial, 16))
   assert.deepEqual(predictedRates(null, now, now + 2 * hour, 17), [[now,8.5],[now + 2 * hour,8.5]])
 })
 
@@ -420,15 +422,21 @@ test('余额预测不把前一周期的最后一个点算入新周期', () => {
   assert.equal(buildSeries(samples, current).forecastRate, 12)
 })
 
-test('跨天不等于有效观测一天：只有五分钟实际观测时回退均摊', () => {
+test('只有五分钟有效消耗也能预测，离线时段的余额下降不计入速率', () => {
   const hour = 3600000
   const window = { ...win, periodMs: 168 * hour, resetAt: 168 * hour }
   const samples = [[0, 99], [5 * minute, 98], [27 * hour, 87]].map(([t, x]) =>
     ({ ...window, t, x, interval: 5 * minute }))
-  assert.equal(buildSeries(samples, window, true).rateProfile, null)
+  for (const data of [samples.slice(0, 2), samples]) {
+    const profile = buildSeries(data, window, true).rateProfile
+    assert.ok(profile)
+    assert.ok(profile.every(rate => Math.abs(rate - 12) < 1e-9))
+  }
+  assert.equal(buildSeries(samples.slice(0, 1), window, true).rateProfile, null)
+  assert.equal(buildSeries(samples.map(p => ({ ...p, x: 99 })), window, true).rateProfile, null)
 })
 
-test('10 分钟采样恰好覆盖 24 小时可建模，不足一毫秒时回退', () => {
+test('10 分钟采样在满 24 小时前后都可预测', () => {
   const hour = 3600000
   const win = { id: 'week', periodMs: 168 * hour, resetAt: 168 * hour }
   const points = Array.from({ length: 145 }, (_, i) => ({
@@ -436,7 +444,7 @@ test('10 分钟采样恰好覆盖 24 小时可建模，不足一毫秒时回退'
   }))
   assert.ok(buildSeries(points, win, true).rateProfile)
   points.at(-1).t--
-  assert.equal(buildSeries(points, win, true).rateProfile, null)
+  assert.ok(buildSeries(points, win, true).rateProfile)
 })
 
 test('异常历史的未来时间、超长间隔、超大行和其他账号均被跳过', async t => {

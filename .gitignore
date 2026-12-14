@@ -1,5 +1,7 @@
 node_modules/
 dist/
+/tauri-desktop/target/
+/tauri-desktop/gen/
 .env
 *.log
 .env.*
@@ -10,7 +12,7 @@ dist/
 /rust-core/target/
 /quota-model/target/
 /rust-forecast/target/
-/gpui-desktop/target/
-/gpui-desktop/preview/
 
 /quota-app/target/
+/gpui-desktop/target/
+/gpui-desktop/preview/

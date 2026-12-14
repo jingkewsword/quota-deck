@@ -431,6 +431,8 @@ impl Render for SettingsPanel {
         let suppliers = div().flex_none().flex().flex_col().gap(px(12.)).p(px(16.))
             .rounded(px(12.)).border_1().border_color(line).bg(panel_bg)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(if self.sources.is_empty() {"添加自定义供应商"} else {"自定义供应商"}))
+            .when(!self.fixture, |el| el.child(div().text_size(px(12.)).text_color(muted)
+                .child("与 Tauri 共用配置和授权。删除或撤销会同时影响两端。")))
             .when(!self.sources.is_empty(), |el| el.child(div().flex().child(
                 div().id("new-supplier").role(Role::Button).aria_label("添加供应商").cursor_pointer()
                     .rounded(px(7.)).border_1().border_color(accent).text_color(accent).px(px(10.)).py(px(5.)).child("＋ 添加供应商")

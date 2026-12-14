@@ -6,8 +6,8 @@ own a window, renderer, or packaging workflow. Enable `providers` for network
 services; parsers and history contracts are available independently.
 
 Run the headless contract tests with `cargo test --locked --features providers`.
-The Windows-specific checks use isolated synthetic fixtures. The data directory,
-credential targets, and JSONL format remain unchanged.
+The Windows-specific checks use isolated synthetic fixtures. Use the existing Quota Deck data directory and JSONL format. The optional
+Rust client has its own credential targets under io.github.moyf.quota-deck-rust.
 
 ## Shared model boundary
 
@@ -19,7 +19,7 @@ On Windows the updated clients elect one collector per profile. Other windows fo
 - [quota-model](../quota-model/) normalizes observations, validates history, and computes measured usage.
 - [rust-forecast](../rust-forecast/) owns all estimates, including balance, depletion, backfill and rate guidance.
 - [quota-app](../quota-app/) coordinates refresh, scoped sample collection and analysis for both desktops.
-- Hosts own user interaction, timers, rendering and IPC. Raw history stays in Rust.
+- Hosts own user interaction, timers, rendering and IPC. Raw history stays in Rust. The Codex reader considers up to 56 days for weekly learning, bounded by the final 64 MiB and 80,641 scoped rows. The on-disk format and seven-day quota window limit are unchanged.
 
 ## Compatibility and failure handling
 

@@ -1,25 +1,15 @@
 name: Quota Deck GPUI
 on:
-  push:
-    branches: [main, 'integration/rust-gpui']
-    paths:
-      - 'gpui-desktop/**'
-      - 'rust-core/**'
-      - 'quota-model/**'
-      - 'quota-app/**'
-      - 'rust-forecast/**'
-      - 'assets/icon.ico'
-      - 'assets/icon.png'
-      - 'LICENSE'
-      - '.github/workflows/quota-deck-gpui.yml'
+  workflow_dispatch:
   pull_request:
-    branches: [main, 'integration/rust-gpui', 'split/rust-core']
+    branches: [main]
     paths:
       - 'gpui-desktop/**'
       - 'rust-core/**'
       - 'quota-model/**'
       - 'quota-app/**'
       - 'rust-forecast/**'
+      - 'tauri-desktop/tauri.conf.json'
       - 'assets/icon.ico'
       - 'assets/icon.png'
       - 'LICENSE'
@@ -93,12 +83,11 @@ jobs:
           $env:CODEX_HOME = $scratch
           $env:QUOTA_DECK_USER_DATA_DIR = $scratch
           Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
-          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -PassThru
+          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
           if (!$p.WaitForExit(25000)) { Stop-Process -Id $p.Id -Force; throw 'GPUI window smoke timed out' }
           if ($p.ExitCode -ne 0) { throw "GPUI smoke failed: $($p.ExitCode)" }
           if (Test-Path $scratch) { throw 'Demo unexpectedly wrote to the profile' }
       - name: Upload the single portable executable
-        if: github.event_name == 'push'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: quota-deck-gpui-win-x64

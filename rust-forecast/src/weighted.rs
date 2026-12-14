@@ -1,11 +1,11 @@
-//! Local-time, recency-weighted guidance adapted from Hanekit's Quota Deck PR 14.
+//! Local-time, recency-weighted guidance adapted from Hanekit's Quota Deck PRs 14 and 18.
 //! Split elapsed time before converting each midpoint to the local clock.
 use super::{DAY, HOUR, Sample, Window, local_hour};
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 
 const SLOT: i64 = 5 * 60_000;
-const COUNT: usize = (DAY / SLOT) as usize;
+pub(super) const COUNT: usize = (DAY / SLOT) as usize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -75,6 +75,8 @@ pub(super) struct Distribution {
     pub all: Slots,
     pub groups: [Slots; 2],
     pub recent_rate: Option<f64>,
+    pub calendar: super::weekly::Calendar,
+    pub recent_days: Option<Box<Slots>>,
 }
 
 pub(super) fn collect<T: TimeZone>(
@@ -90,10 +92,15 @@ pub(super) fn collect<T: TimeZone>(
             .filter(|r| r.window.id == win.id && r.window.period == win.period && r.t <= now)
     };
     let latest = matching().next_back()?.t;
-    if !adaptive && latest - matching().next()?.t < DAY {
-        return None;
-    }
-    let cutoff = latest - i64::from(opts.history_days.clamp(1, 28)) * DAY;
+    let anchor = if adaptive { now } else { latest };
+    let cutoff = anchor - i64::from(opts.history_days.clamp(1, 28)) * DAY;
+    let mut recent_days = adaptive.then(|| Box::new(Slots::new()));
+    let mut calendar = super::weekly::Calendar::default();
+    let start = if adaptive {
+        now - 8 * super::WEEK
+    } else {
+        cutoff
+    };
     let half_life = opts.half_life_days.clamp(0.5, 14.) * DAY as f64;
     if !half_life.is_finite() {
         return None;
@@ -108,7 +115,7 @@ pub(super) fn collect<T: TimeZone>(
         let prior = prev;
         prev = current;
         let dt = current.t - prior.t;
-        if current.t <= cutoff
+        if current.t <= start
             || dt <= 0
             || dt as f64 > current.interval as f64 * gap
             || (adaptive && (prior.capped || current.capped || prior.remaining <= 0.))
@@ -117,19 +124,27 @@ pub(super) fn collect<T: TimeZone>(
         {
             continue;
         }
-        let mut t = prior.t.max(cutoff);
+        let mut t = prior.t.max(start);
         while t < current.t {
             let end = ((t.div_euclid(SLOT) + 1) * SLOT).min(current.t);
+            let end = if t < cutoff { end.min(cutoff) } else { end };
             let mid = t as f64 + (end - t) as f64 / 2.;
             let local = local_hour(tz, mid / HOUR as f64).rem_euclid(24.);
             let i = (local * 12.) as usize % COUNT;
-            let weighted = (end - t) as f64 * ((mid - latest as f64) / half_life).exp2();
             let delta = (prior.remaining - current.remaining) / dt as f64;
             let day = if adaptive {
                 super::ord(super::date(tz, mid)?)
             } else {
                 0
             };
+            if adaptive {
+                calendar.add(day, i, end - t, delta * HOUR as f64);
+                if t < cutoff {
+                    t = end;
+                    continue;
+                }
+            }
+            let weighted = (end - t) as f64 * ((mid - latest as f64) / half_life).exp2();
             let duration = weighted / HOUR as f64;
             all.add(i, delta * weighted, duration, end - t, day);
             if adaptive {
@@ -140,6 +155,15 @@ pub(super) fn collect<T: TimeZone>(
                     end - t,
                     day,
                 );
+                // Separate clock-time template for the next day. The most
+                // recent occurrence weighs four times as much as yesterday's.
+                if let Some(days) = &mut recent_days {
+                    let ms = (end - t.max(now - 3 * DAY)).max(0);
+                    if ms > 0 {
+                        let w = ms as f64 * ((mid - now as f64) / (12 * HOUR) as f64).exp2();
+                        days.add(i, delta * w, w / HOUR as f64, ms, day);
+                    }
+                }
                 let ms = (end - t.max(now - HOUR)).max(0);
                 recent += delta * ms as f64;
                 elapsed += ms;
@@ -150,6 +174,8 @@ pub(super) fn collect<T: TimeZone>(
     Some(Distribution {
         all,
         groups,
+        calendar,
+        recent_days,
         recent_rate: (elapsed >= HOUR / 2).then(|| recent * HOUR as f64 / elapsed as f64),
     })
 }
@@ -162,9 +188,9 @@ pub(super) fn fit<T: TimeZone>(
     opts: WeightedOptions,
 ) -> Option<DailyProfile> {
     let data = collect(tz, rows, win, now, opts, false)?;
-    // v0.3.0 counts actual observation time, not the span across offline gaps.
-    (data.all.observed >= DAY && data.all.mean() > 0.)
-        .then(|| smooth(&data.all, opts.sigma_minutes.into()))
+    // A single measured decline already supports a profile. The duration
+    // still weights the fit, but is not an eligibility threshold (upstream #18).
+    (data.all.mean() > 0.).then(|| smooth(&data.all, opts.sigma_minutes.into()))
 }
 
 pub(super) fn smooth(data: &Slots, sigma: f64) -> DailyProfile {
@@ -199,6 +225,38 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn short_history_needs_a_measured_decline_but_no_minimum_day() {
+        let win = Window {
+            id: "secondary_window",
+            period: WEEK,
+            reset: WEEK,
+        };
+        let sample = |t, remaining| Sample {
+            t,
+            remaining,
+            window: win,
+            interval: SLOT,
+            plan: None,
+            capped: false,
+        };
+        let profile = |rows: &[Sample<'_>]| fit(&Utc, rows, win, DAY + HOUR, Default::default());
+        let first = sample(0, 99.);
+        let second = sample(SLOT, 98.);
+        assert!(profile(&[first]).is_none());
+        assert!(profile(&[first, sample(SLOT, 99.)]).is_none());
+        assert!(profile(&[first, sample(SLOT, 100.)]).is_none());
+        assert!(profile(&[first, sample(DAY, 80.)]).is_none());
+        let mut reset = second;
+        reset.window.reset += 2000;
+        assert!(profile(&[first, reset]).is_none());
+        let rows = [first, second, sample(DAY + HOUR, 40.)];
+        for n in [2, 3] {
+            let shape = profile(&rows[..n]).unwrap();
+            assert!(shape.0.iter().all(|v| (v - 12.).abs() < 1e-9));
+        }
+    }
+
+    #[test]
     fn weights_observed_time_and_wraps_at_local_midnight() {
         let win = Window {
             id: "secondary_window",
@@ -225,17 +283,11 @@ mod tests {
             half_life_days: 1.,
             ..Default::default()
         };
-        assert!(fit(&Utc, &rows, win, DAY + HOUR, opts).is_none());
         let continuous: Vec<_> = (0..=24)
             .map(|i| sample(i * HOUR, 100. - i as f64))
             .collect();
         assert!(fit(&Utc, &continuous, win, DAY, opts).is_some());
-        let profile = smooth(
-            &collect(&Utc, &rows, win, DAY + HOUR, opts, false)
-                .unwrap()
-                .all,
-            90.,
-        );
+        let profile = fit(&Utc, &rows, win, DAY + HOUR, opts).unwrap();
         assert!((profile.at(0.5) - 7. / 3.).abs() < 1e-6);
         assert!(profile.at(12.5) < 0.001);
         assert!((profile.at(23.99999) - profile.at(0.00001)).abs() < 0.001);
@@ -247,7 +299,8 @@ mod tests {
             57.,
         );
         assert!((area(&points) - 57.).abs() < 1e-8);
-        assert!(fit(&Utc, &rows, win, 13 * HOUR, opts).is_none());
+        let partial = fit(&Utc, &rows, win, 13 * HOUR, opts).unwrap();
+        assert!(partial.at(0.5) > partial.at(12.5));
         // Across an offline gap or a reset, no observed drop is available.
         let mut reset = sample(DAY + HOUR, 30.);
         reset.window.reset += 2000;

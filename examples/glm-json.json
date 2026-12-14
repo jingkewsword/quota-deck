@@ -1,7 +1,7 @@
 {
   "id": "glm-json",
   "name": "GLM JSON 示例",
-  "visible": true,
+  "visible": false,
   "website": "https://www.bigmodel.cn/",
   "auth": {
     "env": "GLM_API_KEY",

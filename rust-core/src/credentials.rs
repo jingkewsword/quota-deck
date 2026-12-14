@@ -1,5 +1,5 @@
 // App-owned, per-user Windows vault entries. Renderer never reads a Key.
-pub const GLM_TARGET: &str = "io.github.jingkewsword.quota-deck-rust/glm/https://open.bigmodel.cn";
+pub const GLM_TARGET: &str = "io.github.moyf.quota-deck-rust/glm/https://open.bigmodel.cn";
 pub const MAX_KEY: usize = 2048;
 
 pub fn valid(key: &str) -> bool {
@@ -125,7 +125,7 @@ mod platform {
     #[test]
     fn windows_vault_round_trip_keeps_one_app_owned_entry() {
         let name = format!(
-            "io.github.jingkewsword.quota-deck-rust/test/{}",
+            "io.github.moyf.quota-deck-rust/test/{}",
             std::process::id()
         );
         struct Delete(String);
@@ -148,7 +148,11 @@ mod platform {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+#[path = "credentials/macos.rs"]
+mod platform;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use std::io;
     use zeroize::Zeroizing;
@@ -171,6 +175,8 @@ mod platform {
     }
 }
 pub use platform::{clear, get, set};
+#[cfg(target_os = "macos")]
+pub(crate) use platform::{raw_get, raw_set};
 #[cfg(feature = "providers")]
 pub(crate) use platform::{get_blob, set_blob};
 

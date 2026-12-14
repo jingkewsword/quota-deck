@@ -1,0 +1,16 @@
+{
+  "productName": "Quota Deck",
+  "bundle": {
+    "targets": [
+      "dmg"
+    ],
+    "icon": [
+      "../assets/quota-deck.icns",
+      "../assets/icon.png"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
+    }
+  }
+}

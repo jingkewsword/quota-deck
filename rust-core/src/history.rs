@@ -1,5 +1,5 @@
 //! Quota Deck's own profile: preserve Electron's JSONL and account-scope contract.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 mod format {
     use ring::hmac;
     use serde_json::{json, Value};
@@ -11,10 +11,10 @@ mod format {
 
     const MAX_TAIL_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_LINE_BYTES: usize = 1024 * 1024;
-    const HISTORY_MS: u64 = 28 * 24 * 3600 * 1000;
-    const WEEK_MS: u64 = HISTORY_MS / 4;
-    // Original sample budget: at most two windows per record.
-    const ROW_LIMIT: usize = 80_640 / 2;
+    const WEEK_MS: u64 = crate::WEEK;
+    const HISTORY_MS: u64 = 8 * WEEK_MS;
+    // One scoped row per minute for eight weeks, still bounded by MAX_TAIL_BYTES.
+    const ROW_LIMIT: usize = 56 * 24 * 60 + 1;
 
     pub fn scope(key: &[u8; 32], workspace: &str, member: &str) -> String {
         let message = json!(["quota-deck-history-v2", workspace, member]).to_string();
@@ -159,6 +159,46 @@ mod format {
             "timestampMs":timestamp, "sampleIntervalMs":interval, "provider":"glm",
             "data":{"level":level,"tokenWindow":token_window,"others":other}
         }))
+    }
+
+    // A missing Codex scope key is expected on profiles that have only used GLM.
+    // Inspect the *entire* history (not the chart's tail) under the caller's
+    // append lock. Anything we cannot prove is basic unscoped GLM stays closed.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn only_unscoped_glm(file: &mut File) -> io::Result<bool> {
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > MAX_TAIL_BYTES {
+            return Ok(false);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut reader = BufReader::new((&mut *file).take(meta.len()));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let mut limited = (&mut reader).take(MAX_LINE_BYTES as u64 + 1);
+            if limited.read_until(b'\n', &mut line)? == 0 {
+                return Ok(true);
+            }
+            if line.len() > MAX_LINE_BYTES || !line.ends_with(b"\n") {
+                return Ok(false);
+            }
+            let Ok(Value::Object(row)) = serde_json::from_slice::<Value>(&line) else {
+                return Ok(false);
+            };
+            if row.len() != 4
+                || row.get("provider").and_then(Value::as_str) != Some("glm")
+                || !row.get("timestampMs").and_then(Value::as_u64).is_some_and(|t| t > 0)
+                || !row.get("sampleIntervalMs").and_then(Value::as_u64)
+                    .is_some_and(|i| (1..=3_600_000).contains(&i))
+                || !row.get("data").and_then(Value::as_object).is_some_and(|data| {
+                    data.get("level").is_some_and(Value::is_string)
+                        && data.get("tokenWindow").is_some_and(|w| w.is_object() || w.is_null())
+                        && data.get("others").is_some_and(Value::is_array)
+                })
+            {
+                return Ok(false);
+            }
+        }
     }
 
     pub fn append_glm(
@@ -385,6 +425,21 @@ mod format {
         }
 
         #[test]
+        fn eight_week_history_does_not_expand_the_quota_period() {
+            let row = |age: u64, period: u64| {
+                let t = NOW - age;
+                json!({"timestampMs":t,"provider":"codex","historyScope":"a",
+                    "data":{"windows":[{"id":"primary_window","periodMs":period,
+                    "usedPercent":10,"resetAt":t+60_000}]}})
+            };
+            let oldest = row(8 * WEEK_MS, WEEK_MS);
+            assert!(chart_row(&oldest, "a", NOW).is_some());
+            assert!(chart_row(&oldest, "b", NOW).is_none());
+            assert!(chart_row(&row(8 * WEEK_MS + 1, WEEK_MS), "a", NOW).is_none());
+            assert!(chart_row(&row(WEEK_MS, WEEK_MS + 1), "a", NOW).is_none());
+        }
+
+        #[test]
         fn chart_rows_keep_only_sanitized_forecast_metadata() {
             let row = json!({"timestampMs":NOW,"provider":"codex","historyScope":"expected",
             "data":{"planType":"plus","accountId":"do-not-emit","credits":2.0,"creditExpiries":[NOW+1000,"private"],"windows":[
@@ -419,7 +474,7 @@ mod format {
                 json!({"timestampMs":NOW - 85_000,"provider":"codex","data":data(),"historyScope":"different"}),
                 json!({"timestampMs":NOW - 80_000,"provider":"codex","data":data()}),
                 json!({"timestampMs":NOW - 75_000,"provider":"glm","data":data(),"historyScope":"expected"}),
-                json!({"timestampMs":NOW - 31 * 24 * 3600 * 1000,"provider":"codex","data":data(),"historyScope":"expected"}),
+                json!({"timestampMs":NOW - HISTORY_MS - 1,"provider":"codex","data":data(),"historyScope":"expected"}),
             ].map(|v| v.to_string()).join("\n") + "\n{incomplete";
             file.write_all(prefix.as_bytes()).unwrap();
             assert!(append(&mut file, "expected", &data(), NOW, 60_000, || false).is_err());
@@ -466,3 +521,10 @@ mod windows;
 pub(crate) use windows::record_glm;
 #[cfg(windows)]
 pub use windows::{read_only, record};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{read_only, record};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::record_glm;

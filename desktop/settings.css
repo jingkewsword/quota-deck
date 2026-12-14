@@ -133,7 +133,7 @@ h2 {
 .notice { margin: 10px 12px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .range-control {
   display: grid;
-  grid-template-columns: minmax(112px, 31%) minmax(46px, 1fr) 84px 24px;
+  grid-template-columns: minmax(112px, 31%) 24px minmax(46px, 1fr) 84px;
   gap: 10px;
 }
 .reset-item {
@@ -150,6 +150,8 @@ h2 {
   background: var(--chip);
 }
 .slider {
+  /* 重置按钮隐藏时仍保留第二列，避免滑块和输入框移位。 */
+  grid-column: 3;
   appearance: none;
   width: 100%;
   margin: 0;

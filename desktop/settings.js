@@ -56,7 +56,7 @@ function choices(title, items) {
 }
 
 function rangeControl(key, spec, label = spec.label) {
-  const { min, max, unit, step = 1 } = spec
+  const { min, max, sliderMax = max, unit, step = 1 } = spec
   const section = Object.hasOwn(model.tuningRanges, key) ? 'tuning' : 'appearance'
   const row = element('div', 'row range-control')
   const slider = element('input', 'slider')
@@ -73,7 +73,6 @@ function rangeControl(key, spec, label = spec.label) {
   }
   const box = element('label', 'value-box')
   box.append(field, element('span', '', unit))
-  row.append(caption, slider, box)
   const reset = document.querySelector('#reset-parameter').content.firstElementChild.cloneNode(true)
   reset.setAttribute('aria-label', '重置' + label)
   reset.title = '恢复默认值 ' + spec.initial + ' ' + unit
@@ -81,14 +80,15 @@ function rangeControl(key, spec, label = spec.label) {
     update(spec.initial)
     slider.focus({ preventScroll: true })
   })
-  row.append(reset)
+  row.append(caption, reset, slider, box)
 
   function paint() {
     const value = model[section][key]
     slider.min = field.min = min
-    slider.max = field.max = max
-    slider.value = value
-    const fill = max > min ? (value - min) / (max - min) * 100 : 100
+    field.max = max
+    slider.max = sliderMax
+    slider.value = Math.min(value, sliderMax)
+    const fill = sliderMax > min ? (slider.valueAsNumber - min) / (sliderMax - min) * 100 : 100
     slider.style.setProperty('--fill', fill + '%')
     slider.setAttribute('aria-valuetext', value + unit)
     if (field.valueAsNumber !== value) field.value = value
@@ -107,10 +107,16 @@ function rangeControl(key, spec, label = spec.label) {
     if (field.value && field.validity.valid) update(field.valueAsNumber)
   })
   field.addEventListener('blur', () => {
-    // 原生滑块会将超界或非整步的输入吸附到最近的合法值。
-    if (Number.isFinite(field.valueAsNumber)) slider.value = field.value
-    update(slider.valueAsNumber)
-    field.value = slider.value
+    const value = field.valueAsNumber
+    if (Number.isFinite(value)) {
+      if (field.validity.valid) update(value)
+      else if (sliderMax === max || value <= sliderMax) {
+        // 仅对滑块覆盖的范围使用原生步长吸附，保留手动输入的更大值。
+        slider.value = field.value
+        update(slider.valueAsNumber)
+      }
+    }
+    field.value = model[section][key]
   })
   field.addEventListener('keydown', event => {
     if (event.key === 'Enter') field.blur()

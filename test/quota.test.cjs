@@ -34,6 +34,7 @@ const {
   restoreBounds,
   resizeBounds,
   moveBounds,
+  dockEdge, dockBounds, containsPoint, normalizeEdgeLength,
   DEFAULT_WIDTH,
   DEFAULT_HEIGHT
 } = require('../desktop/layout.js')
@@ -689,6 +690,52 @@ test('moveBounds 拖出屏幕仍保留可抓回边缘', () => {
   assert.equal(moved.y, 500)
 })
 
+test('贴边判定支持负坐标、任务栏及角落，远离四边不吸附', () => {
+  const area = { x: -1600, y: 40, width: 1600, height: 960 }
+  const box = { x: -800, y: 220, width: 400, height: 360 }
+  const point = { x: -600, y: 300 }
+  assert.equal(dockEdge(box, area, point), null)
+  assert.equal(dockEdge({ ...box, x: -1587 }, area, point), null)
+  assert.equal(dockEdge({ ...box, x: -1588 }, area, point), 'left')
+  assert.equal(dockEdge({ ...box, x: -387 }, area, point), 'right')
+  assert.equal(dockEdge({ ...box, y: 40 }, area, point), 'top')
+  assert.equal(dockEdge({ ...box, y: 636 }, area, point), 'bottom')
+  assert.equal(dockEdge({ ...box, x: -1650, y: 40 }, area, { x: -1500, y: 46 }), 'top')
+  assert.equal(dockBounds(box, area, 'unknown'), null)
+})
+
+test('迷你条沿停靠窗口居中，展开窗口留在同一工作区', () => {
+  const area = { x: -1600, y: 40, width: 1600, height: 960 }
+  const box = { x: -800, y: 220, width: 400, height: 360 }
+  for (const [edge, x, y, width, height] of [
+    ['left', -1600, 352, 44, 96], ['right', -44, 352, 44, 96],
+    ['top', -648, 40, 96, 40], ['bottom', -648, 960, 96, 40]
+  ]) {
+    const { full, tab } = dockBounds(box, area, edge)
+    assert.deepEqual(tab, { x, y, width, height })
+    assert.ok(containsPoint(full, tab))
+    assert.ok(containsPoint(full, { x: x + width - 1, y: y + height - 1 }))
+    assert.ok(!containsPoint(tab, { x: x + width, y }))
+    assert.deepEqual(dockBounds(full, area, edge).full, full)
+  }
+  assert.deepEqual(dockBounds({ ...box, width: 2000, y: -550 }, area, 'left').full,
+    { x: -1600, y: 40, width: 1600, height: 360 })
+})
+
+test('贴边条长度只改变长边，超出原窗口时仍留在工作区内', () => {
+  const area = { x: -800, y: 40, width: 800, height: 640 }
+  const box = { x: -260, y: 40, width: 260, height: 180 }
+  for (const bad of [79, Number.MAX_SAFE_INTEGER + 1, 123.5, NaN, '120', null]) assert.equal(normalizeEdgeLength(bad), 96)
+  assert.equal(normalizeEdgeLength(401), 401)
+  assert.equal(dockBounds(box, area, 'right', 1200).tab.height, area.height)
+  assert.equal(dockBounds(box, area, 'top', 1200).tab.width, area.width)
+  const vertical = dockBounds(box, area, 'right', 400)
+  assert.deepEqual(vertical.tab, { x: -44, y: 40, width: 44, height: 400 })
+  assert.deepEqual(vertical.full, box)
+  assert.deepEqual(dockBounds(box, area, 'bottom', 400).tab, { x: -400, y: 640, width: 400, height: 40 })
+  assert.equal(dockBounds(box, area, 'top', 80).tab.width, 80)
+})
+
 test('normalizePreferences 填充默认值并拒绝非法字段', () => {
   const defaults = normalizePreferences(null)
   assert.deepEqual(defaults, {
@@ -697,6 +744,7 @@ test('normalizePreferences 填充默认值并拒绝非法字段', () => {
     fontSize: 'medium',
     showMcp: false,
     codexDaily: true,
+    showRemaining: false,
     balanceChart: 'off',
     rateChart: 'off',
     showForecast: true,
@@ -747,6 +795,14 @@ test('theme persists on restore and survives unrelated preference updates', () =
   assert.equal(applyPreferencesPatch(light, { cardOpacity: 'solid' }).theme, 'light')
   assert.equal(applyPreferencesPatch(light, { theme: '__proto__' }).theme, 'light')
   assert.equal(normalizePreferences({ theme: 'invalid' }).theme, 'dark')
+})
+
+test('主窗口和贴边条共用的余量模式可恢复，忽略非法更新', () => {
+  const usage = normalizePreferences(null)
+  const remaining = applyPreferencesPatch(usage, { showRemaining: true })
+  assert.equal(normalizePreferences(remaining).showRemaining, true)
+  assert.equal(applyPreferencesPatch(remaining, { showRemaining: 'false' }).showRemaining, true)
+  assert.equal(applyPreferencesPatch(remaining, { showRemaining: false }).showRemaining, false)
 })
 
 test('normalizePreferences 接受合法偏好', () => {

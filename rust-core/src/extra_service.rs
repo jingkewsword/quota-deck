@@ -22,7 +22,7 @@ mod draft;
 pub use draft::{AuthHeader, SlotDraft, SupplierDraft};
 
 const CONFIG_LIMIT: usize = custom_source::MAX_SOURCES * custom_source::SOURCE_BYTES;
-const VAULT: &str = "io.github.jingkewsword.quota-deck-rust/extra/";
+const VAULT: &str = "io.github.moyf.quota-deck-rust/extra/";
 const REAUTHORIZE: &str = "地址或配置已变化，已暂停；请核对并重新授权";
 const MISSING: &str = "未授权此供应商";
 
@@ -259,7 +259,7 @@ impl ExtraService {
         row.extend_from_slice(&rev);
         row.extend_from_slice(&end.fingerprint);
         row.extend_from_slice(trimmed.as_bytes());
-        credentials::set_blob(&name, &row).map_err(|_| "无法将 Key 保存到 Windows 凭据管理器")
+        credentials::set_blob(&name, &row).map_err(|_| "无法将 Key 保存到系统凭据存储")
     }
     pub async fn revoke(&self, id: &str) -> Result<(), &'static str> {
         let name = target(id)?;
@@ -395,7 +395,7 @@ mod tests {
         assert_eq!(checked_ips([home].into_iter(), true).unwrap(), [home]);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[tokio::test]
     async fn changed_request_revokes_vault_before_dns_or_network() {
         let id = format!("qd-fixture-{}", std::process::id());

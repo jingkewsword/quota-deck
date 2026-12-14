@@ -270,7 +270,7 @@ fn glm_credential() -> Result<zeroize::Zeroizing<String>, &'static str> {
             .ok_or("GLM_API_KEY 格式无效");
     }
     credentials::get(credentials::GLM_TARGET)
-        .map_err(|_| "Windows 凭据读取失败")?
+        .map_err(|_| "本机凭据读取失败")?
         .ok_or("请在设置中配置 GLM API Key，或设置 GLM_API_KEY")
 }
 
@@ -351,7 +351,7 @@ async fn codex(
     if !still_active(a) {
         return (Err(Failure::Stop(LOGIN_CHANGED)), vec![], None);
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let fetched_at = clock();
     if data["credits"].as_f64().is_some_and(|v| v > 0.) {
         if let Ok(c) = fetch(request(CREDIT).timeout(Duration::from_secs(3))).await {
@@ -363,12 +363,12 @@ async fn codex(
     if !still_active(a) {
         return (Err(Failure::Stop(LOGIN_CHANGED)), vec![], None);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let history: Result<Vec<Value>, &'static str> = {
         let _ = (profile, interval);
         Err("此平台暂不支持接管原版额度历史")
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let history = (|| {
         let member = a.member.as_deref().ok_or("未确认账户归属，不记录历史")?;
         crate::history::record(
@@ -384,7 +384,7 @@ async fn codex(
                 })
             },
         )
-        .map_err(|_| "无法安全读写原版额度历史；额度刷新正常")
+        .map_err(|_| "无法安全读写额度历史；额度刷新正常")
     })();
     match history {
         Ok(rows) => (Ok(sample(Ok(data))), rows, None),
@@ -403,13 +403,13 @@ pub fn follow_session() -> Option<String> {
 /// Secondary clients never contact a provider or initialize a history key.
 pub fn observe(profile: &Path) -> Value {
     let note = "只读跟随 · 由其他窗口采集";
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let rows = auth().ok().and_then(|login| {
         let member = login.member.as_deref()?;
         let rows = crate::history::read_only(profile, &login.workspace, member, clock()).ok()?;
         still_active(&login).then_some(rows)
     }).unwrap_or_default();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let rows = { let _ = profile; Vec::<Value>::new() };
     let mut codex = sample(Err("暂无可读取的 Codex 历史"));
     if let Some(last) = rows.iter().max_by_key(|row| row["timestampMs"].as_u64()) {
@@ -438,7 +438,7 @@ pub async fn refresh(
         tokio::join!(codex(client, profile, interval, &login), glm(client));
     // Both reads have finished, so the two writers in this refresh cannot
     // contend for the same append lock. Do not write after a GLM key change.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let note = if let (Ok(profile), Some(key)) = (profile, glm_key) {
         if crate::history::record_glm(profile, &glm, interval, || {
             glm_credential().is_ok_and(|current| current.as_str() == key.as_str())
@@ -452,7 +452,7 @@ pub async fn refresh(
     } else {
         note
     };
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     drop(glm_key);
     // The GLM request can outlast Codex. Never return or cache an answer
     // for credentials that changed while this refresh was running.
@@ -496,7 +496,7 @@ fn recover_codex(
 
     // A cold start can show scoped history, but it must not present a
     // disk sample as a live reply. No key initialization or sample write.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let rows = scope.as_ref().map_or(rows, |scope|
         crate::history::read_only(&scope.profile, &scope.workspace, &scope.member, clock())
             .unwrap_or_default()

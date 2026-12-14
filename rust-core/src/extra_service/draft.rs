@@ -371,7 +371,7 @@ fn modify(
             return Err("配置已被其他程序修改，请重新打开设置");
         }
         // Revoke before publishing a target change. Reverting the URL must not revive a Key.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some(name) = &revoke {
             super::credentials::clear(name).map_err(|_| "无法清除原授权，配置未更改")?;
         }
@@ -483,13 +483,13 @@ mod tests {
         assert_eq!(windows["windows"][1]["usedPercent"], 32.);
         assert_eq!(windows["windows"][2]["usedPercent"], 50.);
         let current = custom_source::parse(entry).unwrap().revision;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let vault = super::super::target(id).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         super::super::credentials::set_blob(&vault, b"synthetic-only").unwrap();
         edit.url = "https://changed.invalid/quota".into();
         service.edit_source(&root, id, &current, &edit).unwrap();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         assert!(super::super::credentials::get_blob(&vault)
             .unwrap()
             .is_none());
