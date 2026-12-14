@@ -3,7 +3,7 @@ use quota_deck_forecast::{Mode, RatePlot, WeightedOptions, balance, calculate_ob
 use quota_model::{
     Meter,
     history::WEEK,
-    observation::{LiveQuota, LiveWindow, Observation, Observations, Source},
+    observation::{LiveQuota, Observation, Observations, Source},
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -37,6 +37,8 @@ struct Scores {
     balance: Difference,
     unchanged: f64,
     guides: [Difference; 3],
+    credit_targets: usize,
+    beyond_credit_target: usize,
 }
 
 impl Scores {
@@ -48,6 +50,8 @@ impl Scores {
                 "meanAbsoluteGapPp":d.mean(d.absolute)
             });
         }
+        guidance[Mode::Adaptive.key()]["creditTargets"] = json!(self.credit_targets);
+        guidance[Mode::Adaptive.key()]["beyondCreditTarget"] = json!(self.beyond_credit_target);
         let b = &self.balance;
         json!({
             "window":id, "periodHours":period/HOUR, "horizonHours":horizon/HOUR,
@@ -62,6 +66,14 @@ impl Scores {
 // The plot stores normalized time and rate. Integrate its piecewise linear
 // curve only to the observation being scored, including the last partial edge.
 fn budget(plot: &RatePlot, period: u64, until: u64) -> Option<f64> {
+    // The chart's f32 x coordinate can round the exact endpoint in either direction.
+    let deadline = plot.credit_target.unwrap_or(plot.reset_at);
+    if until > deadline || plot.guide.len() < 2 {
+        return None;
+    }
+    if until == deadline {
+        return Some(plot.total);
+    }
     let x = (until - (plot.reset_at - period)) as f64 / period as f64;
     let mut area = 0.;
     for edge in plot.guide.windows(2) {
@@ -86,7 +98,7 @@ struct Prediction {
 }
 
 // This boundary has no access to the holdout, including its timestamp.
-fn predict(past: &Observations, p: &Observation) -> Prediction {
+fn predict(rows: &[Value], p: &Observation) -> Option<Prediction> {
     let meter = Meter {
         label: String::new(),
         remaining: 100. - p.used,
@@ -94,23 +106,27 @@ fn predict(past: &Observations, p: &Observation) -> Prediction {
         period_ms: Some(p.period),
         id: Some(p.id.clone()),
     };
-    let live = LiveQuota {
-        at: Some(p.time),
-        stale: false,
-        plan: p.plan.clone(),
-        credit_expiries: vec![],
-        windows: vec![LiveWindow {
-            id: p.id.clone(),
-            period: p.period,
-            reset: p.reset,
-            remaining: Some(meter.remaining),
-        }],
-    };
-    let rate = balance::forecast_from(past, &meter, p.time, p.interval.div_ceil(60_000))
+    // A timestamp may contain separate rows for different windows. Use only the
+    // row that supplied this origin, including its then-available credit dates.
+    let mut live = rows
+        .iter()
+        .rev()
+        .take_while(|r| r["timestampMs"].as_u64() == Some(p.time))
+        .filter(|r| r["provider"] == "codex")
+        .map(LiveQuota::parse)
+        .find(|q| {
+            q.windows
+                .iter()
+                .any(|w| w.id == p.id && w.period == p.period && w.reset == p.reset)
+        })?;
+    live.at = Some(p.time);
+    live.windows.retain(|w| w.id == p.id);
+    let past = Observations::parse(rows, Source::Codex, &[]);
+    let rate = balance::forecast_from(&past, &meter, p.time, p.interval.div_ceil(60_000))
         .map(|f| f.rate_per_hour);
     let guides = MODES.map(|mode| {
         calculate_observed(
-            past,
+            &past,
             &live,
             mode,
             p.time,
@@ -119,7 +135,7 @@ fn predict(past: &Observations, p: &Observation) -> Prediction {
         )?
         .pop()
     });
-    Prediction { rate, guides }
+    Some(Prediction { rate, guides })
 }
 
 fn target<'a>(tail: &[&'a Observation], p: &Observation, horizon: u64) -> Option<&'a Observation> {
@@ -181,8 +197,9 @@ pub fn evaluate(rows: &[Value]) -> Vec<Value> {
             };
             scores.matched += 1;
             let end = rows.partition_point(|r| r["timestampMs"].as_u64() <= Some(p.time));
-            let past = Observations::parse(&rows[..end], Source::Codex, &[]);
-            let prediction = predict(&past, p);
+            let Some(prediction) = predict(&rows[..end], p) else {
+                continue;
+            };
             let used = q.used - p.used;
             if let Some(rate) = prediction.rate {
                 let elapsed = (q.time - p.time) as f64 / HOUR as f64;
@@ -191,7 +208,15 @@ pub fn evaluate(rows: &[Value]) -> Vec<Value> {
                 scores.unchanged += used;
             }
             for (d, plot) in scores.guides.iter_mut().zip(prediction.guides) {
-                if let Some(amount) = plot.and_then(|plot| budget(&plot, p.period, q.time)) {
+                let Some(plot) = plot else { continue };
+                if let Some(deadline) = plot.credit_target {
+                    scores.credit_targets += 1;
+                    if q.time > deadline {
+                        scores.beyond_credit_target += 1;
+                        continue;
+                    }
+                }
+                if let Some(amount) = budget(&plot, p.period, q.time) {
                     d.add(used - amount);
                 }
             }
@@ -206,6 +231,59 @@ pub fn evaluate(rows: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_replay_uses_only_credit_dates_known_at_the_origin() {
+        let start = 1_800_000_000_000_u64;
+        let mut rows: Vec<_> = (0_u64..=6)
+            .map(|i| {
+                json!({
+                    "provider":"codex", "timestampMs":start+i*HOUR, "sampleIntervalMs":HOUR,
+                    "data":{"windows":[{"id":"secondary_window", "periodMs":WEEK,
+                        "resetAt":start+WEEK, "usedPercent":20+i}]}
+                })
+            })
+            .collect();
+        let credit = |hours: u64| json!([start + hours * HOUR]);
+        rows[1]["data"]["credits"] = json!(1);
+        rows[1]["data"]["creditExpiries"] = credit(3);
+        // An unrelated window at the same instant must not replace the weekly origin.
+        rows.insert(
+            1,
+            json!({
+                "provider":"codex", "timestampMs":start, "sampleIntervalMs":HOUR,
+                "data":{"windows":[{"id":"primary_window", "periodMs":5*HOUR,
+                    "resetAt":start+5*HOUR, "usedPercent":100}]}
+            }),
+        );
+        let weekly = |rows: &[Value]| {
+            evaluate(rows)
+                .into_iter()
+                .find(|report| report["window"] == "secondary_window")
+                .unwrap()
+        };
+        let natural = weekly(&rows);
+        let adaptive = &natural["guidance"]["adaptive"];
+        assert_eq!(adaptive["n"], 1);
+        assert_eq!(adaptive["creditTargets"], 0);
+
+        rows[0]["data"]["credits"] = json!(1);
+        rows[0]["data"]["creditExpiries"] = credit(6);
+        let exact = weekly(&rows);
+        let adaptive = &exact["guidance"]["adaptive"];
+        assert_eq!(adaptive["creditTargets"], 1);
+        assert_eq!(adaptive["n"], 1);
+        // Six points spent out of an 80-point budget at the exact deadline.
+        assert!((adaptive["meanActualMinusBudgetPp"].as_f64().unwrap() + 74.).abs() < 1e-6);
+
+        rows[0]["data"]["creditExpiries"] = credit(5);
+        let late = weekly(&rows);
+        assert_eq!(late["guidance"]["adaptive"]["beyondCreditTarget"], 1);
+        assert_eq!(late["guidance"]["adaptive"]["n"], 0);
+        for mode in ["daily", "advanced"] {
+            assert_eq!(late["guidance"][mode], natural["guidance"][mode]);
+        }
+    }
 
     #[test]
     fn rate_change_is_unseen_until_next_origin() {
