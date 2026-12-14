@@ -1,4 +1,6 @@
+mod evaluation;
 use chrono::Local;
+use evaluation::{Budgets, Paired};
 use quota_deck_forecast::{Mode, RatePlot, WeightedOptions, balance, calculate_observed};
 use quota_model::{
     Meter,
@@ -32,6 +34,7 @@ impl Difference {
 
 #[derive(Default)]
 struct Scores {
+    quality: Paired,
     origins: usize,
     matched: usize,
     balance: Difference,
@@ -58,7 +61,7 @@ impl Scores {
             "origins":self.origins, "matched":self.matched,
             "balance":{"n":b.count, "maePp":b.mean(b.absolute),
                 "biasPp":b.mean(b.sum), "unchangedMaePp":b.mean(self.unchanged)},
-            "guidance":guidance
+            "guidance":guidance, "quality":self.quality.report()
         })
     }
 }
@@ -138,23 +141,89 @@ fn predict(rows: &[Value], p: &Observation) -> Option<Prediction> {
     Some(Prediction { rate, guides })
 }
 
-fn target<'a>(tail: &[&'a Observation], p: &Observation, horizon: u64) -> Option<&'a Observation> {
+fn same_cycle(p: &Observation, q: &Observation) -> bool {
+    p.period == q.period && p.plan == q.plan && p.reset.abs_diff(q.reset) <= 1000
+}
+fn gap(p: &Observation, q: &Observation) -> bool {
+    !q.valid_interval || q.time - p.time > q.interval * 3 / 2
+}
+fn capped(p: &Observation) -> bool {
+    p.period == WEEK && p.short_capped
+}
+
+struct Match<'a> {
+    end: &'a Observation,
+    gapped: bool,
+    capped: bool,
+}
+fn target<'a>(tail: &[&'a Observation], p: &Observation, horizon: u64) -> Option<Match<'a>> {
     let mut previous = p;
+    let mut gapped = false;
+    let mut constrained = capped(p);
     for &q in tail {
         if q.time >= p.reset
-            || q.reset != p.reset
-            || q.period != p.period
-            || q.plan != p.plan
+            || q.time >= q.reset
+            || !same_cycle(p, q)
+            || !same_cycle(previous, q)
             || q.used < previous.used
         {
             return None;
         }
+        gapped |= gap(previous, q);
+        constrained |= capped(q);
         if q.time >= p.time + horizon {
-            return (q.time - p.time - horizon <= p.interval.min(300_000)).then_some(q);
+            return (q.time - p.time - horizon <= p.interval.min(300_000)).then_some(Match {
+                end: q,
+                gapped,
+                capped: constrained,
+            });
         }
         previous = q;
     }
     None
+}
+
+impl Scores {
+    fn score(&mut self, samples: &[&Observation], i: usize, horizon: u64, prediction: &Prediction) {
+        let p = samples[i];
+        if p.time + horizon >= p.reset {
+            return;
+        }
+        self.origins += 1;
+        let Some(hit) = target(&samples[i + 1..], p, horizon) else {
+            return;
+        };
+        self.matched += 1;
+        self.quality.record(samples, i, &hit, &prediction.guides);
+        let q = hit.end;
+        let used = q.used - p.used;
+        if let Some(rate) = prediction.rate {
+            let elapsed = (q.time - p.time) as f64 / HOUR as f64;
+            let remaining = (100. - p.used - rate * elapsed).max(0.);
+            self.balance.add(remaining - (100. - q.used));
+            self.unchanged += used;
+        }
+        for (d, plot) in self.guides.iter_mut().zip(&prediction.guides) {
+            let Some(plot) = plot else { continue };
+            if let Some(deadline) = plot.credit_target {
+                self.credit_targets += 1;
+                if q.time > deadline {
+                    self.beyond_credit_target += 1;
+                    continue;
+                }
+            }
+            if let Some(amount) = budget(plot, p.period, q.time) {
+                d.add(used - amount)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct WindowScores {
+    budgets: Budgets,
+    primary: Scores,
+    short: Scores,
 }
 
 // Both the scoped reader and the demo supply rows in timestamp order.
@@ -170,59 +239,47 @@ pub fn evaluate(rows: &[Value]) -> Vec<Value> {
             *earlier = *later;
             true
         });
-        let mut groups = BTreeMap::<u64, Scores>::new();
-        let mut last = None;
+        let mut groups = BTreeMap::<u64, WindowScores>::new();
+        let mut last: Option<&Observation> = None;
         for (i, &p) in samples.iter().enumerate() {
-            let horizon = match p.period {
-                WEEK => 6 * HOUR,
-                n if n == 5 * HOUR => HOUR,
-                _ => continue,
-            };
-            if p.time >= p.reset || p.reset < p.period || p.time < p.reset - p.period {
-                continue;
-            }
-            let scores = groups.entry(p.period).or_default();
-            if p.used >= 100.
-                || p.time + horizon >= p.reset
-                || last.is_some_and(|(reset, period, next)| {
-                    reset == p.reset && period == p.period && p.time < next
-                })
+            if (p.period != WEEK && p.period != 5 * HOUR)
+                || p.time >= p.reset
+                || p.reset < p.period
+                || p.time < p.reset - p.period
             {
                 continue;
             }
-            last = Some((p.reset, p.period, p.time + HOUR));
-            scores.origins += 1;
-            let Some(q) = target(&samples[i + 1..], p, horizon) else {
+            let scores = groups.entry(p.period).or_default();
+            if p.used >= 100. || last.is_some_and(|r| same_cycle(p, r) && p.time < r.time + HOUR) {
                 continue;
-            };
-            scores.matched += 1;
-            let end = rows.partition_point(|r| r["timestampMs"].as_u64() <= Some(p.time));
-            let Some(prediction) = predict(&rows[..end], p) else {
-                continue;
-            };
-            let used = q.used - p.used;
-            if let Some(rate) = prediction.rate {
-                let elapsed = (q.time - p.time) as f64 / HOUR as f64;
-                let remaining = (100. - p.used - rate * elapsed).max(0.);
-                scores.balance.add(remaining - (100. - q.used));
-                scores.unchanged += used;
             }
-            for (d, plot) in scores.guides.iter_mut().zip(prediction.guides) {
-                let Some(plot) = plot else { continue };
-                if let Some(deadline) = plot.credit_target {
-                    scores.credit_targets += 1;
-                    if q.time > deadline {
-                        scores.beyond_credit_target += 1;
-                        continue;
-                    }
-                }
-                if let Some(amount) = budget(&plot, p.period, q.time) {
-                    d.add(used - amount);
-                }
+            last = Some(p);
+            let end = rows.partition_point(|r| r["timestampMs"].as_u64() <= Some(p.time));
+            let prediction = predict(&rows[..end], p);
+            // A late budget is still meaningful even without a future label.
+            scores
+                .budgets
+                .record(p, prediction.as_ref().and_then(|f| f.guides[2].as_ref()));
+            let Some(prediction) = prediction else {
+                continue;
+            };
+            if p.period == WEEK {
+                scores.primary.score(&samples, i, 6 * HOUR, &prediction);
+                scores.short.score(&samples, i, HOUR, &prediction);
+            } else {
+                scores.primary.score(&samples, i, HOUR, &prediction);
             }
         }
         for (period, scores) in groups {
-            reports.push(scores.report(id, period, if period == WEEK { 6 * HOUR } else { HOUR }));
+            let mut report =
+                scores
+                    .primary
+                    .report(id, period, if period == WEEK { 6 * HOUR } else { HOUR });
+            report["allocation"] = scores.budgets.report();
+            if period == WEEK {
+                report["oneHour"] = scores.short.report(id, period, HOUR)
+            }
+            reports.push(report);
         }
     }
     reports
@@ -231,6 +288,43 @@ pub fn evaluate(rows: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jitter_is_not_a_reset_and_gaps_are_not_rest() {
+        let mut rows = crate::demo();
+        rows.truncate(13);
+        for row in &mut rows[1..] {
+            let t = &mut row["data"]["windows"][0]["resetAt"];
+            *t = json!(t.as_u64().unwrap() + 1000);
+        }
+        let score = |r: &[Value]| evaluate(r).remove(0);
+        let clean = score(&rows);
+        assert_eq!(clean["origins"], 2);
+        assert_eq!(clean["quality"]["continuous"], 1);
+        assert_eq!(clean["quality"]["paired"]["active"]["n"], 1);
+        rows.remove(3);
+        let gap = score(&rows);
+        assert_eq!(gap["quality"]["gapped"], 1);
+        assert!(gap["quality"]["paired"]["active"].is_null());
+        let t = &mut rows[3]["data"]["windows"][0]["resetAt"];
+        *t = json!(t.as_u64().unwrap() + 1);
+        assert_eq!(score(&rows)["matched"], 0);
+    }
+
+    #[test]
+    fn urgent_budget_is_scored_without_a_future_sample() {
+        let mut rows = crate::demo();
+        rows.truncate(1);
+        let now = rows[0]["timestampMs"].as_u64().unwrap();
+        rows[0]["data"]["windows"][0]["resetAt"] = json!(now + 60_000);
+        let report = evaluate(&rows).remove(0);
+        let group = &report["allocation"]["goals"]["resetUrgent"];
+        assert_eq!(report["matched"], 0);
+        assert_eq!(group["n"], 1);
+        assert!(group["maxPeakPpPerHour"].as_f64().unwrap() > 6000.);
+        assert!(group["maxAllocationErrorPp"].as_f64().unwrap() < 1e-6);
+        assert_eq!(group["invalid"], 0);
+    }
 
     #[test]
     fn weekly_replay_uses_only_credit_dates_known_at_the_origin() {
@@ -280,6 +374,14 @@ mod tests {
         let late = weekly(&rows);
         assert_eq!(late["guidance"]["adaptive"]["beyondCreditTarget"], 1);
         assert_eq!(late["guidance"]["adaptive"]["n"], 0);
+        assert_eq!(late["oneHour"]["matched"], 6);
+        assert!(
+            late["allocation"]["goals"]["creditUrgent"]["n"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        assert!(late["quality"]["paired"]["reset"].is_null());
         for mode in ["daily", "advanced"] {
             assert_eq!(late["guidance"][mode], natural["guidance"][mode]);
         }
