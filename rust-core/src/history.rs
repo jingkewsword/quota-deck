@@ -127,13 +127,15 @@ mod format {
         .into_iter()
         .find(|name| name.eq_ignore_ascii_case(level))
         .unwrap_or_default();
-        let token_window = data.get("tokenWindow").filter(|w| w.is_object()).map(|w| {
+        let quota_window = |w: &Value, period: u64| {
             json!({
                 "usedPercent": w["usedPercent"].as_f64().filter(|v| (0.0..=100.0).contains(v)),
                 "resetAt": w["resetAt"].as_u64(),
-                "periodMs": 5 * 3_600_000
+                "periodMs": period
             })
-        });
+        };
+        let token_window = data.get("tokenWindow").filter(|w| w.is_object())
+            .map(|w| quota_window(w, 5 * 3_600_000));
         let other: Vec<_> = data
             .get("others")
             .and_then(Value::as_array)
@@ -155,9 +157,13 @@ mod format {
                 }))
             })
             .collect();
+        let mut display = json!({"level":level,"tokenWindow":token_window,"others":other});
+        if let Some(weekly) = data.get("weeklyWindow").filter(|w| w.is_object()) {
+            display["weeklyWindow"] = quota_window(weekly, 168 * 3_600_000);
+        }
         Some(json!({
             "timestampMs":timestamp, "sampleIntervalMs":interval, "provider":"glm",
-            "data":{"level":level,"tokenWindow":token_window,"others":other}
+            "data":display
         }))
     }
 
@@ -369,6 +375,10 @@ mod format {
             );
             assert_eq!(chart_row(&record, "expected", NOW), None);
             let mut stale = provider;
+            stale["data"]["weeklyWindow"] = json!({"usedPercent":32,"key":"DO_NOT_PERSIST"});
+            let weekly = glm_record(&stale, 60_000).unwrap();
+            assert_eq!(weekly["data"]["weeklyWindow"],
+                json!({"usedPercent":32.0,"resetAt":null,"periodMs":604800000}));
             stale["error"] = json!("failed");
             assert!(glm_record(&stale, 60_000).is_none());
             assert!(glm_record(&json!({"error":"failed"}), 60_000).is_none());

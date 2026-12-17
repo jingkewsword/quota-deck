@@ -35,9 +35,7 @@ impl SupplierHistory {
             rows.clear();
             *revision = session;
         }
-        if meta["display"]["balance"] != true && meta["display"]["rate"] != true {
-            return;
-        }
+        // Visibility is a view preference, not a change to the authorized session.
         let (Some(t), Some(windows)) = (
             provider["dataAt"].as_u64(),
             provider["data"]["windows"].as_array(),
@@ -97,6 +95,9 @@ mod tests {
         meta["display"] = json!({"balance":false,"rate":false});
         history.record(&meta, &provider, 5);
         assert_eq!(history.get("example").unwrap().len(), 11);
+        let provider = json!({"dataAt":6_900_000,"data":{"windows":[{"id":"primary"}]}});
+        history.record(&meta, &provider, 5);
+        assert_eq!(history.get("example").unwrap().len(), 12);
         meta["display"]["rate"] = json!(true);
         meta["followSession"] = json!("new owner");
         history.record(&meta, &provider, 5);

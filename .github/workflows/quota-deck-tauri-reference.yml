@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: node ../scripts/check-tauri-release.mjs
       - name: Test renderer and bridge
-        run: node --test web/bridge.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs
+        run: node --test web/bridge.test.cjs web/report.test.cjs web/chart-view.test.cjs web/widget-layout.test.cjs web/settings-dialog.test.cjs web/dock-reveal.test.cjs
       - name: Test macOS core and desktop
         if: runner.os == 'macOS'
         shell: bash
@@ -78,6 +78,8 @@ jobs:
       - name: Install the Windows package and check WebView startup
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          QD_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           $version = node -p "require('./tauri.conf.json').version"
           $pkg = @(Get-ChildItem target/release/bundle/nsis -Filter '*-setup.exe')
@@ -90,6 +92,7 @@ jobs:
           $env:QUOTA_DECK_USER_DATA_DIR = $scratch
           $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $scratch 'webview'
           Remove-Item Env:GLM_API_KEY,Env:OPENAI_API_KEY,Env:CODEX_ACCESS_TOKEN -ErrorAction SilentlyContinue
+          ../scripts/check-windows-upgrade.ps1 -Installer $pkg[0].FullName -Version $version
           $p = Start-Process $pkg[0].FullName -ArgumentList "/S /D=$install" -WindowStyle Hidden -PassThru
           if (!$p.WaitForExit(120000)) { $p.Kill($true); throw 'NSIS installer timed out' }
           if ($p.ExitCode -ne 0) { throw "NSIS installer exited $($p.ExitCode)" }

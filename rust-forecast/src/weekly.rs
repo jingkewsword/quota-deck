@@ -30,6 +30,33 @@ struct Evidence {
 }
 pub(super) struct Recent(Vec<Evidence>);
 impl Recent {
+    // Recent and long-run profiles are smooth, but a single missing five-minute
+    // slot can abruptly switch between them. Taper that blend over ±30 min,
+    // on the local clock, before interpolating onto the forecast grid.
+    fn tapered(slots: &[Evidence]) -> Self {
+        const RADIUS: usize = 6;
+        let mut out = vec![Evidence::default(); COUNT];
+        for (i, value) in out.iter_mut().enumerate() {
+            let mut total = 0.;
+            for k in 0..=2 * RADIUS {
+                let slot = slots[(i + COUNT + k - RADIUS) % COUNT];
+                let weight = (RADIUS + 1 - k.abs_diff(RADIUS)) as f64;
+                total += weight;
+                value.coverage += weight * slot.coverage;
+                value.quiet += weight * slot.coverage * slot.quiet;
+            }
+            // A gap is not evidence of rest. Never add a zero-consumption
+            // override at a time with no supporting observations.
+            value.quiet = if slots[i].coverage > 0. {
+                value.quiet / value.coverage
+            } else {
+                0.
+            };
+            value.coverage /= total;
+        }
+        Self(out)
+    }
+
     pub fn evidence(&self, hour: f64) -> (f64, f64) {
         let x = hour.rem_euclid(24.) * 12. - 0.5;
         let left = (x.floor() as i32).rem_euclid(COUNT as i32) as usize;
@@ -101,7 +128,7 @@ impl Calendar {
                 v.coverage = v.coverage.min(1.);
             }
         }
-        Recent(slots)
+        Recent::tapered(&slots)
     }
 
     pub fn group_coverage(&self) -> f64 {
@@ -224,6 +251,25 @@ fn robust(values: &[(f64, f64)]) -> Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_missing_slot_cannot_switch_profiles_or_create_a_rest_at_midnight() {
+        let mut slots = [Evidence {
+            coverage: 1.,
+            quiet: 1.,
+        }; COUNT];
+        slots[0] = Evidence::default();
+        let smooth = Recent::tapered(&slots);
+        let (coverage, quiet) = smooth.evidence(0.5 / 12.);
+        assert!(coverage > 0.8 && coverage < 1.);
+        assert_eq!(quiet, 0.);
+        assert_eq!(smooth.0[1].coverage, smooth.0[COUNT - 1].coverage);
+        assert_eq!(smooth.evidence(12.), (1., 1.));
+        assert_eq!(
+            Recent::tapered(&[Evidence::default(); COUNT]).evidence(0.),
+            (0., 0.)
+        );
+    }
 
     #[test]
     fn sparse_or_irregular_slots_cannot_override_a_stable_day() {

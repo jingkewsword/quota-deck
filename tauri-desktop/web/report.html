@@ -3,17 +3,44 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Quota Deck · 上周用量周报</title>
+  <title>Quota Deck · Codex 用量历史</title>
   <link rel="stylesheet" href="report.css">
   <script defer src="report.js"></script>
 </head>
 <body>
   <header>
-    <div><h1>Codex 上周用量</h1><button disabled>保存 PNG</button></div>
-    <p>按各窗口本期开始前的 168 小时统计，仅计连续采样期间的消耗。</p>
-    <p>按本地日期分组。条形以各窗口单日最高实耗为基准，重置后累计可超过 100%。</p>
-    <output role="status">正在计算周报…</output>
+    <div class="heading">
+      <h1>Codex 用量历史</h1>
+      <button id="export" class="primary" aria-haspopup="dialog" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" aria-hidden="true">
+          <path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+        </svg>导出
+      </button>
+    </div>
+    <nav aria-label="统计范围">
+      <button id="older" aria-label="前一周" title="前一周">‹</button>
+      <button data-range="week" aria-pressed="true">上周</button>
+      <button id="newer" aria-label="后一周" title="后一周" disabled>›</button>
+      <button data-range="month" aria-pressed="false">近 30 天</button>
+      <button data-range="cycles" aria-pressed="false">按周期</button>
+    </nav>
+    <output role="status"></output>
   </header>
   <main></main>
+  <dialog aria-labelledby="export-title">
+    <h2 id="export-title">导出用量历史</h2>
+    <p id="export-range"></p>
+    <fieldset>
+      <legend>选择导出内容</legend>
+      <label><input type="checkbox" value="summary" checked>用量表与周期明细</label>
+      <label><input type="checkbox" value="balance">余额曲线</label>
+      <label><input type="checkbox" value="rate">消耗速率曲线</label>
+    </fieldset>
+    <div class="actions">
+      <button id="cancel">取消</button>
+      <button id="csv">导出 CSV</button>
+      <button id="save" class="primary">保存 PNG</button>
+    </div>
+  </dialog>
 </body>
 </html>

@@ -93,6 +93,7 @@ fn parse_draft(draft: &Value) -> Result<SupplierDraft, &'static str> {
     Ok(SupplierDraft {
         name: field(draft, "name")?,
         url: field(draft, "url")?,
+        allow_local: draft["allowLocal"] == true,
         header,
         primary: slot(&draft["primary"])?,
         weekly: optional("weekly")?,
@@ -108,12 +109,16 @@ fn editor_fields(draft: &SupplierDraft) -> Value {
         AuthHeader::Authorization => "raw",
         AuthHeader::ApiKey => "api",
     };
-    json!({
+    let mut fields = json!({
         "name":draft.name, "url":draft.url, "header":header,
         "primary":slot(&draft.primary),
         "weekly":draft.weekly.as_ref().map(slot),
         "monthly":draft.monthly.as_ref().map(slot)
-    })
+    });
+    if draft.allow_local {
+        fields["allowLocal"] = json!(true);
+    }
+    fields
 }
 
 #[tauri::command]
@@ -195,13 +200,7 @@ pub async fn widget_action(app: AppHandle, action: String) -> Result<(), &'stati
         "hide" => {
             let _ = main.close();
         }
-        "quit" => {
-            let _ = shell::save(&main);
-            if let Some(w) = app.get_webview_window("settings") {
-                let _ = shell::save(&w);
-            }
-            app.exit(0);
-        }
+        "quit" => shell::quit(&app),
         #[cfg(any(windows, target_os = "macos"))]
         "app" | "data" | "config" | "github" | "glm" => {
             #[cfg(windows)]
@@ -349,6 +348,11 @@ mod tests {
         let draft = parse_draft(&fields).unwrap();
         assert!(draft.preview().is_ok());
         assert_eq!(editor_fields(&draft), fields);
+        fields["allowLocal"] = json!(true);
+        fields["url"] = json!("http://localhost:18080/quota");
+        let local = parse_draft(&fields).unwrap();
+        assert!(local.preview().is_ok());
+        assert_eq!(editor_fields(&local), fields);
         fields.as_object_mut().unwrap().remove("weekly");
         assert!(parse_draft(&fields).is_err());
         fields["weekly"] = Value::Null;

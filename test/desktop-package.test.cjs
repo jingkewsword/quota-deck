@@ -19,7 +19,9 @@ test('桌面构建包含历史账号隔离模块', async t => {
   const bounded = path.join(dir, 'app', 'desktop', 'bounded-key-file.cjs')
   assert.equal(typeof require(bounded).readEncryptedKeyFile, 'function')
   const glm = path.join(dir, 'app', 'desktop', 'glm-provider.cjs')
-  assert.equal(typeof require(glm).glmData, 'function')
+  const { glmConfig, mapProviderResponse } = require(glm)
+  const sample = { success: true, data: { limits: [{ type: 'CREDIT_LIMIT', unit: 6, number: 1, percentage: 25 }] } }
+  assert.equal(mapProviderResponse(glmConfig, sample).weeklyWindow.usedPercent, 25)
   assert.equal(typeof require(path.join(dir, 'app', 'desktop', 'extra-key-store.cjs')).createExtraKeyStore, 'function')
   assert.equal(typeof require(path.join(dir, 'app', 'desktop', 'extra-history.cjs')).createExtraHistory, 'function')
   assert.equal(typeof require(path.join(dir, 'app', 'desktop', 'extra-display-store.cjs')).createExtraDisplayStore, 'function')

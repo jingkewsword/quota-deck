@@ -37,7 +37,7 @@ const {
 const { demoQuota } = require('./demo.cjs')
 const { createExtraHistory } = require('./extra-history.cjs')
 const { createExtraDisplayStore, effectiveDisplay } = require('./extra-display-store.cjs')
-const { glmConfig, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('./glm-provider.cjs')
+const { glmConfig, mapProviderResponse, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('./glm-provider.cjs')
 
 const smoke = process.argv.includes('--smoke-test')
 const demo = smoke || process.argv.includes('--demo')
@@ -256,10 +256,10 @@ function traySummary() {
   }
   return [
     `${demo ? '演示 · ' : ''}Quota Deck`,
-    part('GLM', providers.glm, (data) => ({
-      used: data?.tokenWindow?.usedPercent,
-      resetAt: data?.tokenWindow?.resetAt
-    })),
+    part('GLM', providers.glm, (data) => {
+      const quota = data?.tokenWindow ?? data?.weeklyWindow
+      return { used: quota?.usedPercent, resetAt: quota?.resetAt }
+    }),
     part('Codex', providers.codex, (data) => ({
       used: data?.windows?.[0]?.usedPercent,
       resetAt: data?.windows?.[0]?.resetAt
@@ -527,11 +527,10 @@ function refreshExtraAutomatically(config, transport = requestJson, readCredenti
       if (!current()) return
       const legacy = process.platform === 'linux' ? null : () => approvalStore.read(id)
       if (!(await networkGuard.check(id, config, addresses, current, legacy)) || !current()) return
-      const mapped = mapResponse(config, await transport(config, credential, {
+      const data = mapProviderResponse(config, await transport(config, credential, {
         signal: job.controller.signal, approvedAddresses: addresses, allowPreviouslyApprovedPrivate: id !== 'glm'
       }))
       if (!current()) return
-      const data = id === 'glm' ? adaptGlm(mapped) : mapped
       const dataAt = Date.now()
       providers[id] = { data, dataAt, error: null }
       if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, data.windows, dataAt, intervalMinutes * 60000)
@@ -638,14 +637,13 @@ function refreshExtra(config, transport = requestJson) {
         if (shutdownStarted || approvedExtras.get(id) !== approval) return
       }
       readyToRequest = true
-      const mapped = mapResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
+      const data = mapProviderResponse(config, await transport(config, approval.credential, { signal: approval.controller.signal, approvedAddresses: approval.addresses }))
       if (shutdownStarted || approvedExtras.get(id) !== approval) return
       if (persistentApprovals) {
         const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && approvedExtras.get(id) === approval)
         if (!saved || shutdownStarted || approvedExtras.get(id) !== approval) return
         approvalStorageFailures.delete(id)
       }
-      const data = id === 'glm' ? adaptGlm(mapped) : mapped
       const dataAt = Date.now()
       providers[id] = { data, dataAt, error: null }
       if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, data.windows, dataAt, sampleIntervalMs)
@@ -917,7 +915,7 @@ async function confirmExtraProvider(config, testHooks = {}) {
   const sampleIntervalMs = intervalMinutes * 60000
   pendingExtras.set(id, approval)
   try {
-    const data = await connectExtra(config, credential, async ({ domain, header, addresses }) => {
+    const displayData = await connectExtra(config, credential, async ({ domain, header, addresses }) => {
       approval.addresses = addresses
       const answer = await messageBox({
         type: 'warning', buttons: ['取消', '允许并测试连接'], defaultId: 0, cancelId: 0,
@@ -925,16 +923,15 @@ async function confirmExtraProvider(config, testHooks = {}) {
         detail: `请求域名：${domain}\n解析的 IPv4 地址：${addresses.join(', ')}${addresses.some(privateV4) ? '\n包含私有网络地址，请确认该服务及网络可信。' : ''}\nAPI Key 来源：${source}（SHA-256 指纹 ${fingerprint}）\nAPI Key 将放入 ${header} 请求头。${process.platform === 'linux' ? '当前平台只在本次运行保留授权，重启后需要重新授权。' : '授权会加密保存，重启后仍会向确认过的地址发送请求；请求目标、密钥或地址发生变化须重新授权。'}`
       })
       return answer.response === 1 && (id === 'glm' || !extraConfigTransition) && pendingExtras.get(id) === approval && knownConfig(config)
-    }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) })
+    }, testHooks.transport, { signal: approval.controller.signal, ...(testHooks.resolve4 ? { resolve4: testHooks.resolve4 } : smoke ? { resolve4: async () => ['8.8.8.8'] } : {}) }, mapProviderResponse)
     if (pendingExtras.get(id) !== approval) return
-    if (!data) { revokeExtra(id); return }
+    if (!displayData) { revokeExtra(id); return }
     if (persistentApprovals) {
       const saved = await approvalStore.save(id, { version: 1, ...approval.identity, addresses: approval.addresses }, () => !shutdownStarted && pendingExtras.get(id) === approval && knownConfig(config))
       if (!saved || pendingExtras.get(id) !== approval) return
     }
     pendingExtras.delete(id)
     approvedExtras.set(id, approval)
-    const displayData = id === 'glm' ? adaptGlm(data) : data
     const dataAt = Date.now()
     providers[id] = { data: displayData, dataAt, error: null }
     if (id !== 'glm' && (effectiveDisplay(config, displayOverrides).balance || effectiveDisplay(config, displayOverrides).rate)) extraHistory.add(id, displayData.windows, dataAt, sampleIntervalMs)
@@ -2339,9 +2336,20 @@ async function runSmoke() {
   const tooltipAndRefresh = await win.webContents.executeJavaScript(`(() => {
     const line = document.querySelector('.credit-line')
     const tooltip = document.querySelector('#tooltip')
-    line.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    const count = line.querySelector('.value')
+    const hover = node => node.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))
+    hover(line)
+    const gapHidden = tooltip.hidden
+    hover(line.querySelector('.name'))
+    const labelHidden = tooltip.hidden
+    hover(count)
     const shown = !tooltip.hidden && tooltip.textContent.includes('1 张')
-    line.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }))
+    count.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: line }))
+    const hidden = tooltip.hidden
+    // Smoke windows can be hidden; exercise the same delegated focus handlers.
+    count.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    const focused = count.tabIndex === 0 && line.tabIndex === -1 && !tooltip.hidden && count.getAttribute('aria-describedby') === 'tooltip'
+    count.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
     const creditLine = line.textContent
     // 两侧同为灰色；虚线下划线只加在「余 N 张可用」上。
     const [creditLeft, creditRight] = [...line.children].map((node) => getComputedStyle(node))
@@ -2357,10 +2365,13 @@ async function runSmoke() {
     const buttonAnimation = getComputedStyle(refresh).animationName
     const iconAnimation = getComputedStyle(refresh.querySelector('.refresh-icon')).animationName
     document.body.classList.remove('locked', 'refreshing')
-    return { shown, creditLine, creditStyle, hidden: tooltip.hidden, visible, buttonAnimation, iconAnimation,
+    return { shown, gapHidden, labelHidden, focused, creditLine, creditStyle, hidden: hidden && tooltip.hidden, visible, buttonAnimation, iconAnimation,
       reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
       nativeTitles: document.querySelectorAll('[title]').length }
   })()`)
+  expect('credit expiry gap is inert', tooltipAndRefresh.gapHidden, true)
+  expect('credit expiry label is inert', tooltipAndRefresh.labelHidden, true)
+  expect('credit expiry keyboard focus', tooltipAndRefresh.focused, true)
   expect('credit expiry hover', tooltipAndRefresh.shown, true)
   expect('credit tooltip hides', tooltipAndRefresh.hidden, true)
   expect('refresh visible while locked', tooltipAndRefresh.visible, true)
@@ -2452,6 +2463,43 @@ async function runSmoke() {
     if (ghostWidths[0] < 75 || ghostWidths[0] > 85)
       failures.push(`glm ghost width expected ~80%, got ${ghostWidths[0]}%`)
   } else failures.push(`expected 2 ghost widths, got ${JSON.stringify(ghostWidths)}`)
+  await refreshExtra(glmConfig, async () => ({
+    success: true, data: { level: 'lite', limits: [
+      { type: 'CREDIT_LIMIT', unit: 6, number: 1, percentage: 26, nextResetTime: Date.now() + 3 * day },
+      { type: 'CREDIT_LIMIT', unit: 3, number: 5, percentage: 0 }
+    ] }
+  }))
+  await probeWhen(`p => {
+    const card = document.querySelector('[data-provider="glm"]')
+    const windows = [...card.querySelectorAll('.window')]
+    return windows.length === 2 && !card.querySelector('.extra-action:not(.extra-website)') &&
+      windows.map(w => w.querySelector('.window-label').textContent).join() === '5h 窗口,每周' &&
+      windows.map(w => w.querySelector('.window-percent').textContent).join() === '0%,26%' &&
+      windows.map(w => w.querySelector('.bar-fill').style.width).join() === '0%,26%'
+  }`)
+  const captureGlm = async suffix => {
+    if (!process.env.QUOTA_DECK_SMOKE_OUTPUT) return
+    const bounds = win.getBounds()
+    win.setBounds({ ...bounds, height: Math.max(bounds.height, 500) })
+    await win.webContents.executeJavaScript("document.querySelector('#cards').scrollTop = 0")
+    await captureSmokeOutput(suffix)
+    win.setBounds(bounds)
+  }
+  await captureGlm('glm-credit')
+  setPreferences({ showRemaining: true })
+  await probeWhen(`p => [...document.querySelectorAll('[data-provider="glm"] .window-percent')]
+    .map(node => node.textContent).join() === '100%,74%'`)
+  setPreferences({ showRemaining: false })
+  await refreshExtra(glmConfig, async () => glmSample)
+  await probeWhen(`p => {
+    const card = document.querySelector('[data-provider="glm"]')
+    return card.querySelectorAll('.window').length === 1 &&
+      card.querySelector('.window-label').textContent === '5h 窗口' &&
+      card.querySelector('.window-percent').textContent === '47%' &&
+      card.querySelector('.bar-fill').style.width === '47%' &&
+      card.querySelector('.extra-action').textContent === '展开额外用量'
+  }`)
+  await captureGlm('glm-legacy')
   // 开启 MCP 余额显示。
   setPreferences({ showMcp: true })
   const mcpProbe = await probeWhen('p => p.showMcp === true && p.dom.glmLines === 1')

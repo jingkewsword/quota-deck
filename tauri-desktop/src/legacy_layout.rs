@@ -26,7 +26,6 @@ pub fn for_display(bytes: &[u8]) -> Option<Value> {
         }
     }
     for key in [
-        "showLastWeek",
         "showRemaining",
         "showMcp",
         "codexDaily",
@@ -127,7 +126,7 @@ mod tests {
         let source = br#"{"bounds":{"x":1},"apiKey":"DO NOT RETURN","intervalMinutes":10,"locked":true,"edgeLength":980,"edgeAutoHide":true,
         "preferences":{"visible":["untrusted","codex","codex"],"order":["codex","glm"],"theme":"dark",
         "fontSize":"private string","rateChart":"high","collapsed":{"codex":true,"unknown":true},
-        "showRemaining":true,"showForecast":false,"history":"never"}}"#;
+        "showRemaining":true,"showForecast":false,"showLastWeek":true,"history":"never"}}"#;
         assert_eq!(
             for_display(source).unwrap(),
             json!({

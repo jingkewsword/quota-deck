@@ -1,4 +1,42 @@
 #tooltip { white-space:pre-line }
+.chart-reset { padding-block: 5px; margin-top: -5px; box-sizing: content-box; }
+.chart-reset::before { top: 5px; bottom: 5px; }
+.chart-reset::after { top: 5px; }
+.chart-reset.event-gap::after { box-sizing: border-box; background: transparent; border: 1px solid currentColor; }
+.chart-reset.event-small:not(:hover):not(:focus) { opacity: .55; }
+.chart-reset.event-small::after { width: 4px; height: 4px; }
+.settings .provider-toolbar {
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;
+  gap:8px 12px;margin-bottom:16px;
+}
+.settings .provider-toolbar h2 {padding-bottom:0}
+.settings .provider-toolbar .actions {display:flex;gap:8px;justify-content:flex-end;margin-left:auto}
+.settings .provider-toolbar .action {min-height:32px;font-weight:500}
+.settings .provider-toolbar [data-key="addSource"] {
+  background:var(--green);color:rgb(var(--panel-rgb));border-color:transparent;font-weight:650;
+}
+.settings .provider-toolbar [data-key="addSource"]:enabled:hover {
+  background:color-mix(in srgb,var(--green) 88%,var(--foreground));
+}
+.settings .app-actions,.settings .chart-toolbar {flex-wrap:wrap;gap:8px}
+.settings .app-actions [data-key="inherit"] {margin-right:auto}
+.settings .provider-info .actions {justify-content:flex-end}
+.settings dialog[data-kind="editor"] h3 {font-size:14px;margin:16px 0 8px}
+.settings dialog[data-kind="editor"] label:has(> input[type="checkbox"]) {
+  display:flex;width:fit-content;min-height:24px;cursor:pointer;
+}
+.settings dialog[data-kind="editor"] input[type="checkbox"] {
+  order:-1;flex:none;margin:0;accent-color:var(--green);cursor:pointer;
+}
+@media (max-width:380px) {
+  .settings .range-control {grid-template-columns:minmax(0,1fr) 24px 84px;row-gap:0}
+  .settings .range-control .slider {grid-column:1/-1;grid-row:2}
+  .settings .range-control .value-box {grid-column:3;grid-row:1}
+  .settings .provider-info .actions .action {padding-inline:6px}
+  .settings dialog:is([data-kind="editor"],[data-kind="glm"]) label:not(:has([type="checkbox"])) {
+    grid-template-columns:minmax(0,1fr);gap:4px;
+  }
+}
 .rust-history-note { color:inherit; text-align:center; font-size:11px; padding:4px }
 #footer .footer-actions button:first-child { min-width:32px }
 .settings dialog {
@@ -38,6 +76,45 @@
 .settings dialog .dialog-actions .dialog-save:enabled:hover {
   background:color-mix(in srgb,var(--green) 88%,var(--foreground));
 }
+.settings dialog[data-kind="authorize"] {padding-bottom:10px}
+.settings dialog[data-kind="authorize"] h2 {padding:0 0 10px;font-size:16px}
+.auth-state {
+  flex:none;font-size:12px;font-weight:500;border-radius:12px;padding:2px 9px;
+  color:var(--yellow);background:color-mix(in srgb,currentColor 10%,transparent);
+}
+.auth-state[data-saved="true"] {color:var(--green)}
+.auth-endpoint {
+  padding:9px 11px;background:rgb(var(--ink-rgb) / .045);border-radius:8px;
+  font:12px/1.6 Consolas,monospace;overflow-wrap:anywhere;user-select:text;color:var(--muted);
+}
+.auth-url {color:var(--foreground)}
+.auth-url + div:not(:empty) {margin-top:5px;border-top:1px solid var(--card-border);padding-top:5px}
+.settings dialog[data-kind="authorize"] small {margin:9px 0;color:var(--muted);font-size:13px}
+.settings dialog[data-kind="authorize"] small.auth-warning {color:var(--red);font-weight:600}
+.settings dialog[data-kind="authorize"][data-reviewed="false"] :is(label,.auth-submit) {display:none}
+.settings dialog[data-kind="authorize"] .dialog-actions {margin:10px 0 12px;padding:0;border:0}
+.settings dialog[data-kind="authorize"] .dialog-buttons {width:100%;gap:6px;flex-wrap:nowrap}
+.settings dialog[data-kind="authorize"] .dialog-buttons .action {min-width:0;padding-inline:10px}
+.settings dialog[data-kind="authorize"][data-reviewed="true"] .dialog-buttons .action:first-child {margin-right:auto}
+.auth-management {display:flex;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--card-border)}
+.settings .auth-management .action {background:transparent;border:0;color:var(--muted);padding:5px 6px}
+.settings .auth-management .auth-remove {margin-left:auto;color:var(--red)}
+.settings .auth-management .auth-remove:hover {background:color-mix(in srgb,var(--red) 10%,transparent)}
+@media (max-width:360px) {
+  .settings dialog[data-kind="authorize"] {padding-inline:12px}
+  .settings dialog[data-kind="authorize"] .dialog-buttons .action {padding-inline:6px}
+  .settings .auth-management .action {padding-inline:3px}
+}
+.note .configure-key {
+  margin-left:9px;border:0;background:none;color:var(--foreground);font:inherit;padding:2px 0;
+  cursor:pointer;text-decoration:underline;text-underline-offset:3px;white-space:nowrap;
+}
+.note .configure-key:is(:hover,:focus-visible) {color:var(--green)}
+.settings dialog[data-kind="network"] h2 {overflow-wrap:anywhere}
+.settings dialog[data-kind="network"] .row {padding:0;gap:8px;flex-wrap:wrap}
+.settings dialog[data-kind="network"] section small {color:var(--muted)}
+.settings dialog[data-kind="network"] input:focus-visible {outline:2px solid var(--green);outline-offset:2px}
+.settings dialog .dialog-actions .dialog-test {margin-inline-end:auto}
 .settings dialog .dialog-actions .dialog-clear {
   margin-inline-end:auto;padding-inline:6px;background:transparent;border-color:transparent;
   color:color-mix(in srgb,var(--red) 85%,var(--muted));
@@ -52,16 +129,46 @@
 .settings dialog .actions,.settings .choices {flex-wrap:wrap}
 .settings-notice {position:fixed;bottom:12px;left:5%;right:5%;text-align:center;background:rgb(var(--panel-rgb));padding:10px;border:1px solid var(--card-border);border-radius:10px}
 
+.week-nav {
+  display:inline-grid;grid-template-columns:1.35em minmax(2.85em,auto) 1.35em;
+  align-items:center;text-align:center;align-self:center;white-space:nowrap
+}
+.week-nav button {
+  display:grid;place-items:center;width:1.35em;height:1.35em;border:0;border-radius:4px;
+  padding:0;background:transparent;color:inherit;font:inherit;cursor:pointer
+}
+.week-nav button::before {
+  content:'';width:.38em;height:.38em;border:solid currentColor;border-width:0 1.6px 1.6px 0
+}
+.week-older::before {transform:translateX(12%) rotate(135deg)}
+.week-newer::before {transform:translateX(-12%) rotate(-45deg)}
+.week-nav button:disabled {opacity:.26;cursor:default}
+.week-nav button:enabled:hover {color:var(--foreground);background:rgb(var(--ink-rgb) / .1)}
+.week-nav button:focus-visible {outline:1px solid var(--green);outline-offset:-1px}
+.window-head:has(.week-nav) {align-items:center;flex-wrap:wrap;row-gap:3px}
+.window-last-week .week-nav {align-self:flex-start}
+.window-next-week .week-expiry-summary {color:var(--muted);font-size:.82em}
+.window-next-week .bar-row {margin-top:3px}
+.window-next-week .bar-resets {z-index:3}
+.window-next-week .window-meta {flex-wrap:wrap;row-gap:2px}
 .week-switch {display:flex;gap:2px;background:rgb(var(--ink-rgb) / .055);padding:2px;border-radius:6px;align-self:center}
 .week-switch button {font:inherit;font-size:.77em;line-height:1.4;padding:1px 6px;border:0;border-radius:4px;cursor:pointer;color:var(--muted);background:transparent}
 .week-switch button:hover,.week-switch button[aria-pressed=true]{background:rgb(var(--ink-rgb) / .12);color:var(--foreground)}
 .actual-pace {color:#74b5ff}
 .target-pace {color:#e5bd72;margin-inline-start:7px}
+.target-pace + .target-pace {display:inline-block;white-space:nowrap}
 body[data-theme=light] .actual-pace {color:#1564ad}
 body[data-theme=light] .target-pace {color:#936115}
 .chart-caption {align-items:baseline;flex-wrap:wrap}
 .chart-caption .chart-value {margin-left:auto}
 .chart-gap-line.chart-backfill {stroke-dasharray:2 1.5}
 .chart-credit-mean {stroke:#d39a39;stroke-opacity:.58;stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
-.chart-recommended {stroke-opacity:.85}
+.chart-gap-edge {stroke-width:1;stroke-dasharray:2 2;pointer-events:none}
+.chart-recommended {stroke-opacity:.85;stroke-linejoin:round}
 .provider-card.dragging {position:relative;z-index:5;will-change:transform}
+/* Confirmed cycle boundaries live on the time axis, not on the balance line. */
+.chart-reset.event-cycle::after {
+  background: transparent;
+  border: 1px solid currentColor;
+  box-sizing: border-box;
+}

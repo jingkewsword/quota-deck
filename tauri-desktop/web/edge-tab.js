@@ -18,7 +18,7 @@ function updateEdgeTab(now = Date.now()) {
   for (const id of ids) {
     const provider = state.providers?.[id]
     const data = provider?.data
-    const weekly = data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
+    const weekly = data?.weeklyWindow ?? data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
     const quota = weekly ?? data?.tokenWindow ?? data?.windows?.[0]
     if (!Number.isFinite(quota?.usedPercent)) continue
     percent = displayPercent(quota.usedPercent)

@@ -20,6 +20,7 @@ pub enum AuthHeader {
 pub struct SupplierDraft {
     pub name: String,
     pub url: String,
+    pub allow_local: bool,
     pub header: AuthHeader,
     pub primary: SlotDraft,
     pub weekly: Option<SlotDraft>,
@@ -121,6 +122,7 @@ impl SupplierDraft {
         let mut draft = Self {
             name: source.name.into(),
             url: source.url.into(),
+            allow_local: source.loopback,
             header: match (source.header, source.prefix) {
                 ("Authorization", "Bearer ") => AuthHeader::Bearer,
                 ("Authorization", "") => AuthHeader::Authorization,
@@ -139,7 +141,11 @@ impl SupplierDraft {
             }
         }
         // Require a lossless round trip even for numeric-looking object keys and legacy flags.
-        if draft.declaration().map_err(|_| ADVANCED)?["slots"] != entry["slots"] {
+        let mut round_trip = draft.declaration().map_err(|_| ADVANCED)?;
+        if draft.allow_local {
+            round_trip["slots"][0]["label"] = entry["slots"][0]["label"].clone();
+        }
+        if round_trip["slots"] != entry["slots"] {
             return Err(ADVANCED);
         }
         Ok(draft)
@@ -150,13 +156,27 @@ impl SupplierDraft {
         let new = self.declaration()?;
         entry["name"] = new["name"].clone();
         entry["request"]["url"] = new["request"]["url"].clone();
+        if self.allow_local {
+            entry["request"]["allowLocal"] = json!(true);
+        } else if original["request"]["allowLocal"] == true {
+            entry["request"]
+                .as_object_mut()
+                .ok_or(ADVANCED)?
+                .remove("allowLocal");
+        }
         if original["auth"]["header"] != new["auth"]["header"]
             || original["auth"]["prefix"] != new["auth"]["prefix"]
         {
             entry["auth"]["header"] = new["auth"]["header"].clone();
             entry["auth"]["prefix"] = new["auth"]["prefix"].clone();
         }
+        let label = entry["slots"][0]["label"].clone();
         entry["slots"] = new["slots"].clone();
+        if self.allow_local && original["request"]["allowLocal"] == true
+            && label != original["slots"][0]["label"]
+        {
+            entry["slots"][0]["label"] = label;
+        }
         if entry["display"] == original["display"] {
             entry["display"] = new["display"].clone();
         }
@@ -169,7 +189,11 @@ impl SupplierDraft {
         if name.is_empty() || name.len() > 180 {
             return Err("请填写供应商名称，最长 180 字节");
         }
-        if custom_source::checked_https(&json!(url)).is_none()
+        if self.allow_local {
+            if custom_source::checked_local(&json!(url)).is_none() {
+                return Err("请填写 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径");
+            }
+        } else if custom_source::checked_https(&json!(url)).is_none()
             || url.chars().any(char::is_whitespace)
             || reqwest::Url::parse(url)
                 .ok()
@@ -198,10 +222,13 @@ impl SupplierDraft {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "系统时间无效")?
             .as_nanos();
-        let entry = json!({"id":format!("custom-{nonce:x}"),"name":name,"visible":true,
+        let mut entry = json!({"id":format!("custom-{nonce:x}"),"name":name,"visible":true,
             "request":{"url":url,"allowPrivate":false},
             "auth":{"env":format!("QUOTA_DECK_{nonce:X}_KEY"),"header":header,"prefix":prefix},
             "slots":slots,"display":{"balance":chart,"rate":chart}});
+        if self.allow_local {
+            entry["request"]["allowLocal"] = json!(true);
+        }
         custom_source::parse(&entry)?;
         Ok(entry)
     }
@@ -393,7 +420,33 @@ fn modify(
 mod tests {
     use super::*;
     #[test]
+    fn loopback_editor_requires_opt_in_and_round_trips() {
+        let mut draft = SupplierDraft {
+            name: "Local".into(),
+            url: "http://localhost:9000/usage".into(),
+            primary: SlotDraft {
+                used: "used".into(),
+                limit: "total".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(draft.declaration().is_err());
+        draft.allow_local = true;
+        let mut entry = draft.declaration().unwrap();
+        entry["slots"][0]["label"] = json!("Units");
+        assert!(SupplierDraft::decode(&entry).unwrap().allow_local);
+        draft.apply(&mut entry).unwrap();
+        assert_eq!(entry["slots"][0]["label"], "Units");
+        draft.allow_local = false;
+        draft.url = "https://example.org/quota".into();
+        draft.apply(&mut entry).unwrap();
+        assert!(!custom_source::parse(&entry).unwrap().loopback);
+    }
+
+    #[test]
     fn draft_creates_and_appends_without_overwriting_invalid_config() {
+        let _isolation = crate::isolate_test_file_locks();
         let draft = SupplierDraft {
             name: "Example".into(),
             url: "https://quota.example.org/usage".into(),

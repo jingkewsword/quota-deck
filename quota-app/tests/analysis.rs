@@ -83,3 +83,29 @@ fn supplier_window_id_does_not_grant_codex_algorithms() {
     session.remove("sample");
     assert!(session.datasets().is_empty());
 }
+
+#[test]
+fn hidden_supplier_lines_keep_samples_but_not_another_sessions_data() {
+    let mut session = Suppliers::default();
+    let mut source = json!({"id":"sample","revision":"a","display":{"rate":false,"balance":false}});
+    for i in 0..=12 {
+        session.record(
+            &source,
+            &json!({"dataAt":NOW-(12-i)*300_000,"data":data(i)}),
+            5,
+        );
+    }
+    let samples = session.datasets();
+    assert!(
+        !samples["sample"].analyze(NOW, Options::default())[0]
+            .rates
+            .is_empty()
+    );
+    source["followSession"] = json!("new lease");
+    let fresh = session
+        .record(&source, &json!({"dataAt":NOW,"data":data(12)}), 5)
+        .unwrap();
+    assert!(fresh.analyze(NOW, Options::default())[0].rates.is_empty());
+    session.record(&source, &json!({"error":"offline"}), 5);
+    assert!(session.datasets().is_empty());
+}
