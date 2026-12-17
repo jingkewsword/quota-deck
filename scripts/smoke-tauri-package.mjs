@@ -21,6 +21,9 @@ const env = {
 }
 for (const key of ['GLM_API_KEY', 'OPENAI_API_KEY', 'CODEX_ACCESS_TOKEN']) delete env[key]
 
+const portable = process.argv[3] === '--portable'
+if (portable) env.QUOTA_DECK_PORTABLE_PROBE = '1'
+else delete env.QUOTA_DECK_PORTABLE_PROBE
 const child = spawn(resolve(binary), ['--smoke-test'], { env, stdio: 'inherit', windowsHide: true })
 const watchdog = setTimeout(() => {
   console.error('Timed out waiting for packaged WebView to signal readiness')
@@ -41,7 +44,8 @@ child.once('exit', (code, signal) => {
   }
   let proof
   try { proof = readFileSync(ready, 'utf8') } catch {}
-  if (proof !== 'QUOTA_DECK_RENDERER_READY ' + version) {
+  const expected = portable ? 'QUOTA_DECK_PORTABLE_READY ' : 'QUOTA_DECK_RENDERER_READY '
+  if (proof !== expected + version) {
     console.error('Packaged renderer did not report readiness for version', version)
     process.exitCode = 1
     return

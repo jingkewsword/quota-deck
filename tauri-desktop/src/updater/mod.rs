@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "desktop")]
 mod native;
+#[cfg(all(windows, feature = "portable"))]
+pub(crate) mod portable;
 #[cfg(feature = "desktop")]
 pub(crate) use native::*;
 
@@ -27,8 +29,10 @@ fn public_key(raw: Option<&str>) -> Option<&str> {
     Some(key)
 }
 
+const PORTABLE: (&str, &str) = ("windows-x86_64-portable", "windows-x64-portable.exe");
 fn target(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
     match (os, arch) {
+        ("windows", "x86_64") if cfg!(feature = "portable") => Some(PORTABLE),
         ("windows", "x86_64") => Some(("windows-x86_64", "windows-x64-setup.exe")),
         ("macos", "aarch64") => Some(("darwin-aarch64", "macos-arm64.app.tar.gz")),
         ("macos", "x86_64") => Some(("darwin-x86_64", "macos-x64.app.tar.gz")),

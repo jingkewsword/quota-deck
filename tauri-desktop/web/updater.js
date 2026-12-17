@@ -30,7 +30,7 @@
     badge.setAttribute('aria-label',(gear?'设置':'关于')+(notify?'，有新版本':''))
     if(gear || !byId('updates'))return
 
-    if(currentVersion)byId('version').textContent='版本 '+currentVersion
+    if(currentVersion)byId('version').textContent='版本 '+currentVersion+(state.portable?' · 免安装版':'')
     const check=control('check')
     const auto=control('auto')
     const downloading=phase==='downloading'
@@ -48,7 +48,7 @@
       current:'已是最新版本',
       available:(skipped?'已跳过 ':'发现新版本 ') + version + (published?' · '+published:''),
       downloading:'正在下载 '+version,
-      installing:'正在安装更新，完成后将自动重启…',
+      installing:state?.portable?'正在验证并替换程序，完成后将自动重启…':'正在安装更新，完成后将自动重启…',
       error:'更新未完成'
     }[phase]
     control('detail').hidden=!title && !actionError

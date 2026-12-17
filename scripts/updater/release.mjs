@@ -19,6 +19,7 @@ export function files(version) {
   const prefix = 'Quota-Deck-' + version + '-'
   return {
     'windows-x86_64': prefix + 'windows-x64-setup.exe',
+    'windows-x86_64-portable': prefix + 'windows-x64-portable.exe',
     'darwin-aarch64': prefix + 'macos-arm64.app.tar.gz',
     'darwin-x86_64': prefix + 'macos-x64.app.tar.gz',
   }
@@ -58,6 +59,18 @@ export function verifySignature(pub, name, version, signature, bytes) {
   }
 }
 
+export function verifyPrevious(pub, version, manifest, assets) {
+  ok(manifest.version === version)
+  for (const [platform, name] of Object.entries(files(version))) {
+    // A release that predates portable builds has neither the entry nor the EXE.
+    if (platform === 'windows-x86_64-portable' && !Object.hasOwn(manifest.platforms, platform) &&
+      !assets.some(asset => asset.name === name)) continue
+    const signature = manifest.platforms[platform]?.signature
+    ok(signature, 'Previous release missing signature for ' + platform)
+    verifySignature(pub, name, version, signature)
+  }
+}
+
 export function releaseNotes(changelog, version) {
   const sections = changelog.replaceAll('\r\n', '\n').split(/^## /m)
     .filter(section => section.startsWith('[' + version + '] - '))
@@ -74,7 +87,8 @@ function sha256(bytes) {
 export function prepare(dir, version, pub, notes, date) {
   const platforms = {}
   const names = Object.values(files(version))
-  const assets = [...names, ...names.slice(1).map(name => name.replace(/\.app\.tar\.gz$/, '.dmg'))]
+  const archives = names.filter(name => name.endsWith('.app.tar.gz'))
+  const assets = [...names, ...archives.map(name => name.replace(/\.app\.tar\.gz$/, '.dmg'))]
   const expected = [...assets, ...names.map(name => name + '.sig')]
   deepStrictEqual(readdirSync(dir).sort(), expected.sort(), 'Unexpected or missing release files')
   for (const name of expected) {

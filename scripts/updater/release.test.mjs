@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { newer, parseKey, prepare, releaseNotes, verifyDraft, verifySignature } from './release.mjs'
+import { newer, parseKey, prepare, releaseNotes, verifyDraft, verifyPrevious, verifySignature } from './release.mjs'
 
 test('stable version ordering and unambiguous notes', () => {
   assert.equal(newer('0.10.0', '0.9.9'), true)
@@ -21,7 +21,7 @@ test('stable version ordering and unambiguous notes', () => {
   assert.throws(() => parseKey(''))
 })
 
-test('real Tauri CLI, disposable key, all three platforms and complete draft', t => {
+test('real Tauri CLI, disposable key, all four targets and complete draft', t => {
   const root = mkdtempSync(join(tmpdir(), 'qd-test-'))
   t.after(() => rmSync(root, {recursive:true, force:true}))
   const cli = fileURLToPath(new URL('./node_modules/@tauri-apps/cli/tauri.js', import.meta.url))
@@ -32,9 +32,10 @@ test('real Tauri CLI, disposable key, all three platforms and complete draft', t
   run('generate','--ci','-p','','-w',key)
   const pub = parseKey(readFileSync(key + '.pub','utf8').trim())
   const win = 'Quota-Deck-0.5.6-windows-x64-setup.exe'
+  const portable = 'Quota-Deck-0.5.6-windows-x64-portable.exe'
   const arm = 'Quota-Deck-0.5.6-macos-arm64.app.tar.gz'
   const intel = 'Quota-Deck-0.5.6-macos-x64.app.tar.gz'
-  for (const name of [win,arm,intel]) {
+  for (const name of [win,portable,arm,intel]) {
     writeFileSync(join(root,name), name)
     run('sign','--app-version','0.5.6',join(root,name))
   }
@@ -51,15 +52,26 @@ test('real Tauri CLI, disposable key, all three platforms and complete draft', t
   for (const name of [arm,intel]) writeFileSync(join(root,name.replace('.app.tar.gz','.dmg')),name)
   const assets = generate().map(asset => ({...asset,state:'uploaded'}))
   const manifest = JSON.parse(readFileSync(join(root,'latest.json')))
-  assert.equal(assets.length,6)
+  assert.equal(assets.length,7)
   assert.equal(manifest.version,'0.5.6')
   assert.equal(manifest.pub_date,'2026-12-16T00:00:00.000Z')
   assert.equal(manifest.notes,'更新')
-  assert.deepEqual(Object.keys(manifest.platforms).sort(),['darwin-aarch64','darwin-x86_64','windows-x86_64'])
-  for (const [target, name] of [['darwin-aarch64',arm],['darwin-x86_64',intel],['windows-x86_64',win]]) {
+  const targets = {'darwin-aarch64':arm,'darwin-x86_64':intel,'windows-x86_64':win,'windows-x86_64-portable':portable}
+  assert.deepEqual(Object.keys(manifest.platforms).sort(),Object.keys(targets))
+  for (const [target, name] of Object.entries(targets)) {
     assert.equal(manifest.platforms[target].url,'https://github.com/Moyf/quota-deck/releases/download/v0.5.6/' + name)
     assert.equal(manifest.platforms[target].signature,readFileSync(join(root,name + '.sig'),'utf8').trim())
   }
+  verifyPrevious(pub,'0.5.6',manifest,assets)
+  const legacy = structuredClone(manifest)
+  delete legacy.platforms['windows-x86_64-portable']
+  const legacyAssets = assets.filter(asset => asset.name !== portable)
+  verifyPrevious(pub,'0.5.6',legacy,legacyAssets)
+  assert.throws(() => verifyPrevious(pub,'0.5.6',legacy,assets), /missing signature for windows-x86_64-portable/)
+  delete legacy.platforms['windows-x86_64']
+  assert.throws(() => verifyPrevious(pub,'0.5.6',legacy,legacyAssets), /missing signature for windows-x86_64$/)
+  manifest.platforms['windows-x86_64-portable'].signature = sig
+  assert.throws(() => verifyPrevious(pub,'0.5.6',manifest,assets), /Wrong signed file/)
   const draft = {tag_name:'v0.5.6',draft:true,prerelease:false,assets}
   verifyDraft(draft,'0.5.6',assets)
   assert.throws(() => verifyDraft({...draft,assets: assets.slice(1)},'0.5.6',assets))

@@ -176,3 +176,31 @@ fn offline_restart_keeps_cached_release_and_manual_check_bypasses_throttle() {
     assert!(disabled.attempt(DAY, true).is_some());
     assert!(disabled.attempt(DAY, false).is_none());
 }
+
+#[test]
+fn portable_and_installed_windows_updates_are_not_interchangeable() {
+    let installed = ("windows-x86_64", "windows-x64-setup.exe");
+    let v = Version::parse("0.5.5").unwrap();
+    let mut m = json!({"version":"0.5.6","platforms":{}});
+    for (key, suffix) in [installed, PORTABLE] {
+        m["platforms"][key] = json!({"signature":"fixture","url":
+            format!("{RELEASES}/download/v0.5.6/Quota-Deck-0.5.6-{suffix}")});
+    }
+    assert_eq!(
+        target("windows", "x86_64"),
+        Some(if cfg!(feature = "portable") {
+            PORTABLE
+        } else {
+            installed
+        })
+    );
+    assert!(validate(&m, &v, PORTABLE)
+        .unwrap()
+        .unwrap()
+        .ends_with("-portable.exe"));
+    m["platforms"][PORTABLE.0] = m["platforms"][installed.0].clone();
+    assert!(validate(&m, &v, PORTABLE).is_err());
+    m["platforms"].as_object_mut().unwrap().remove(PORTABLE.0);
+    assert!(validate(&m, &v, PORTABLE).is_err());
+    assert!(validate(&m, &v, installed).is_ok());
+}

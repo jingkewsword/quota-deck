@@ -93,16 +93,24 @@ impl Instance {
     }
 }
 
-// Never create or signal the show event for --quit. Drop each borrowed
-// reference before sleeping so the last instance handle can disappear.
+// A portable restart must wait without waking or closing the old widget.
+#[cfg(feature = "portable")]
+pub fn wait_until_closed(prefix: &str, timeout: Duration) -> io::Result<()> {
+    wait_for_exit(prefix, timeout, false)
+}
+
 pub fn request_quit(prefix: &str, timeout: Duration) -> io::Result<()> {
+    wait_for_exit(prefix, timeout, true)
+}
+
+// Drop the borrowed show handle before sleeping so the last handle can disappear.
+fn wait_for_exit(prefix: &str, timeout: Duration, mut send_quit: bool) -> io::Result<()> {
     let start = Instant::now();
-    let mut sent = false;
     while open(prefix, "show")?.is_some() {
-        if !sent {
+        if send_quit {
             if let Some(event) = open(prefix, "quit")? {
                 signal(event)?;
-                sent = true;
+                send_quit = false;
             }
         }
         if start.elapsed() >= timeout {
@@ -131,6 +139,20 @@ mod tests {
         drop(app);
         client.join().unwrap().unwrap();
         request_quit(&id, Duration::ZERO).unwrap();
+    }
+
+    #[cfg(feature = "portable")]
+    #[test]
+    fn restart_does_not_signal_or_take_over_an_active_instance() {
+        let id = format!(r"Local\quota-deck-restart-test-{}", std::process::id());
+        let app = Instance::start(&id).unwrap().unwrap();
+        assert_eq!(
+            wait_until_closed(&id, Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(app.wait(0).unwrap(), Command::Maintain);
+        drop(app);
+        wait_until_closed(&id, Duration::ZERO).unwrap();
     }
 
     #[test]

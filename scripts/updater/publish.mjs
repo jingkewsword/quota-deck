@@ -2,7 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { ok } from 'node:assert/strict'
-import { files, newer, parseKey, prepare, releaseNotes, repo, verifyDraft, verifySignature } from './release.mjs'
+import { newer, parseKey, prepare, releaseNotes, repo, verifyDraft, verifyPrevious } from './release.mjs'
 
 const {GITHUB_REF_NAME: tag, GITHUB_REPOSITORY, GITHUB_EVENT_NAME, GITHUB_REF_PROTECTED,
   QUOTA_DECK_UPDATER_PUBLIC_KEY: key} = process.env
@@ -27,10 +27,7 @@ function checkPrevious() {
   ok(metadata?.state === 'uploaded', 'Previous release missing updater manifest')
   const old = JSON.parse(gh('api', 'repos/' + repo + '/releases/assets/' + metadata.id,
     '-H', 'Accept: application/octet-stream'))
-  ok(old.version === before)
-  for (const [platform, name] of Object.entries(files(before))) {
-    verifySignature(pub, name, before, old.platforms[platform].signature)
-  }
+  verifyPrevious(pub, before, old, previous.assets)
 }
 
 checkPrevious()

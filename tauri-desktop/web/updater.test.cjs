@@ -38,7 +38,7 @@ async function view(initial,widget=false) {
   await tick()
   const ui=id=>element('update-'+id)
   return {
-    calls,ui,badge:element(widget?'settings':'tab').classList,
+    calls,ui,version:element('version'),badge:element(widget?'settings':'tab').classList,
     press:id=>click({target:ui(id)}),
     emit:value=>receive({payload:snapshot={...snapshot,...value}})
   }
@@ -94,4 +94,12 @@ test('version-bound explicit install, stale event rejection and download-only ca
   await press('install')
   assert.equal(calls.length,3)
   assert.equal(ui('check').disabled,true)
+})
+
+test('portable About distinguishes the EXE and keeps installation opt-in',async()=>{
+  const {version,ui,calls,emit}=await view({...available,portable:true,currentVersion:'1.0.1'})
+  assert.equal(version.textContent,'版本 1.0.1 · 免安装版')
+  assert.equal(calls.length,1)
+  emit({revision:3,phase:'installing'})
+  assert.match(ui('status').textContent,/替换程序/)
 })

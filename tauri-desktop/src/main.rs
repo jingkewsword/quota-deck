@@ -528,11 +528,18 @@ mod desktop {
     }
     #[tauri::command]
     fn smoke_test() -> bool {
+        is_smoke()
+    }
+    fn is_smoke() -> bool {
         std::env::args().any(|arg| arg == "--smoke-test")
     }
     #[tauri::command]
-    fn renderer_ready(app: tauri::AppHandle) {
-        if smoke_test() {
+    fn renderer_ready(window: tauri::WebviewWindow) {
+        if window.label() != "main" {
+            return;
+        }
+        let app = window.app_handle();
+        if is_smoke() {
             if let Some(path) = std::env::var_os("QUOTA_DECK_SMOKE_READY_FILE") {
                 let root = std::env::var_os("QUOTA_DECK_USER_DATA_DIR");
                 if root.as_ref().is_none_or(|root| {
@@ -544,6 +551,9 @@ mod desktop {
             }
             println!("QUOTA_DECK_RENDERER_READY {}", env!("CARGO_PKG_VERSION"));
             app.exit(0);
+        } else {
+            #[cfg(all(windows, feature = "portable"))]
+            crate::updater::portable::renderer_started();
         }
     }
 
@@ -553,13 +563,20 @@ mod desktop {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let mut file = std::fs::File::create_new(path)?;
+        #[cfg(all(windows, feature = "portable"))]
+        if std::env::var_os("QUOTA_DECK_PORTABLE_PROBE").is_some() {
+            file.write_all(
+                concat!("QUOTA_DECK_PORTABLE_READY ", env!("CARGO_PKG_VERSION")).as_bytes(),
+            )?;
+            return file.sync_all();
+        }
         file.write_all(concat!("QUOTA_DECK_RENDERER_READY ", env!("CARGO_PKG_VERSION")).as_bytes())?;
         file.sync_all()
     }
 
     pub fn run() {
         #[cfg(windows)]
-        let instance = if smoke_test() {
+        let instance = if is_smoke() {
             None
         } else {
             match crate::instance::Instance::start(crate::instance::NAME).expect("无法初始化窗口事件") {
@@ -568,10 +585,16 @@ mod desktop {
             }
         };
         let mut context = tauri::generate_context!();
+        #[cfg(all(windows, feature = "portable"))]
+        if is_smoke() && std::env::var_os("QUOTA_DECK_PORTABLE_PROBE").is_some() {
+            for window in &mut context.config_mut().app.windows {
+                window.visible = false;
+            }
+        }
         let builder = crate::updater::configure(&mut context)
             .setup(move |app| {
                 #[cfg(target_os = "macos")]
-                if !smoke_test() {
+                if !is_smoke() {
                     let profile = profile_dir(app.handle())?;
                     let Some(lease) = crate::mac_profile::acquire(&profile)? else {
                         app.handle().exit(0);
@@ -579,7 +602,7 @@ mod desktop {
                     };
                     app.manage(lease);
                 }
-                crate::updater::setup(app.handle(), smoke_test());
+                crate::updater::setup(app.handle(), is_smoke());
                 super::shell::setup(app);
                 #[cfg(windows)]
                 if let Some(event) = instance {
@@ -676,6 +699,8 @@ mod desktop {
 
 #[cfg(feature = "desktop")]
 fn main() {
+    #[cfg(all(windows, feature = "portable"))]
+    updater::portable::finish_restart();
     #[cfg(windows)]
     if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
         // Handle this before Tauri, the single-instance show path and any profile access.

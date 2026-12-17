@@ -90,6 +90,24 @@ test('failed startup-mode verification never falls through to a live refresh',as
   assert.deepEqual(calls.map(([name])=>name),['smoke_test'])
 })
 
+test('live renderer confirms startup only after the local profile loads and renders',async()=>{
+  for(const [profile,render] of [[[],true],[null,true],[[],false]]){
+    const app=mock(name=>{
+      if(name==='smoke_test')return false
+      if(name==='list_electron_sources')return profile
+      if(name==='renderer_ready')return
+      if(name==='refresh')throw Error('network offline')
+      assert.fail(name)
+    })
+    app.bridge.subscribe(()=>{if(!render)throw Error('render failed')})
+    await app.events.get('DOMContentLoaded')()
+    assert.deepEqual(
+      app.calls.map(([name])=>name),
+      ['smoke_test','list_electron_sources',...(profile && render?['renderer_ready']:[]),'refresh'],
+    )
+  }
+})
+
 test('before startup there are no fabricated quotas or premature requests',async()=>{
   const {bridge,calls}=mock(()=>assert.fail('network'))
   const s=await bridge.state()

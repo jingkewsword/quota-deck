@@ -77,6 +77,7 @@ impl State {
     fn snapshot(&self) -> Value {
         let u = self.candidate.as_ref().map(|c| &c.update);
         json!({
+            "portable":cfg!(all(windows,feature="portable")),
             "currentVersion":env!("CARGO_PKG_VERSION"), "revision":self.revision, "phase":self.phase.label(),
             "version":u.map(|x|&x.version), "notes":u.and_then(|x|x.body.as_ref()).map(|s|s.chars().take(2000).collect::<String>()),
             "date":u.and_then(|x|x.raw_json["pub_date"].as_str()),
@@ -149,9 +150,13 @@ pub(crate) fn setup(app: &AppHandle, smoke: bool) {
     let path = if smoke {
         None
     } else {
-        crate::desktop::profile_dir(app)
-            .ok()
-            .map(|d| d.join("updates-v1.json"))
+        crate::desktop::profile_dir(app).ok().map(|d| {
+            d.join(if cfg!(all(windows, feature = "portable")) {
+                "updates-portable-v1.json"
+            } else {
+                "updates-v1.json"
+            })
+        })
     };
     let raw = path
         .as_ref()
@@ -433,11 +438,16 @@ fn commit(app: &AppHandle, update: Update, bytes: Vec<u8>, saved: bool) -> Outco
             Ok(())
         },
         || {
+            #[cfg(all(windows, feature = "portable"))]
+            return super::portable::install(&bytes, &update.version);
+            #[cfg(not(all(windows, feature = "portable")))]
             update
                 .install(bytes)
                 .map_err(|_| "安装失败，请重试或前往 Releases 手动更新")
         },
     )?;
+    #[cfg(all(windows, feature = "portable"))]
+    app.exit(0);
     // NSIS /P /UPDATE /R owns relaunch on Windows; macOS must request it here.
     #[cfg(target_os = "macos")]
     app.request_restart();

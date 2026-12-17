@@ -13,6 +13,11 @@ else delete process.env.QUOTA_DECK_UPDATER_PUBLIC_KEY
 
 // Compile first, without the CLI's packaging config. The finished executable
 // trusts only the release public key compiled by Rust, never the scratch key.
+if (process.argv[2] === '--portable') {
+  if (process.platform !== 'win32') throw new Error('Portable builds require Windows')
+  run(['build', '--ci', '--no-bundle', '--features', 'portable', '--', '--locked'])
+  process.exit(0)
+}
 run(['build', '--ci', '--no-bundle', '--', '--locked'])
 const scratch = mkdtempSync(join(tmpdir(), 'qd-bundle-'))
 try {
