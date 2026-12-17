@@ -3,6 +3,7 @@
 mod adaptive;
 pub mod balance;
 mod pace;
+mod sparse;
 mod weekly;
 mod weighted;
 use quota_model::observation::{LiveQuota, Observations};
@@ -20,6 +21,7 @@ pub fn recommended(
         )
     })
 }
+pub use adaptive::WeeklyEvidence;
 use chrono::{Datelike, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,7 +32,9 @@ pub use weighted::WeightedOptions;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
-const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 1_000;
+// Codex reports whole seconds. A single query can move two ticks and back.
+// Allow one more tick for rounding, only in the adaptive weekly model.
+pub const WEEKLY_JITTER_MS: u64 = 3_000;
 const BIN: i64 = HOUR / 4;
 // Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
@@ -62,13 +66,16 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
-    /// Present only when the fitted usage curve exhausts the budget early.
+    /// Early end of the fitted guidance curve, not an independent demand estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depletion_at: Option<u64>,
     pub duration_ms: u64,
     pub remaining: f64,
     pub mean_per_hour: f64,
     pub pressure: f64,
+    /// Unnormalized demand model; not part of the chart payload.
+    #[serde(skip)]
+    pub evidence: Option<WeeklyEvidence>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,6 +97,9 @@ pub struct EarlyDepletion {
     plan: Option<String>,
     reset: u64,
     credit: Option<u64>,
+    at: i64,
+    remaining: f64,
+    credits: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -113,19 +123,42 @@ struct Sample<'a> {
     plan: Option<&'a str>,
     capped: bool,
     credit_deadline: Option<i64>,
+    credits: Option<u64>,
+    boundary: bool,
 }
 
-fn samples(input: &Observations, use_credits: bool) -> Vec<Sample<'_>> {
+impl EarlyDepletion {
+    fn continues(&self, previous: &Self, rows: &[Sample]) -> bool {
+        self.id == previous.id
+            && self.plan == previous.plan
+            && self.credit == previous.credit
+            && self.reset.abs_diff(previous.reset) <= WEEKLY_JITTER_MS
+            && (self.at == previous.at
+                || (self.at > previous.at
+                    && self.remaining <= previous.remaining
+                    && !weekly::spent_credit(previous.credits, self.credits)
+                    && !rows
+                        .iter()
+                        .rev()
+                        .take_while(|s| s.t > previous.at)
+                        .any(|s| s.boundary || s.capped)))
+    }
+}
+
+fn samples(input: &Observations, use_credits: bool, now: i64) -> Vec<Sample<'_>> {
     let mut out: Vec<_> = input
         .with_credits()
         .rev()
         .filter(|(p, _)| {
-            p.valid_interval
+            p.time <= now as u64
+                && p.valid_interval
                 && p.period <= WEEK as u64
                 && matches!(p.id.as_str(), "primary_window" | "secondary_window")
         })
         .take(MAX_SAMPLES)
         .map(|(p, dates)| Sample {
+            credits: p.credits,
+            boundary: false,
             credit_deadline: if use_credits {
                 adaptive::next_credit(dates, p.time as i64, p.reset as i64)
             } else {
@@ -561,7 +594,11 @@ pub fn calculate_with_state<T: TimeZone>(
     let rows = if mode == Mode::Off {
         vec![]
     } else {
-        samples(input, mode == Mode::Adaptive && options.credit_deadline)
+        samples(
+            input,
+            mode == Mode::Adaptive && options.credit_deadline,
+            now,
+        )
     };
     let mut result = vec![];
     for value in &provider.windows {
@@ -575,12 +612,20 @@ pub fn calculate_with_state<T: TimeZone>(
         let mut credit_target = None;
         let mut budget = None;
         if mode != Mode::Off && !provider.stale && (start..win.reset).contains(&now) {
-            let recent = rows.iter().rev().find(|s| {
-                s.window.id == win.id
-                    && s.window.period == win.period
-                    && s.window.reset == win.reset
-                    && (start..=now).contains(&s.t)
-            });
+            let weekly = mode == Mode::Adaptive && win.period == WEEK;
+            let history = weekly.then(|| weekly::scope(&rows, win, provider.plan.as_deref()));
+            let recent = if let Some(history) = &history {
+                history.last().filter(|p| {
+                    p.t >= start && p.window.reset.abs_diff(win.reset) <= WEEKLY_JITTER_MS
+                })
+            } else {
+                rows.iter().rev().find(|s| {
+                    s.window.id == win.id
+                        && s.window.period == win.period
+                        && s.window.reset == win.reset
+                        && (start..=now).contains(&s.t)
+                })
+            };
             // Successful live replies are sufficient for a flat budget guide
             // at rollover or when scoped history cannot be written. History
             // still supplies the learned shape, never another cycle's balance.
@@ -590,19 +635,31 @@ pub fn calculate_with_state<T: TimeZone>(
                 .filter(|t| (start..=now).contains(t) && recent.is_none_or(|s| *t >= s.t))
                 .and(value.remaining);
             if let Some(remaining) = live.or_else(|| recent.map(|s| s.remaining)) {
-                let scoped: Vec<_> = rows
-                    .iter()
-                    .copied()
-                    .filter(|s| {
-                        s.t <= now
-                            && (mode == Mode::Adaptive || s.t >= now - 4 * WEEK)
-                            && s.window.id == win.id
-                            && s.window.period == win.period
-                            && (provider.plan.is_none()
-                                || s.plan.is_none()
-                                || s.plan == provider.plan.as_deref())
-                    })
-                    .collect();
+                let mut scoped: Vec<_> = history.unwrap_or_else(|| {
+                    rows.iter()
+                        .copied()
+                        .filter(|s| {
+                            s.t <= now
+                                && (mode == Mode::Adaptive || s.t >= now - 4 * WEEK)
+                                && s.window.id == win.id
+                                && s.window.period == win.period
+                                && (provider.plan.is_none()
+                                    || s.plan.is_none()
+                                    || s.plan == provider.plan.as_deref())
+                        })
+                        .collect()
+                });
+                if weekly
+                    && (provider.short_capped
+                        || scoped.last().is_some_and(|s| {
+                            s.t >= start
+                                && (remaining > s.remaining
+                                    || weekly::spent_credit(s.credits, provider.credits))
+                        }))
+                {
+                    // The live response can be newer than the last persisted query.
+                    scoped.clear();
+                }
                 guide = match mode {
                     Mode::Off => vec![],
                     Mode::Daily => project(
@@ -627,27 +684,31 @@ pub fn calculate_with_state<T: TimeZone>(
                             plan: provider.plan.clone(),
                             reset: value.reset,
                             credit: credit_target,
+                            at: now,
+                            remaining,
+                            credits: provider.credits,
                         });
-                        let continuing = key
-                            .as_ref()
-                            .zip(previous.as_ref())
-                            .is_some_and(|(current, previous)| {
-                                current.id == previous.id
-                                    && current.plan == previous.plan
-                                    && current.credit == previous.credit
-                                    && current.reset.abs_diff(previous.reset)
-                                        <= SAME_WINDOW_RESET_TOLERANCE_MS
-                            });
-                        let points = adaptive::guide(
+                        let anchor =
+                            key.as_ref()
+                                .zip(previous.as_ref())
+                                .and_then(|(current, prior)| {
+                                    current.continues(prior, &scoped).then_some(prior.reset)
+                                });
+                        let continuing = anchor.is_some();
+                        let (points, evidence) = adaptive::project(
                             tz, &scoped, win, now, end, remaining, options, continuing,
                         );
                         if remaining > 0. {
                             let until = points.last()?.0.round() as i64;
                             if until < end {
-                                *early = key;
+                                *early = key.map(|mut state| {
+                                    state.reset = anchor.unwrap_or(state.reset);
+                                    state
+                                });
                             }
                             let duration = (until - now).max(1);
                             budget = Some(Budget {
+                                evidence,
                                 depletion_at: (until < end).then_some(until as u64),
                                 duration_ms: duration as u64,
                                 remaining,
@@ -777,6 +838,8 @@ mod tests {
             plan: Some("plus"),
             capped,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         };
         let rows = [
             sample(WEEK, 80., WEEK, false),

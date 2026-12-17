@@ -75,6 +75,9 @@ pub(super) struct Distribution {
     pub all: Slots,
     pub groups: [Slots; 2],
     pub recent_rate: Option<f64>,
+    pub weekly_weight: f64,
+    pub measured_mean: f64,
+    pub intervals: super::sparse::Intervals,
     pub calendar: super::weekly::Calendar,
     pub recent_days: Option<Box<Slots>>,
 }
@@ -95,6 +98,7 @@ pub(super) fn collect<T: TimeZone>(
     let anchor = if adaptive { now } else { latest };
     let cutoff = anchor - i64::from(opts.history_days.clamp(1, 28)) * DAY;
     let mut recent_days = adaptive.then(|| Box::new(Slots::new()));
+    let mut intervals = super::sparse::Intervals::default();
     let mut calendar = super::weekly::Calendar::default();
     let start = if adaptive {
         now - 8 * super::WEEK
@@ -106,11 +110,14 @@ pub(super) fn collect<T: TimeZone>(
         return None;
     }
     let mut all = Slots::new();
+    let (mut measured_used, mut measured_hours) = (0., 0.);
     let mut groups = [Slots::new(), Slots::new()];
     let mut pace = pace::Pace::default();
     let gap = opts.gap_factor.clamp(1., 5.);
+    // Adaptive weekly production input has already passed weekly::scope.
+    let scoped_week = adaptive && win.period == super::WEEK;
     let rushes = if adaptive {
-        pace::rushes(matching(), win, opts, gap)
+        pace::rushes(matching(), win, opts, gap, scoped_week)
     } else {
         Vec::new()
     };
@@ -126,12 +133,20 @@ pub(super) fn collect<T: TimeZone>(
         }
         let mut habit_weight = 1.;
         if adaptive {
-            let valid = pace::valid_pair(*prior, *current, gap);
+            let usable = if scoped_week {
+                pace::usable_in_segment(*prior, *current)
+            } else {
+                pace::usable(*prior, *current)
+            };
+            let valid = usable && pace::continuous(*prior, *current, gap);
             pace.observe(*prior, *current, now, win, valid);
             while rushes.peek().is_some_and(|r| r.end <= prior.t) {
                 rushes.next();
             }
             if !valid {
+                if scoped_week && prior.t >= cutoff && usable {
+                    intervals.record(tz, *prior, *current);
+                }
                 continue;
             }
             if let Some(rush) = rushes.peek().filter(|r| r.start <= prior.t) {
@@ -144,7 +159,8 @@ pub(super) fn collect<T: TimeZone>(
         {
             continue;
         }
-        let delta = (prior.remaining - current.remaining) / dt as f64 * habit_weight;
+        let measured_delta = (prior.remaining - current.remaining) / dt as f64;
+        let delta = measured_delta * habit_weight;
         let mut t = prior.t.max(start);
         while t < current.t {
             let end = ((t.div_euclid(SLOT) + 1) * SLOT).min(current.t);
@@ -167,6 +183,8 @@ pub(super) fn collect<T: TimeZone>(
             let weighted = (end - t) as f64 * ((mid - latest as f64) / half_life).exp2();
             let duration = weighted / HOUR as f64;
             all.add(i, delta * weighted, duration, end - t, day);
+            measured_used += measured_delta * weighted;
+            measured_hours += duration;
             if adaptive {
                 groups[super::weekend(day) as usize].add(
                     i,
@@ -192,8 +210,11 @@ pub(super) fn collect<T: TimeZone>(
         all,
         groups,
         calendar,
+        intervals,
         recent_days,
         recent_rate: pace.rate(*prev, now, gap),
+        weekly_weight: pace.weekly_weight(),
+        measured_mean: measured_used / measured_hours.max(1e-12),
     })
 }
 
@@ -275,6 +296,8 @@ mod tests {
             plan: None,
             capped: false,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         };
         let profile = |rows: &[Sample<'_>]| fit(&Utc, rows, win, DAY + HOUR, Default::default());
         let first = sample(0, 99.);
@@ -308,6 +331,8 @@ mod tests {
             plan: None,
             capped: false,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         };
         let rows = [
             sample(0, 100.),

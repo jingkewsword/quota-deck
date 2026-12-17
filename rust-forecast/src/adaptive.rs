@@ -2,8 +2,8 @@
 //! Deadline pressure is determined once per refresh. It never grows just
 //! because a plotted point is farther to the right in the same forecast.
 use super::{
-    BIN, DAY, HOUR, Point, SAME_WINDOW_RESET_TOLERANCE_MS, Sample, WEEK, WeightedOptions, Window,
-    area, date, local_hour, ord, weekend, weighted,
+    BIN, DAY, HOUR, Point, Sample, WEEK, WEEKLY_JITTER_MS, WeightedOptions, Window, area, date,
+    local_hour, ord, weekend, weighted,
 };
 use chrono::TimeZone;
 use quota_model::observation::{CreditExpiry, LiveQuota};
@@ -45,10 +45,66 @@ pub(super) fn pressure(period: i64, remaining_ms: i64, opts: WeightedOptions) ->
     1. - smoothstep(x)
 }
 
-#[derive(Debug, PartialEq)]
-struct WeeklyEvidence {
-    rate: f64,
-    confidence: f64,
+/// Read-only diagnostics for paired replays. The blend is not a probability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeeklyEvidence {
+    pub rate: f64,
+    pub confidence: f64,
+    pub support_hours: f64,
+    shape: Option<super::sparse::Shape>,
+}
+
+impl WeeklyEvidence {
+    /// Bounded agreement, with one point for integer rounding.
+    pub fn agreement(predicted: f64, actual: f64) -> f64 {
+        1. - (actual - predicted).abs() / (1. + actual + predicted)
+    }
+
+    /// Expected demand before any budget or deadline normalization.
+    pub fn consumption<T: TimeZone>(&self, tz: &T, start: u64, end: u64) -> Option<f64> {
+        let span = end.checked_sub(start)?;
+        if span > WEEK as u64 || end > 9_007_199_254_740_991 {
+            return None;
+        }
+        Some(
+            self.rate
+                * self.shape.map_or(span as f64 / HOUR as f64, |s| {
+                    s.integral(tz, start as i64, end as i64)
+                }),
+        )
+    }
+
+    /// Earliest modeled exhaustion on or before the actual quota reset.
+    /// No suggestion curve, credit deadline or budget normalization is used.
+    /// Call with the current observed balance, not a predicted balance.
+    pub fn expected_depletion_at<T: TimeZone>(
+        &self,
+        tz: &T,
+        now: u64,
+        reset: u64,
+        remaining: f64,
+    ) -> Option<u64> {
+        if reset < now || !remaining.is_finite() || remaining < 0. {
+            return None;
+        }
+        let expected = self.consumption(tz, now, reset)?;
+        if remaining == 0. {
+            return Some(now);
+        }
+        if expected < remaining {
+            return None;
+        }
+        let (mut low, mut high) = (now, reset);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.consumption(tz, now, mid)? >= remaining {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Some(low)
+    }
 }
 
 fn smoothstep(x: f64) -> f64 {
@@ -56,14 +112,7 @@ fn smoothstep(x: f64) -> f64 {
     x * x * (3. - 2. * x)
 }
 
-fn apply_recent_pace(points: &mut [Point], recent: f64, period: i64, left: f64) {
-    // Scaling a quiet profile up to spend the budget would multiply a
-    // short-lived surge too. Compensate only the positive correction.
-    let gain = if period == WEEK {
-        (area(points) / left).min(1.)
-    } else {
-        1.
-    };
+fn apply_short_window_pace(points: &mut [Point], recent: f64) {
     let now = points[0].0;
     for (t, v) in points {
         let ahead = (*t - now) / HOUR as f64;
@@ -71,69 +120,162 @@ fn apply_recent_pace(points: &mut [Point], recent: f64, period: i64, left: f64) 
             break;
         }
         let weight = 0.55 * (-ahead).exp() * (1. - ahead / 6.);
-        let delta = recent - *v;
-        *v += weight * if delta > 0. { delta * gain } else { delta };
+        *v += weight * (recent - *v);
     }
 }
 
-/// The daily rhythm is useful immediately. Shortening the forecast needs
-/// separate evidence of sustained demand within this quota window.
+// The weekly budget and its end are already fixed. Move spend between the
+// first half hour and a broad shoulder, integrating on the actual plot grid.
+fn apply_weekly_pace(points: &mut [Point], recent: f64, weight: f64) {
+    const FADE_HOURS: f64 = 0.5;
+    let now = points[0].0;
+    let count = points.partition_point(|p| p.0 <= now + 6. * HOUR as f64);
+    let local = &mut points[..count];
+    let hours = (local[count - 1].0 - now) / HOUR as f64;
+    if hours < 2. || weight <= 0. {
+        return;
+    }
+    let shift = |(t, rate): Point| {
+        let h = (t - now) / HOUR as f64;
+        let near = weight * (1. - smoothstep(h / FADE_HOURS)) * (recent - rate);
+        let x = ((h - FADE_HOURS) / (hours - FADE_HOURS)).clamp(0., 1.);
+        let shoulder = rate * (4. * x * (1. - x)).powi(2);
+        (near, shoulder)
+    };
+    // Each vertex contributes half of each adjacent segment's width.
+    let mut change = 0.;
+    let mut capacity = 0.;
+    for pair in local.windows(2) {
+        let (a, b) = (shift(pair[0]), shift(pair[1]));
+        let width = pair[1].0 - pair[0].0;
+        change += (a.0 + b.0) * width;
+        capacity += (a.1 + b.1) * width;
+    }
+    if capacity <= 0. {
+        return;
+    }
+    // Reduce the response instead of emptying a quiet stretch or inventing
+    // a compensating peak. Measured rest stays at zero on the shoulder.
+    let strength = if change.abs() > 0.35 * capacity {
+        0.35 * capacity / change.abs()
+    } else {
+        1.
+    };
+    let correction = strength * change / capacity;
+    for point in local {
+        let (near, shoulder) = shift(*point);
+        point.1 += strength * near - correction * shoulder;
+    }
+}
+
+// A forward pass over non-overlapping intervals. No profile from later
+// in the day and no normalized spending target enters a prediction.
+#[derive(Default)]
+struct Demand {
+    hours: f64,
+    used: f64,
+    supported: f64,
+    agreement: f64,
+}
+
+const BLOCK: i64 = 4 * HOUR;
+
+impl Demand {
+    fn add(&mut self, a: Sample, b: Sample) {
+        let dt = b.t - a.t;
+        if dt <= 0 {
+            return;
+        }
+        let actual = a.remaining - b.remaining;
+        let hours = dt as f64 / HOUR as f64;
+        let evidence = hours.min(BLOCK as f64 / HOUR as f64);
+        if actual == 0. {
+            // Silence supplies no new evidence for active demand. Preserve
+            // confidence for a day, then age the old activity smoothly.
+            self.agreement *= (-(hours - 24.).max(0.) / 24.).exp2();
+        } else {
+            let quality = if self.supported >= 4. {
+                let predicted = (self.used / self.hours * hours).min(a.remaining);
+                // One point for integer reporting. Score an interval once,
+                // before incorporating its actual spend into the next rate.
+                WeeklyEvidence::agreement(predicted, actual)
+            } else {
+                1.
+            };
+            let retained = self.supported.min(24. - evidence);
+            self.agreement =
+                self.agreement * retained / self.supported.max(f64::EPSILON) + evidence * quality;
+            self.supported = retained + evidence;
+        }
+        // One long break cannot displace all recent activity. Credit only
+        // the corresponding share of its aggregate, never hourly samples.
+        let span = hours.min(12.);
+        let retained = self.hours.min(24. - span);
+        self.used = self.used * retained / self.hours.max(f64::EPSILON) + actual * span / hours;
+        self.hours = retained + span;
+    }
+
+    fn estimate(self) -> Option<WeeklyEvidence> {
+        (self.supported >= 4.).then(|| WeeklyEvidence {
+            rate: self.used / self.hours,
+            shape: None,
+            support_hours: self.supported,
+            confidence: smoothstep((self.supported - 4.) / 20.) * self.agreement / self.supported,
+        })
+    }
+}
+
 fn weekly_evidence(
     rows: &[Sample<'_>],
     win: Window<'_>,
     now: i64,
     gap: f64,
 ) -> Option<WeeklyEvidence> {
-    let from = (now - DAY).max(win.start());
     let gap = gap.clamp(1., 5.);
-    let mut current = rows
-        .iter()
-        .rev()
-        .copied()
-        .filter(|p| p.t <= now)
-        .take_while(|p| p.t >= from)
-        .filter(|p| p.window.id == win.id && p.window.period == win.period);
-    let mut newer = current.next()?;
-    let matches_window = |p: Sample<'_>| {
-        p.window.reset.abs_diff(win.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS
-    };
-    if !matches_window(newer) || (now - newer.t) as f64 > newer.interval as f64 * gap {
+    let rows = &rows[..rows.partition_point(|p| p.t <= now)];
+    let last = *rows.last()?;
+    if last.window.reset.abs_diff(win.reset) > WEEKLY_JITTER_MS
+        || (now - last.t) as f64 > last.interval as f64 * gap
+    {
         return None;
     }
-
-    let mut recent_run = 0;
-    let mut continuous = true;
-    let mut covered = 0;
-    let mut used = 0.;
-    for older in current {
-        // Samples are sorted, and the last row at a repeated time wins.
-        if older.t == newer.t {
-            continue;
-        }
-        if !matches_window(older) || older.plan != newer.plan || older.remaining < newer.remaining {
+    let mut start = rows.len() - 1;
+    while start > 0 {
+        let a = rows[start - 1];
+        if a.t < win.start()
+            || a.window.reset.abs_diff(win.reset) > WEEKLY_JITTER_MS
+            || !super::pace::usable_in_segment(a, rows[start])
+        {
             break;
         }
-        if super::pace::valid_pair(older, newer, gap) {
-            if continuous {
-                recent_run += newer.t - older.t;
-            }
-            covered += newer.t - older.t;
-            used += older.remaining - newer.remaining;
-        } else {
-            continuous = false;
+        start -= 1;
+    }
+
+    let mut demand = Demand::default();
+    let mut origin = rows[start];
+    let mut last_change = origin;
+    for pair in rows[start..].windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if a.remaining == b.remaining {
+            continue;
         }
-        newer = older;
+        // Coalesce plateaus independently of poll density. A long pause
+        // ends the preceding activity block even if the app stayed open.
+        let missing = !super::pace::continuous(a, b, gap);
+        if missing || a.t - last_change.t >= BLOCK {
+            demand.add(origin, last_change);
+            demand.add(last_change, a);
+            origin = a;
+        }
+        if missing || b.t - origin.t >= BLOCK {
+            demand.add(origin, b);
+            origin = b;
+        }
+        last_change = b;
     }
-    if covered <= 4 * HOUR || recent_run == 0 {
-        return None;
-    }
-    // Count only valid pairs. A single poll after a gap must not restore
-    // yesterday's confidence; rebuild it over the existing one-hour pace window.
-    let coverage = smoothstep((covered - 4 * HOUR) as f64 / (DAY - 4 * HOUR) as f64);
-    Some(WeeklyEvidence {
-        rate: used * HOUR as f64 / covered as f64,
-        confidence: coverage * smoothstep(recent_run as f64 / HOUR as f64),
-    })
+    demand.add(origin, last_change);
+    demand.add(last_change, last);
+    demand.estimate()
 }
 
 /// Keep the learned peaks and quiet hours. If the budget runs out well
@@ -174,6 +316,7 @@ fn fit_until_empty(points: &mut Vec<Point>, left: f64, scale: f64, latest: i64) 
     false
 }
 
+#[cfg(test)]
 pub(super) fn guide<T: TimeZone>(
     tz: &T,
     rows: &[Sample<'_>],
@@ -184,10 +327,65 @@ pub(super) fn guide<T: TimeZone>(
     opts: WeightedOptions,
     continuing: bool,
 ) -> Vec<Point> {
+    project(tz, rows, win, now, end, left, opts, continuing).0
+}
+
+fn sample_profile(now: i64, end: i64, weekly: bool, rate: impl Fn(f64) -> f64) -> Vec<Point> {
+    let span = end - now;
+    // Sample even the last few minutes with enough resolution for the outline.
+    let count = ((span + BIN - 1) / BIN).max(32).min(span);
+    (0..=count)
+        .map(|i| {
+            let t = now + span * i / count;
+            // The weekly guide integrates up to its deadline using this
+            // window's profile. A discontinuity after the deadline must
+            // not supply the final trapezoid's right-hand rate.
+            let lookup = if weekly && t == end { t - 1 } else { t };
+            (t as f64, rate(lookup as f64))
+        })
+        .collect()
+}
+
+pub(super) fn project<T: TimeZone>(
+    tz: &T,
+    rows: &[Sample<'_>],
+    win: Window<'_>,
+    now: i64,
+    end: i64,
+    left: f64,
+    opts: WeightedOptions,
+    continuing: bool,
+) -> (Vec<Point>, Option<WeeklyEvidence>) {
     if left == 0. {
-        return super::flat(now, end, left);
+        return (super::flat(now, end, left), None);
     }
     let data = weighted::collect(tz, rows, win, now, opts, true);
+    let mut evidence = (win.period == WEEK)
+        .then(|| weekly_evidence(rows, win, now, opts.gap_factor))
+        .flatten();
+    let today = date(tz, now as f64).map(ord);
+    let half_life = opts.half_life_days.clamp(0.5, 14.);
+    let interval_model = data.as_ref().filter(|d| !d.intervals.is_empty()).zip(today);
+    let shape = interval_model.and_then(|(d, day)| {
+        d.intervals.fit(
+            day,
+            half_life,
+            d.all.mean(),
+            d.calendar.measured(day, half_life),
+        )
+    });
+    if let Some(e) = &mut evidence {
+        // Guidance may downweight a pre-deadline rush when shaping an
+        // allocation. Demand, by contrast, learns from what actually ran.
+        e.shape = interval_model.and_then(|(d, day)| {
+            d.intervals.fit(
+                day,
+                half_life,
+                d.measured_mean,
+                d.calendar.measured(day, half_life),
+            )
+        });
+    }
     let learned = data.as_ref().filter(|d| d.all.mean() > 0.).map(|d| {
         // Keep Advanced's observed daily rhythm, including quiet hours.
         // Only splitting that rhythm by day type needs multiple dates.
@@ -201,7 +399,6 @@ pub(super) fn guide<T: TimeZone>(
         } else {
             1.
         };
-        let today = date(tz, now as f64).map(ord);
         let week = today.and_then(|day| d.calendar.fit(day, sigma));
         let group_trust = d.calendar.group_coverage()
             * d.groups
@@ -261,18 +458,25 @@ pub(super) fn guide<T: TimeZone>(
     });
     let span = end - now;
     let mix = pressure(win.period, span, opts);
-    // Sample even the last few minutes with enough resolution for the outline.
-    let count = ((span + BIN - 1) / BIN).max(32).min(span);
-    let mut base: Vec<_> = (0..=count)
-        .map(|i| {
-            let t = (now + span * i / count) as f64;
-            (t, learned.as_ref().map_or(1., |f| f(t)))
-        })
-        .collect();
+    let mut base = sample_profile(now, end, win.period == WEEK, |t| {
+        let fallback = evidence.map_or(1., |e| e.rate);
+        let rate = learned.as_ref().map_or(fallback, |f| f(t));
+        rate * shape.map_or(1., |s| s.at(local_hour(tz, t / HOUR as f64)))
+    });
     let required = left * HOUR as f64 / span as f64;
-    if let (Some(_), Some(recent)) = (&learned, data.as_ref().and_then(|d| d.recent_rate)) {
-        apply_recent_pace(&mut base, recent, win.period, left);
+    let pace = data
+        .as_ref()
+        .filter(|_| learned.is_some())
+        .and_then(|d| d.recent_rate.map(|rate| (rate, d.weekly_weight)));
+    if let Some((recent, _)) = pace.filter(|_| win.period != WEEK) {
+        apply_short_window_pace(&mut base, recent);
     }
+    let finish = |mut points: Vec<Point>, pressure: f64| {
+        if let Some((recent, weight)) = pace.filter(|_| win.period == WEEK) {
+            apply_weekly_pace(&mut points, recent, weight * (1. - pressure));
+        }
+        (points, evidence)
+    };
     let expected = area(&base);
     let mean = expected * HOUR as f64 / span as f64;
     // Smooth profiles are conditional on observed time. Sparse active
@@ -280,13 +484,11 @@ pub(super) fn guide<T: TimeZone>(
     // Millisecond timestamps: enter strictly above 8 h, stay through exactly 6 h.
     // Only the cutoff carries over. Always refit the curve from current evidence.
     let latest = end - if continuing { 6 * HOUR } else { 8 * HOUR + 1 };
-    if win.period == WEEK && learned.is_some() && latest > now && expected > left {
-        if let Some(evidence) = weekly_evidence(rows, win, now, opts.gap_factor) {
-            let demand = mean.min(evidence.rate);
-            let rate = required + evidence.confidence * (demand - required);
-            if rate > required && fit_until_empty(&mut base, left, rate / mean, latest) {
-                return base;
-            }
+    if let Some(e) = evidence.filter(|_| latest > now && expected > left) {
+        let demand = mean.min(e.rate);
+        let rate = required + e.confidence * (demand - required);
+        if rate > required && fit_until_empty(&mut base, left, rate / mean, latest) {
+            return finish(base, 0.);
         }
     }
     for (t, v) in &mut base {
@@ -308,8 +510,11 @@ pub(super) fn guide<T: TimeZone>(
         *v *= scale;
     }
 
-    base
+    finish(base, mix)
 }
+
+#[cfg(test)]
+mod stability;
 
 #[cfg(test)]
 mod tests {
@@ -336,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn weekly_evidence_ignores_gaps_and_requires_a_fresh_pair() {
+    fn weekly_evidence_ages_earlier_activity_but_never_assigns_a_burst_to_a_gap() {
         let now = 2 * WEEK;
         let win = Window {
             id: "secondary_window",
@@ -351,9 +556,12 @@ mod tests {
             plan: Some("plus"),
             capped: false,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         };
         let evidence = |rows: &[Sample<'_>]| weekly_evidence(rows, win, now, 1.5);
-        let cap = |rows: &[Sample<'_>]| evidence(rows).map(|e| e.rate);
+        let cap =
+            |rows: &[Sample<'_>]| evidence(rows).filter(|e| e.confidence > 0.).map(|e| e.rate);
 
         assert_eq!(cap(&[sample(96, 90.), sample(0, 5.)]), None);
         let mut stale: Vec<_> = (6..=18)
@@ -361,12 +569,18 @@ mod tests {
             .map(|ago| sample(ago, 36. + ago as f64))
             .collect();
         stale.push(sample(0, 5.));
-        assert_eq!(cap(&stale), None, "a fresh singleton is not a fresh pair");
+        let prior = evidence(&stale).unwrap();
+        assert!(
+            (1. ..37. / 6.).contains(&prior.rate),
+            "keep the jump bounded"
+        );
+        assert!(prior.confidence > 0. && prior.confidence < smoothstep(12. / 20.));
 
         let resumed: Vec<_> = std::iter::once(sample(96, 98.))
             .chain((0..=12).rev().map(|ago| sample(ago, 5. + 2. * ago as f64)))
             .collect();
-        assert_eq!(cap(&resumed), Some(2.));
+        assert!((1. ..2.).contains(&cap(&resumed).unwrap()));
+        assert_eq!(cap(&resumed[1..]), Some(2.));
         let twelve = evidence(&resumed).unwrap().confidence;
         let eight = evidence(&resumed[5..]).unwrap().confidence;
         assert!(0. < eight && eight < twelve && twelve < 1.);
@@ -383,7 +597,7 @@ mod tests {
             .copied()
             .filter(|row| !(6..=9).contains(&((now - row.t) / HOUR)))
             .collect();
-        assert_eq!(cap(&intermittent), Some(2.));
+        assert!((cap(&intermittent).unwrap() - 2.).abs() < 1e-9);
         assert!(evidence(&intermittent).unwrap().confidence < 1.);
         let mut capped = full.clone();
         for row in capped.iter_mut().take(20) {
@@ -414,6 +628,8 @@ mod tests {
                 plan: None,
                 capped: false,
                 credit_deadline: None,
+                credits: None,
+                boundary: false,
             })
             .collect();
         let next_six = |i: usize| {
@@ -446,7 +662,7 @@ mod tests {
         let trust = |n| {
             weekly_evidence(&resumed[..n], win, resumed[n - 1].t, 1.5).map_or(0., |e| e.confidence)
         };
-        assert_eq!(trust(242), 0.);
+        assert!(0. < trust(242) && trust(242) < trust(243));
         assert!(0. < trust(243) && trust(243) < trust(resumed.len()));
     }
 
@@ -467,6 +683,8 @@ mod tests {
                 plan: None,
                 capped: false,
                 credit_deadline: None,
+                credits: None,
+                boundary: false,
             })
             .collect();
         let line = guide(
@@ -488,16 +706,14 @@ mod tests {
     }
 
     #[test]
-    fn quiet_hours_do_not_multiply_a_short_restart_by_the_budget_scale() {
+    fn quiet_hours_limit_the_restart_without_spending_the_distant_budget() {
         let mut curve: Vec<_> = (0..=48).map(|i| ((i * BIN) as f64, 0.1)).collect();
-        let left = 60.;
-        let measured = 4.;
-        apply_recent_pace(&mut curve, measured, WEEK, left);
-        let scale = left / area(&curve);
-        let boost = (curve[0].1 - curve[24].1) * scale;
-        assert!(boost > 0. && boost <= 0.55 * measured);
-        assert_eq!(curve[24].1, 0.1);
-        assert_eq!(curve[48].1, 0.1);
+        let original = curve.clone();
+        apply_weekly_pace(&mut curve, 4., 0.8);
+        assert!(curve[0].1 > 0.1 && curve[0].1 < 0.55);
+        assert!(curve[4..].iter().all(|p| (0.065..=0.1).contains(&p.1)));
+        assert_eq!(curve[24..], original[24..]);
+        assert!((area(&curve) - area(&original)).abs() < 1e-10);
     }
 
     #[test]
@@ -617,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn measured_nights_follow_advanced_even_on_day_one_but_gaps_are_not_rest() {
+    fn continuous_rest_can_reach_zero_while_repeated_low_use_gaps_only_dampen() {
         // Sunday through Wednesday: only one weekend date, so no day-type split yet.
         let now = 6 * DAY + 14 * HOUR;
         let win = Window {
@@ -643,6 +859,8 @@ mod tests {
                     plan: None,
                     capped: false,
                     credit_deadline: None,
+                    credits: None,
+                    boundary: false,
                 });
                 if hour >= 8 {
                     remaining -= 0.05;
@@ -665,7 +883,11 @@ mod tests {
                 assert_eq!(at(4), 0.);
                 assert_eq!(points[152].1, 0.); // second forecast night, 04:00
             }
-            assert!(if offline { ratio > 0.99 } else { ratio < 0.05 });
+            assert!(if offline {
+                (0.3..0.99).contains(&ratio)
+            } else {
+                ratio < 0.05
+            });
             assert!((area(&points) - remaining).abs() < 1e-8);
         }
     }
@@ -686,6 +908,8 @@ mod tests {
                 plan: None,
                 capped: false,
                 credit_deadline: None,
+                credits: None,
+                boundary: false,
             })
             .collect();
         let opts = WeightedOptions {
@@ -753,6 +977,8 @@ mod tests {
                     plan: None,
                     capped: false,
                     credit_deadline: None,
+                    credits: None,
+                    boundary: false,
                 });
                 x -= if matches!(d % 7, 2 | 3) { 0.04 } else { 0.4 };
             }
@@ -810,6 +1036,8 @@ mod tests {
                     plan: None,
                     capped: false,
                     credit_deadline: None,
+                    credits: None,
+                    boundary: false,
                 });
                 remaining -= match h / 24 {
                     0 if w == 7 => 0.,
@@ -870,6 +1098,8 @@ mod tests {
                     plan: None,
                     capped: false,
                     credit_deadline: None,
+                    credits: None,
+                    boundary: false,
                 });
                 left -= if t < now - 3 * DAY {
                     0.3

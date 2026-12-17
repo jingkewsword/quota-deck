@@ -1,6 +1,14 @@
 //! Keep the current session separate from the clock-time habit model.
 //! Input is scoped to one plan/window and sorted up to the forecast origin.
-use super::{HOUR, Sample, WeightedOptions, Window, adaptive::pressure};
+use super::{HOUR, Sample, WEEK, WEEKLY_JITTER_MS, WeightedOptions, Window, adaptive::pressure};
+
+fn tolerance(win: Window) -> u64 {
+    if win.period == WEEK {
+        WEEKLY_JITTER_MS
+    } else {
+        1000
+    }
+}
 
 #[derive(Default)]
 struct Spend {
@@ -34,7 +42,7 @@ impl Pace {
         }
         // Never transfer momentum across a reset, a refill, a gap, or an expired credit.
         if !valid
-            || b.window.reset.abs_diff(win.reset) > 1000
+            || b.window.reset.abs_diff(win.reset) > tolerance(win)
             || a.credit_deadline.is_some_and(|end| end <= now)
         {
             *self = Self::default();
@@ -46,6 +54,16 @@ impl Pace {
         // Long polling intervals cannot locate a burst within the last quarter hour.
         if dt <= HOUR / 4 {
             self.quarter.add(b.t - a.t.max(now - HOUR / 4), rate);
+        }
+    }
+
+    // A single integer step (or none) in the hour says little about
+    // activity between polls. Keep a modest response to that evidence.
+    pub fn weekly_weight(&self) -> f64 {
+        if self.hour.used <= 1. && self.hour.declines <= 1 {
+            0.25
+        } else {
+            0.8
         }
     }
 
@@ -73,15 +91,29 @@ impl Pace {
     }
 }
 
-pub(super) fn valid_pair(a: Sample, b: Sample, gap: f64) -> bool {
-    let dt = b.t - a.t;
-    dt > 0
-        && dt as f64 <= b.interval as f64 * gap
+pub(super) fn continuous(a: Sample, b: Sample, gap: f64) -> bool {
+    (b.t - a.t) as f64 <= b.interval as f64 * gap
+}
+
+pub(super) fn usable(a: Sample, b: Sample) -> bool {
+    usable_in_segment(a, b) && a.window.reset.abs_diff(b.window.reset) <= tolerance(a.window)
+}
+
+// Only for rows whose window membership was already checked against a fixed
+// anchor. This still rejects actual discontinuities in the observed balance.
+pub(super) fn usable_in_segment(a: Sample, b: Sample) -> bool {
+    b.t > a.t
+        && !b.boundary
         && a.remaining > 0.
         && !a.capped
         && !b.capped
         && b.remaining <= a.remaining
-        && a.window.reset.abs_diff(b.window.reset) <= 1000
+        && a.window.id == b.window.id
+        && a.window.period == b.window.period
+        && (a.window.period != WEEK
+            || (a.plan == b.plan
+                && b.remaining > 0.
+                && !super::weekly::spent_credit(a.credits, b.credits)))
 }
 
 // One hour measured back from the deadline. Spread the allowance across
@@ -122,6 +154,7 @@ pub(super) fn rushes<'a>(
     win: Window,
     opts: WeightedOptions,
     gap: f64,
+    scoped_week: bool,
 ) -> Vec<Rush> {
     let mut out = Vec::new();
     let Some(mut previous) = samples.next() else {
@@ -131,7 +164,12 @@ pub(super) fn rushes<'a>(
     for current in samples {
         let a = *previous;
         previous = current;
-        if !valid_pair(a, *current, gap) {
+        let usable = if scoped_week {
+            usable_in_segment(a, *current)
+        } else {
+            usable(a, *current)
+        };
+        if !usable || !continuous(a, *current, gap) {
             continue;
         }
         let deadline = a.credit_deadline.unwrap_or(a.window.reset);
@@ -140,7 +178,7 @@ pub(super) fn rushes<'a>(
         }
         let until = (deadline - a.t).max(1);
         let target = deadline - (until - 1) / HOUR * HOUR;
-        if bucket.end != a.t || bucket.target.abs_diff(target) > 1000 {
+        if bucket.end != a.t || bucket.target.abs_diff(target) > tolerance(win) {
             bucket.finish(win.period, &mut out);
             bucket = Bucket {
                 start: a.t,
@@ -178,6 +216,8 @@ mod tests {
             capped: false,
             plan: None,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         }
     }
 
@@ -285,7 +325,9 @@ mod tests {
         assert!(d.recent_rate.unwrap() > 1.);
         let mut single = rows.clone();
         single[11].remaining = 90.;
-        assert!(collect(&single, now).recent_rate.unwrap() < d.recent_rate.unwrap());
+        let quantized = collect(&single, now);
+        assert!(quantized.recent_rate.unwrap() < d.recent_rate.unwrap());
+        assert!(quantized.weekly_weight < d.weekly_weight);
         assert!(collect(&rows, now + HOUR / 2).recent_rate.is_none());
         for i in 1..=3 {
             rows.push(row(now + i * HOUR / 12, 89.));
@@ -326,7 +368,7 @@ mod tests {
         assert_eq!(daily.guide, plot(&s, Mode::Daily).guide);
         // Without coupon evidence an ordinary burst is retained.
         let obs = crate::Observations::codex(&s);
-        let samples = crate::samples(&obs, true);
-        assert!(rushes(samples.iter(), week(reset), Default::default(), 1.5).is_empty());
+        let samples = crate::samples(&obs, true, now);
+        assert!(rushes(samples.iter(), week(reset), Default::default(), 1.5, false).is_empty());
     }
 }
