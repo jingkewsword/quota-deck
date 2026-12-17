@@ -1,4 +1,5 @@
 mod evaluation;
+pub(crate) mod weekly;
 use chrono::Local;
 use evaluation::{Budgets, Paired};
 use quota_deck_forecast::{Mode, RatePlot, WeightedOptions, balance, calculate_observed};
@@ -74,7 +75,7 @@ fn budget(plot: &RatePlot, period: u64, until: u64) -> Option<f64> {
     if until > deadline || plot.guide.len() < 2 {
         return None;
     }
-    if until == deadline {
+    if until >= plot.budget.and_then(|b| b.depletion_at).unwrap_or(deadline) {
         return Some(plot.total);
     }
     let x = (until - (plot.reset_at - period)) as f64 / period as f64;
@@ -100,8 +101,7 @@ struct Prediction {
     guides: [Option<RatePlot>; 3],
 }
 
-// This boundary has no access to the holdout, including its timestamp.
-fn predict(rows: &[Value], p: &Observation) -> Option<Prediction> {
+fn balance_rate(past: &Observations, p: &Observation) -> Option<f64> {
     let meter = Meter {
         label: String::new(),
         remaining: 100. - p.used,
@@ -109,6 +109,12 @@ fn predict(rows: &[Value], p: &Observation) -> Option<Prediction> {
         period_ms: Some(p.period),
         id: Some(p.id.clone()),
     };
+    balance::forecast_from(past, &meter, p.time, p.interval.div_ceil(60_000))
+        .map(|f| f.rate_per_hour)
+}
+
+// This boundary has no access to the holdout, including its timestamp.
+fn predict(rows: &[Value], p: &Observation) -> Option<Prediction> {
     // A timestamp may contain separate rows for different windows. Use only the
     // row that supplied this origin, including its then-available credit dates.
     let mut live = rows
@@ -125,8 +131,7 @@ fn predict(rows: &[Value], p: &Observation) -> Option<Prediction> {
     live.at = Some(p.time);
     live.windows.retain(|w| w.id == p.id);
     let past = Observations::parse(rows, Source::Codex, &[]);
-    let rate = balance::forecast_from(&past, &meter, p.time, p.interval.div_ceil(60_000))
-        .map(|f| f.rate_per_hour);
+    let rate = balance_rate(&past, p);
     let guides = MODES.map(|mode| {
         calculate_observed(
             &past,

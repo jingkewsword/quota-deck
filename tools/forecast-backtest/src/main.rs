@@ -3,8 +3,7 @@ mod replay;
 use serde_json::{Value, json};
 use std::{env, path::Path, process::ExitCode};
 
-const USAGE: &str =
-    "forecast-backtest --demo | --profile <Quota Deck directory> --auth <Codex auth.json>";
+const USAGE: &str = "forecast-backtest --demo | --weekly | --profile <Quota Deck directory> --auth <Codex auth.json>";
 
 #[cfg(windows)]
 fn read(profile: &Path, auth: &Path) -> Result<Vec<Value>, &'static str> {
@@ -61,6 +60,10 @@ fn run() -> Result<(), &'static str> {
     let (source, rows) = match args.as_slice() {
         [arg] if arg == "--help" => {
             println!("{USAGE}");
+            return Ok(());
+        }
+        [arg] if arg == "--weekly" => {
+            println!("{:#}", replay::weekly::report());
             return Ok(());
         }
         [arg] if arg == "--demo" => ("synthetic", demo()),

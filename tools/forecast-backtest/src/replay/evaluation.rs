@@ -14,11 +14,13 @@ struct Allocation {
 impl Allocation {
     fn record(&mut self, p: &Observation, plot: &RatePlot) {
         self.count += 1;
-        let end = plot.credit_target.unwrap_or(p.reset);
+        let target = plot.credit_target.unwrap_or(p.reset);
+        let end = plot.budget.and_then(|b| b.depletion_at).unwrap_or(target);
         let at = |time: u64| (time - (p.reset - p.period)) as f64 / p.period as f64;
         let points = &plot.guide;
         if end <= p.time
-            || end > p.reset
+            || end > target
+            || target > p.reset
             || plot.reset_at != p.reset
             || !plot.total.is_finite()
             || plot.total < 0.
@@ -78,6 +80,13 @@ impl Budgets {
 }
 
 fn goal(plot: &RatePlot) -> &'static str {
+    if plot.budget.is_some_and(|b| b.depletion_at.is_some()) {
+        return if plot.credit_target.is_some() {
+            "earlyCredit"
+        } else {
+            "earlyReset"
+        };
+    }
     let urgent = plot.budget.is_some_and(|b| b.pressure > 0.);
     match (plot.credit_target.is_some(), urgent) {
         (true, true) => "creditUrgent",
