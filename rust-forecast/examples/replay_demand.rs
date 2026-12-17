@@ -11,17 +11,50 @@ const N: usize = 168 * 12;
 const START: u64 = 30 * WEEK;
 
 #[derive(Default)]
+struct Verdicts {
+    fp: usize,
+    missed: usize,
+}
+
+impl Verdicts {
+    fn record(&mut self, prediction: Option<u64>, truth: Option<u64>) {
+        match (prediction, truth) {
+            (None, Some(_)) => self.missed += 1,
+            (Some(_), None) => self.fp += 1,
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
 struct Scores {
     origins: usize,
     scored: usize,
-    day: f64,
+    common: usize,
+    baseline_scored: usize,
+    no_estimate_exhausted: usize,
+    no_estimate_not_exhausted: usize,
+    baseline_no_estimate_exhausted: usize,
+    baseline_no_estimate_not_exhausted: usize,
     full_day: usize,
-    week: f64,
-    fp: usize,
-    missed: usize,
+    day: [f64; 2],
+    week: [f64; 2],
+    model: Verdicts,
+    model_common: Verdicts,
+    baseline_common: Verdicts,
+    baseline_all: Verdicts,
     matched_eta: usize,
-    eta: f64,
+    eta: [f64; 2],
 }
+
+fn mean(total: f64, count: usize) -> String {
+    if count == 0 {
+        "n/a".into()
+    } else {
+        format!("{:.2}", total / count as f64)
+    }
+}
+
 fn main() {
     let jitter = !std::env::args().any(|arg| arg == "--no-jitter");
     let masks = ["dense", "12h", "night", "recent48h", "recent96h"];
@@ -61,6 +94,13 @@ fn main() {
             if actual[at] >= 100. {
                 break;
             }
+            let now = START + at as u64 * STEP;
+            let left = 100. - actual[at].floor();
+            let next = (at + 24 * 12).min(N);
+            let truth = actual[at..]
+                .iter()
+                .position(|&a| a >= 100.)
+                .map(|i| now + i as u64 * STEP);
             for (m, summary) in scores.iter_mut().enumerate() {
                 summary.origins += 1;
                 let row = |i: usize| {
@@ -75,7 +115,7 @@ fn main() {
                     "data":{"planType":"plus","windows":[{"id":"secondary_window","periodMs":WEEK,
                     "resetAt":(START+WEEK).checked_add_signed(drift).unwrap(),"usedPercent":actual[i].floor()}]}})
                 };
-                let rows: Vec<_> = (0..=at)
+                let sampled: Vec<_> = (0..=at)
                     .filter(|&i| {
                         i == at
                             || match m {
@@ -86,9 +126,29 @@ fn main() {
                                 _ => at.checked_sub(96 * 12).is_some_and(|x| i <= x),
                             }
                     })
-                    .map(row)
                     .collect();
-                let now = START + at as u64 * STEP;
+                let rows: Vec<_> = sampled.iter().copied().map(row).collect();
+                // Use only observed (rounded) endpoints in this synthetic cycle.
+                let first = sampled[0];
+                let baseline_rate = (at > first).then(|| {
+                    (actual[at].floor() - actual[first].floor())
+                        / ((at - first) as f64 * STEP as f64 / HOUR as f64)
+                });
+                let baseline_eta = |rate: f64| {
+                    if rate == 0. {
+                        return None;
+                    }
+                    let eta_ms = (left / rate * HOUR as f64).ceil();
+                    (eta_ms <= (START + WEEK - now) as f64).then(|| now + eta_ms as u64)
+                };
+                if let Some(rate) = baseline_rate {
+                    summary.baseline_scored += 1;
+                    summary.baseline_all.record(baseline_eta(rate), truth);
+                } else if truth.is_some() {
+                    summary.baseline_no_estimate_exhausted += 1;
+                } else {
+                    summary.baseline_no_estimate_not_exhausted += 1;
+                }
                 let mut live = LiveQuota::parse(rows.last().unwrap());
                 live.at = Some(now);
                 let input = Observations::parse(&rows, Source::Codex, &[]);
@@ -102,11 +162,22 @@ fn main() {
                 )
                 .unwrap();
                 let Some(e) = plot[0].budget.and_then(|b| b.evidence) else {
+                    if truth.is_some() {
+                        summary.no_estimate_exhausted += 1;
+                    } else {
+                        summary.no_estimate_not_exhausted += 1;
+                    }
                     continue;
                 };
-                let left = 100. - actual[at].floor();
-                let next = (at + 24 * 12).min(N);
                 summary.scored += 1;
+                let model_eta = e.expected_depletion_at(&Utc, now, START + WEEK, left);
+                summary.model.record(model_eta, truth);
+                let Some(rate) = baseline_rate else {
+                    continue;
+                };
+                summary.common += 1;
+                let baseline_predict =
+                    |i: usize| (rate * (i - at) as f64 * STEP as f64 / HOUR as f64).min(left);
                 let predict = |i: usize| {
                     e.consumption(&Utc, now, START + i as u64 * STEP)
                         .unwrap()
@@ -114,37 +185,75 @@ fn main() {
                 };
                 if at + 24 * 12 <= N {
                     summary.full_day += 1;
-                    summary.day += (predict(next) - (actual[next] - actual[at])).abs();
+                    let actual_day = actual[next] - actual[at];
+                    summary.day[0] += (predict(next) - actual_day).abs();
+                    summary.day[1] += (baseline_predict(next) - actual_day).abs();
                 }
-                summary.week += (predict(N) - (actual[N] - actual[at])).abs();
-                let truth = actual[at..]
-                    .iter()
-                    .position(|&a| a >= 100.)
-                    .map(|i| now + i as u64 * STEP);
-                let predicted = e.expected_depletion_at(&Utc, now, START + WEEK, left);
-                match (predicted, truth) {
-                    (Some(a), Some(b)) => {
-                        summary.matched_eta += 1;
-                        summary.eta += a.abs_diff(b) as f64 / HOUR as f64;
-                    }
-                    (None, Some(_)) => summary.missed += 1,
-                    (Some(_), None) => summary.fp += 1,
-                    (None, None) => {}
+                let actual_week = actual[N] - actual[at];
+                summary.week[0] += (predict(N) - actual_week).abs();
+                summary.week[1] += (baseline_predict(N) - actual_week).abs();
+                let baseline_eta = baseline_eta(rate);
+                summary.model_common.record(model_eta, truth);
+                summary.baseline_common.record(baseline_eta, truth);
+                if let (Some(model), Some(baseline), Some(actual)) =
+                    (model_eta, baseline_eta, truth)
+                {
+                    summary.matched_eta += 1;
+                    summary.eta[0] += model.abs_diff(actual) as f64 / HOUR as f64;
+                    summary.eta[1] += baseline.abs_diff(actual) as f64 / HOUR as f64;
                 }
             }
         }
     }
     for (mask, s) in masks.into_iter().zip(scores) {
+        assert_eq!(
+            s.scored + s.no_estimate_exhausted + s.no_estimate_not_exhausted,
+            s.origins
+        );
+        assert_eq!(
+            s.baseline_scored
+                + s.baseline_no_estimate_exhausted
+                + s.baseline_no_estimate_not_exhausted,
+            s.origins
+        );
         println!(
-            "{mask}: {}/{} estimates, MAE next24h {:.2}, to-reset {:.2}, FP {}, FN {}, ETA MAE {:.2}h (n={})",
+            "{mask}: model {}/{} estimates, baseline {}/{}; no estimate truth (model / baseline): exhausted {} / {}, not exhausted {} / {}",
             s.scored,
             s.origins,
-            s.day / s.full_day as f64,
-            s.week / s.scored as f64,
-            s.fp,
-            s.missed,
-            s.eta / s.matched_eta as f64,
+            s.baseline_scored,
+            s.origins,
+            s.no_estimate_exhausted,
+            s.baseline_no_estimate_exhausted,
+            s.no_estimate_not_exhausted,
+            s.baseline_no_estimate_not_exhausted,
+        );
+        println!(
+            "  common origins (model / same-cycle mean): next24h MAE {} / {} pp (n={}), to-reset MAE {} / {} pp (n={})",
+            mean(s.day[0], s.full_day),
+            mean(s.day[1], s.full_day),
+            s.full_day,
+            mean(s.week[0], s.common),
+            mean(s.week[1], s.common),
+            s.common
+        );
+        println!(
+            "  common origins: FP {} / {}, FN {} / {}, ETA MAE {} / {} h (n={}, both called true exhaustion)",
+            s.model_common.fp,
+            s.baseline_common.fp,
+            s.model_common.missed,
+            s.baseline_common.missed,
+            mean(s.eta[0], s.matched_eta),
+            mean(s.eta[1], s.matched_eta),
             s.matched_eta
+        );
+        println!(
+            "  where available: baseline FP {}, FN {}; model FP {}, FN {}; all origins: missed or deferred true exhaustions (model / baseline) {} / {}",
+            s.baseline_all.fp,
+            s.baseline_all.missed,
+            s.model.fp,
+            s.model.missed,
+            s.model.missed + s.no_estimate_exhausted,
+            s.baseline_all.missed + s.baseline_no_estimate_exhausted,
         );
     }
 }
