@@ -83,7 +83,8 @@ jobs:
           $env:CODEX_HOME = $scratch
           $env:QUOTA_DECK_USER_DATA_DIR = $scratch
           Remove-Item Env:GLM_API_KEY -ErrorAction SilentlyContinue
-          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
+          # Let GPUI show the window and receive a real first frame.
+          $p = Start-Process $exe.Path -ArgumentList '--smoke-test' -PassThru
           if (!$p.WaitForExit(25000)) { Stop-Process -Id $p.Id -Force; throw 'GPUI window smoke timed out' }
           if ($p.ExitCode -ne 0) { throw "GPUI smoke failed: $($p.ExitCode)" }
           if (Test-Path $scratch) { throw 'Demo unexpectedly wrote to the profile' }
