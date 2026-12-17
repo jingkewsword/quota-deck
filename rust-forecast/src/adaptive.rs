@@ -80,14 +80,7 @@ fn smoothstep(x: f64) -> f64 {
     x * x * (3. - 2. * x)
 }
 
-fn apply_recent_pace(points: &mut [Point], recent: f64, period: i64, left: f64) {
-    // Scaling a quiet profile up to spend the budget would multiply a
-    // short-lived surge too. Compensate only the positive correction.
-    let gain = if period == WEEK {
-        (area(points) / left).min(1.)
-    } else {
-        1.
-    };
+fn apply_short_window_pace(points: &mut [Point], recent: f64) {
     let now = points[0].0;
     for (t, v) in points {
         let ahead = (*t - now) / HOUR as f64;
@@ -95,8 +88,51 @@ fn apply_recent_pace(points: &mut [Point], recent: f64, period: i64, left: f64) 
             break;
         }
         let weight = 0.55 * (-ahead).exp() * (1. - ahead / 6.);
-        let delta = recent - *v;
-        *v += weight * if delta > 0. { delta * gain } else { delta };
+        *v += weight * (recent - *v);
+    }
+}
+
+// The weekly budget and its end are already fixed. Move spend between the
+// first half hour and a broad shoulder, integrating on the actual plot grid.
+fn apply_weekly_pace(points: &mut [Point], recent: f64, weight: f64) {
+    const FADE_HOURS: f64 = 0.5;
+    let now = points[0].0;
+    let count = points.partition_point(|p| p.0 <= now + 6. * HOUR as f64);
+    let local = &mut points[..count];
+    let hours = (local[count - 1].0 - now) / HOUR as f64;
+    if hours < 2. || weight <= 0. {
+        return;
+    }
+    let shift = |(t, rate): Point| {
+        let h = (t - now) / HOUR as f64;
+        let near = weight * (1. - smoothstep(h / FADE_HOURS)) * (recent - rate);
+        let x = ((h - FADE_HOURS) / (hours - FADE_HOURS)).clamp(0., 1.);
+        let shoulder = rate * (4. * x * (1. - x)).powi(2);
+        (near, shoulder)
+    };
+    // Each vertex contributes half of each adjacent segment's width.
+    let mut change = 0.;
+    let mut capacity = 0.;
+    for pair in local.windows(2) {
+        let (a, b) = (shift(pair[0]), shift(pair[1]));
+        let width = pair[1].0 - pair[0].0;
+        change += (a.0 + b.0) * width;
+        capacity += (a.1 + b.1) * width;
+    }
+    if capacity <= 0. {
+        return;
+    }
+    // Reduce the response instead of emptying a quiet stretch or inventing
+    // a compensating peak. Measured rest stays at zero on the shoulder.
+    let strength = if change.abs() > 0.35 * capacity {
+        0.35 * capacity / change.abs()
+    } else {
+        1.
+    };
+    let correction = strength * change / capacity;
+    for point in local {
+        let (near, shoulder) = shift(*point);
+        point.1 += strength * near - correction * shoulder;
     }
 }
 
@@ -382,9 +418,19 @@ pub(super) fn project<T: TimeZone>(
         })
         .collect();
     let required = left * HOUR as f64 / span as f64;
-    if let (Some(_), Some(recent)) = (&learned, data.as_ref().and_then(|d| d.recent_rate)) {
-        apply_recent_pace(&mut base, recent, win.period, left);
+    let pace = data
+        .as_ref()
+        .filter(|_| learned.is_some())
+        .and_then(|d| d.recent_rate.map(|rate| (rate, d.weekly_weight)));
+    if let Some((recent, _)) = pace.filter(|_| win.period != WEEK) {
+        apply_short_window_pace(&mut base, recent);
     }
+    let finish = |mut points: Vec<Point>, pressure: f64| {
+        if let Some((recent, weight)) = pace.filter(|_| win.period == WEEK) {
+            apply_weekly_pace(&mut points, recent, weight * (1. - pressure));
+        }
+        (points, evidence)
+    };
     let expected = area(&base);
     let mean = expected * HOUR as f64 / span as f64;
     // Smooth profiles are conditional on observed time. Sparse active
@@ -396,7 +442,7 @@ pub(super) fn project<T: TimeZone>(
         let demand = mean.min(e.rate);
         let rate = required + e.confidence * (demand - required);
         if rate > required && fit_until_empty(&mut base, left, rate / mean, latest) {
-            return (base, evidence);
+            return finish(base, 0.);
         }
     }
     for (t, v) in &mut base {
@@ -418,7 +464,7 @@ pub(super) fn project<T: TimeZone>(
         *v *= scale;
     }
 
-    (base, evidence)
+    finish(base, mix)
 }
 
 #[cfg(test)]
@@ -614,16 +660,14 @@ mod tests {
     }
 
     #[test]
-    fn quiet_hours_do_not_multiply_a_short_restart_by_the_budget_scale() {
+    fn quiet_hours_limit_the_restart_without_spending_the_distant_budget() {
         let mut curve: Vec<_> = (0..=48).map(|i| ((i * BIN) as f64, 0.1)).collect();
-        let left = 60.;
-        let measured = 4.;
-        apply_recent_pace(&mut curve, measured, WEEK, left);
-        let scale = left / area(&curve);
-        let boost = (curve[0].1 - curve[24].1) * scale;
-        assert!(boost > 0. && boost <= 0.55 * measured);
-        assert_eq!(curve[24].1, 0.1);
-        assert_eq!(curve[48].1, 0.1);
+        let original = curve.clone();
+        apply_weekly_pace(&mut curve, 4., 0.8);
+        assert!(curve[0].1 > 0.1 && curve[0].1 < 0.55);
+        assert!(curve[4..].iter().all(|p| (0.065..=0.1).contains(&p.1)));
+        assert_eq!(curve[24..], original[24..]);
+        assert!((area(&curve) - area(&original)).abs() < 1e-10);
     }
 
     #[test]

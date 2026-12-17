@@ -57,6 +57,16 @@ impl Pace {
         }
     }
 
+    // A single integer step (or none) in the hour says little about
+    // activity between polls. Keep a modest response to that evidence.
+    pub fn weekly_weight(&self) -> f64 {
+        if self.hour.used <= 1. && self.hour.declines <= 1 {
+            0.25
+        } else {
+            0.8
+        }
+    }
+
     pub fn rate(&self, last: Sample, now: i64, gap: f64) -> Option<f64> {
         if (now - last.t) as f64 > last.interval as f64 * gap {
             return None;
@@ -304,7 +314,9 @@ mod tests {
         assert!(d.recent_rate.unwrap() > 1.);
         let mut single = rows.clone();
         single[11].remaining = 90.;
-        assert!(collect(&single, now).recent_rate.unwrap() < d.recent_rate.unwrap());
+        let quantized = collect(&single, now);
+        assert!(quantized.recent_rate.unwrap() < d.recent_rate.unwrap());
+        assert!(quantized.weekly_weight < d.weekly_weight);
         assert!(collect(&rows, now + HOUR / 2).recent_rate.is_none());
         for i in 1..=3 {
             rows.push(row(now + i * HOUR / 12, 89.));

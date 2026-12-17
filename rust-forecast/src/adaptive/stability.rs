@@ -24,6 +24,135 @@ fn sample(t: i64, left: f64) -> Sample<'static> {
 }
 
 #[test]
+fn only_the_near_guide_responds_to_a_confirmed_restart() {
+    // Equal rates in every historical five-minute slot, equal gaps, spend
+    // and live balance. Only splitting the last poll confirms a restart.
+    let draw = |left: i64, split: bool, coupon: Option<i64>| {
+        let row = |ago, interval, remaining: f64| {
+            json!({"provider":"codex","timestampMs":NOW-ago,"sampleIntervalMs":interval,
+                "data":{"credits":1,"creditExpiries":[coupon],"windows":[{
+                    "id":WIN.id,"periodMs":WEEK,"resetAt":WIN.reset,"usedPercent":100.-remaining}]}})
+        };
+        let mut rows: Vec<_> = (1..=25)
+            .rev()
+            .map(|i| row(i * HOUR, HOUR, (left + i) as f64 + 0.5))
+            .collect();
+        rows.push(row(BIN, HOUR / 12, left as f64 + 1.5));
+        if split {
+            rows.push(row(2 * HOUR / 12, HOUR / 12, left as f64 + 1.));
+            rows.push(row(HOUR / 12, HOUR / 12, left as f64 + 0.5));
+        }
+        rows.push(row(0, if split { HOUR / 12 } else { BIN }, left as f64));
+        let input = Observations::parse(&rows, quota_model::observation::Source::Codex, &[]);
+        let mut live = LiveQuota::parse(rows.last().unwrap());
+        live.at = Some(NOW as u64);
+        calculate_with_state(
+            &input,
+            &live,
+            Mode::Adaptive,
+            NOW as u64,
+            &Utc,
+            Default::default(),
+            &mut None,
+        )
+        .unwrap()
+        .remove(0)
+    };
+    for (left, coupon, early) in [
+        (15, None, true),
+        (60, None, false),
+        (30, Some(NOW + 13 * HOUR + BIN / 2), false),
+        (60, Some(NOW + 13 * HOUR), false),
+        (60, Some(NOW + HOUR / 2), false),
+    ] {
+        let [single, confirmed] = [false, true].map(|split| draw(left, split, coupon));
+        let (a, b) = (single.budget.unwrap(), confirmed.budget.unwrap());
+        assert_eq!(a.evidence, b.evidence);
+        assert_eq!(a.depletion_at.is_some(), early);
+        assert_eq!(a.depletion_at, b.depletion_at);
+        assert_eq!(a.duration_ms, b.duration_ms);
+        assert_eq!(single.credit_target, coupon.map(|v| v as u64));
+        let decode = |p: &crate::RatePlot| {
+            p.guide
+                .iter()
+                .map(|&[x, y]| {
+                    (
+                        (WIN.start() - NOW) as f64 + f64::from(x) * WEEK as f64,
+                        f64::from(y) * p.max,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (slow, fast) = (decode(&single), decode(&confirmed));
+        assert_eq!(slow.len(), fast.len());
+        for p in [&single, &confirmed] {
+            assert!((p.total - left as f64).abs() < 1e-7);
+        }
+        if a.duration_ms < HOUR as u64 {
+            assert_eq!(slow, fast);
+            continue;
+        }
+        // Spending 1.5 points in 15 minutes is slower than the 60-point
+        // coupon allocation but faster than the other long-run guides.
+        assert!((fast[0].1 - 6.).abs() < (slow[0].1 - 6.).abs());
+        assert_eq!(area(&fast[..3]) > area(&slow[..3]), slow[0].1 < 6.);
+        for (&(t, v), &(u, w)) in slow.iter().zip(&fast) {
+            assert_eq!(t, u);
+            assert!(w.is_finite() && w >= 0.);
+            if t >= 6. * HOUR as f64 {
+                assert!((v - w).abs() < 1e-5);
+            }
+        }
+        assert!((area(&fast) - area(&slow)).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn sustained_activity_can_still_bring_depletion_forward() {
+    let draw = |busy_hours: i64| {
+        let rows: Vec<_> = (0..=48 * 12)
+            .rev()
+            .map(|i| {
+                let busy = i.min(busy_hours * 12);
+                let used = (busy as f64 * 1.5 + (i - busy) as f64 * 0.25) / 12.;
+                sample(NOW - i * HOUR / 12, 20. + used)
+            })
+            .collect();
+        let curve = guide(
+            &Utc,
+            &rows,
+            WIN,
+            NOW,
+            WIN.reset,
+            20.,
+            Default::default(),
+            false,
+        );
+        assert!((area(&curve) - 20.).abs() < 1e-7);
+        curve.last().unwrap().0 as i64
+    };
+    assert_eq!(draw(1), WIN.reset);
+    assert!(draw(24) < WIN.reset - 8 * HOUR);
+}
+
+#[test]
+fn no_local_spend_or_short_horizon_leaves_the_guide_alone() {
+    for mut curve in [
+        vec![(0., 1.), (BIN as f64, 1.), (HOUR as f64, 1.)],
+        vec![
+            (0., 1.),
+            (BIN as f64, 1.),
+            (HOUR as f64, 0.),
+            ((6 * HOUR) as f64, 0.),
+        ],
+    ] {
+        let before = curve.clone();
+        apply_weekly_pace(&mut curve, 20., 0.8);
+        assert_eq!(curve, before);
+    }
+}
+
+#[test]
 fn missing_flat_polls_change_neither_demand_nor_trust() {
     let run = |idle: i64, continuous: bool| {
         let mut rows: Vec<_> = (0..=288)

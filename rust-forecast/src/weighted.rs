@@ -75,6 +75,7 @@ pub(super) struct Distribution {
     pub all: Slots,
     pub groups: [Slots; 2],
     pub recent_rate: Option<f64>,
+    pub weekly_weight: f64,
     pub intervals: super::sparse::Intervals,
     pub calendar: super::weekly::Calendar,
     pub recent_days: Option<Box<Slots>>,
@@ -201,6 +202,7 @@ pub(super) fn collect<T: TimeZone>(
         intervals,
         recent_days,
         recent_rate: pace.rate(*prev, now, gap),
+        weekly_weight: pace.weekly_weight(),
     })
 }
 
