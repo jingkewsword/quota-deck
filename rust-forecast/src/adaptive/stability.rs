@@ -457,3 +457,29 @@ fn fixed_week_anchor_keeps_continuous_pairs_with_opposite_offsets() {
     assert_eq!(scoped.len(), 2);
     assert!(weekly_evidence(&scoped, WIN, NOW, 1.5).is_none());
 }
+
+#[test]
+fn week_deadline_uses_the_current_side_of_the_profile() {
+    let end = WIN.reset;
+    let now = end - 12 * HOUR;
+    let rate = |t: f64| if t < end as f64 { 1. } else { 500. };
+    let points = sample_profile(now, end, true, rate);
+    assert_eq!(points.last(), Some(&(end as f64, 1.)));
+    assert!((area(&points) - 12.).abs() < 1e-9);
+
+    // A real fifteen-minute deadline still permits the intended high
+    // recommendation. The endpoint rule targets membership, not peak height.
+    let urgent = guide(
+        &Utc,
+        &[],
+        WIN,
+        end - BIN,
+        end,
+        55.,
+        Default::default(),
+        false,
+    );
+    assert_eq!(urgent.last().unwrap().0, end as f64);
+    assert!((area(&urgent) - 55.).abs() < 1e-9);
+    assert!(urgent.iter().map(|p| p.1).fold(0., f64::max) > 220.);
+}

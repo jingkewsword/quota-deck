@@ -330,6 +330,22 @@ pub(super) fn guide<T: TimeZone>(
     project(tz, rows, win, now, end, left, opts, continuing).0
 }
 
+fn sample_profile(now: i64, end: i64, weekly: bool, rate: impl Fn(f64) -> f64) -> Vec<Point> {
+    let span = end - now;
+    // Sample even the last few minutes with enough resolution for the outline.
+    let count = ((span + BIN - 1) / BIN).max(32).min(span);
+    (0..=count)
+        .map(|i| {
+            let t = now + span * i / count;
+            // The weekly guide integrates up to its deadline using this
+            // window's profile. A discontinuity after the deadline must
+            // not supply the final trapezoid's right-hand rate.
+            let lookup = if weekly && t == end { t - 1 } else { t };
+            (t as f64, rate(lookup as f64))
+        })
+        .collect()
+}
+
 pub(super) fn project<T: TimeZone>(
     tz: &T,
     rows: &[Sample<'_>],
@@ -442,19 +458,11 @@ pub(super) fn project<T: TimeZone>(
     });
     let span = end - now;
     let mix = pressure(win.period, span, opts);
-    // Sample even the last few minutes with enough resolution for the outline.
-    let count = ((span + BIN - 1) / BIN).max(32).min(span);
-    let mut base: Vec<_> = (0..=count)
-        .map(|i| {
-            let t = (now + span * i / count) as f64;
-            let fallback = evidence.map_or(1., |e| e.rate);
-            let rate = learned.as_ref().map_or(fallback, |f| f(t));
-            (
-                t,
-                rate * shape.map_or(1., |s| s.at(local_hour(tz, t / HOUR as f64))),
-            )
-        })
-        .collect();
+    let mut base = sample_profile(now, end, win.period == WEEK, |t| {
+        let fallback = evidence.map_or(1., |e| e.rate);
+        let rate = learned.as_ref().map_or(fallback, |f| f(t));
+        rate * shape.map_or(1., |s| s.at(local_hour(tz, t / HOUR as f64)))
+    });
     let required = left * HOUR as f64 / span as f64;
     let pace = data
         .as_ref()
