@@ -323,6 +323,42 @@ fn calibration_forecasts_before_scoring_each_non_overlapping_interval() {
 }
 
 #[test]
+fn advanced_keeps_its_reset_tolerance_in_both_windows() {
+    let draw = |offset: Option<i64>| {
+        let rows: Vec<_> = (0..=36)
+            .filter(|&i| i != 18 || offset.is_some())
+            .map(|i| {
+                let drift = if i == 18 { offset.unwrap() } else { 0 };
+                let meter = |id: &str, period: i64, reset: i64| {
+                    json!({"id":id, "periodMs":period, "resetAt":reset+drift,
+                           "usedPercent":i*i/36})
+                };
+                json!({"provider":"codex", "timestampMs":NOW-(36-i)*HOUR/12,
+                "sampleIntervalMs":HOUR/12, "data":{"windows":[
+                    meter(WIN.id, WEEK, WIN.reset),
+                    meter("primary_window", 5*HOUR, NOW+HOUR)
+                ]}})
+            })
+            .collect();
+        let live = json!({"dataAt":NOW,"data":rows.last().unwrap()["data"]});
+        let snapshot = json!({"providers":{"codex":live},"history":rows});
+        crate::calculate_in(&snapshot, Mode::Advanced, NOW as u64, &Utc).unwrap()
+    };
+
+    // Dropping the middle poll creates a gap wider than the sampling limit.
+    // A 2 s offset must reject those same two pairs, even inside the weekly 3 s tolerance.
+    let [full, edge, drift, gap] = [Some(0), Some(1000), Some(2000), None].map(draw);
+    assert_eq!(full.len(), 2);
+    for i in 0..2 {
+        assert_ne!(full[i].guide, gap[i].guide);
+        assert!(full[i].budget.is_none() && full[i].credit_target.is_none());
+        assert_eq!(full[i].guide.last().unwrap()[0], 1.);
+    }
+    assert_eq!(json!(edge), json!(full));
+    assert_eq!(json!(drift), json!(gap));
+}
+
+#[test]
 fn anchor_and_boundaries_survive_the_public_path() {
     let row = |ago: i64, offset: i64, used: i64| {
         json!({"provider":"codex","timestampMs":NOW-ago*HOUR,"sampleIntervalMs":HOUR,
