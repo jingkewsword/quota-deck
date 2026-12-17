@@ -1,0 +1,5 @@
+// The shell reads this icon group directly from the portable executable.
+1 ICON "../assets/icon.ico"
+
+// Keep the upstream MIT notice with the standalone executable.
+2 RCDATA "../LICENSE"

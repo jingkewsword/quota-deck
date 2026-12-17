@@ -19,6 +19,8 @@
 
 开发构建可从 [Actions](https://github.com/Moyf/quota-deck/actions/workflows/quota-deck-tauri-reference.yml) 对应运行的 Artifacts 下载。
 
+本 fork 还维护可选的 [Windows GPUI 客户端](gpui-desktop/README.md)，与 Tauri 共用采集和计算库，独立构建。
+
 ## 快速开始
 
 1. 安装 [Codex CLI](https://developers.openai.com/codex/cli/)，运行 `codex login` 并使用 ChatGPT 账号登录（不是 API Key），再打开 Quota Deck。应用读取本机 `~/.codex/auth.json`，不会刷新或修改登录文件；如果登录仅保存在系统凭据库中，当前版本无法读取。
