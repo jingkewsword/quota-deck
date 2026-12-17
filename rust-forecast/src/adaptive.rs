@@ -73,6 +73,38 @@ impl WeeklyEvidence {
                 }),
         )
     }
+
+    /// Earliest modeled exhaustion on or before the actual quota reset.
+    /// No suggestion curve, credit deadline or budget normalization is used.
+    /// Call with the current observed balance, not a predicted balance.
+    pub fn expected_depletion_at<T: TimeZone>(
+        &self,
+        tz: &T,
+        now: u64,
+        reset: u64,
+        remaining: f64,
+    ) -> Option<u64> {
+        if reset < now || !remaining.is_finite() || remaining < 0. {
+            return None;
+        }
+        let expected = self.consumption(tz, now, reset)?;
+        if remaining == 0. {
+            return Some(now);
+        }
+        if expected < remaining {
+            return None;
+        }
+        let (mut low, mut high) = (now, reset);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.consumption(tz, now, mid)? >= remaining {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Some(low)
+    }
 }
 
 fn smoothstep(x: f64) -> f64 {
@@ -212,7 +244,7 @@ fn weekly_evidence(
         let a = rows[start - 1];
         if a.t < win.start()
             || a.window.reset.abs_diff(win.reset) > WEEKLY_JITTER_MS
-            || !super::pace::usable(a, rows[start])
+            || !super::pace::usable_in_segment(a, rows[start])
         {
             break;
         }
@@ -229,7 +261,7 @@ fn weekly_evidence(
         }
         // Coalesce plateaus independently of poll density. A long pause
         // ends the preceding activity block even if the app stayed open.
-        let missing = !super::pace::valid_pair(a, b, gap);
+        let missing = !super::pace::continuous(a, b, gap);
         if missing || a.t - last_change.t >= BLOCK {
             demand.add(origin, last_change);
             demand.add(last_change, a);
@@ -317,20 +349,26 @@ pub(super) fn project<T: TimeZone>(
         .flatten();
     let today = date(tz, now as f64).map(ord);
     let half_life = opts.half_life_days.clamp(0.5, 14.);
-    let shape = data
-        .as_ref()
-        .filter(|d| !d.intervals.is_empty())
-        .zip(today)
-        .and_then(|(d, day)| {
+    let interval_model = data.as_ref().filter(|d| !d.intervals.is_empty()).zip(today);
+    let shape = interval_model.and_then(|(d, day)| {
+        d.intervals.fit(
+            day,
+            half_life,
+            d.all.mean(),
+            d.calendar.measured(day, half_life),
+        )
+    });
+    if let Some(e) = &mut evidence {
+        // Guidance may downweight a pre-deadline rush when shaping an
+        // allocation. Demand, by contrast, learns from what actually ran.
+        e.shape = interval_model.and_then(|(d, day)| {
             d.intervals.fit(
                 day,
                 half_life,
-                d.all.mean(),
+                d.measured_mean,
                 d.calendar.measured(day, half_life),
             )
         });
-    if let Some(e) = &mut evidence {
-        e.shape = shape;
     }
     let learned = data.as_ref().filter(|d| d.all.mean() > 0.).map(|d| {
         // Keep Advanced's observed daily rhythm, including quiet hours.

@@ -66,13 +66,14 @@ impl Mode {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Budget {
-    /// Present only when the fitted usage curve exhausts the budget early.
+    /// Early end of the fitted guidance curve, not an independent demand estimate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub depletion_at: Option<u64>,
     pub duration_ms: u64,
     pub remaining: f64,
     pub mean_per_hour: f64,
     pub pressure: f64,
+    /// Unnormalized demand model; not part of the chart payload.
     #[serde(skip)]
     pub evidence: Option<WeeklyEvidence>,
 }

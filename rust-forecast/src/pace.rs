@@ -91,11 +91,17 @@ impl Pace {
     }
 }
 
-pub(super) fn valid_pair(a: Sample, b: Sample, gap: f64) -> bool {
-    usable(a, b) && (b.t - a.t) as f64 <= b.interval as f64 * gap
+pub(super) fn continuous(a: Sample, b: Sample, gap: f64) -> bool {
+    (b.t - a.t) as f64 <= b.interval as f64 * gap
 }
 
 pub(super) fn usable(a: Sample, b: Sample) -> bool {
+    usable_in_segment(a, b) && a.window.reset.abs_diff(b.window.reset) <= tolerance(a.window)
+}
+
+// Only for rows whose window membership was already checked against a fixed
+// anchor. This still rejects actual discontinuities in the observed balance.
+pub(super) fn usable_in_segment(a: Sample, b: Sample) -> bool {
     b.t > a.t
         && !b.boundary
         && a.remaining > 0.
@@ -108,7 +114,6 @@ pub(super) fn usable(a: Sample, b: Sample) -> bool {
             || (a.plan == b.plan
                 && b.remaining > 0.
                 && !super::weekly::spent_credit(a.credits, b.credits)))
-        && a.window.reset.abs_diff(b.window.reset) <= tolerance(a.window)
 }
 
 // One hour measured back from the deadline. Spread the allowance across
@@ -149,6 +154,7 @@ pub(super) fn rushes<'a>(
     win: Window,
     opts: WeightedOptions,
     gap: f64,
+    scoped_week: bool,
 ) -> Vec<Rush> {
     let mut out = Vec::new();
     let Some(mut previous) = samples.next() else {
@@ -158,7 +164,12 @@ pub(super) fn rushes<'a>(
     for current in samples {
         let a = *previous;
         previous = current;
-        if !valid_pair(a, *current, gap) {
+        let usable = if scoped_week {
+            usable_in_segment(a, *current)
+        } else {
+            usable(a, *current)
+        };
+        if !usable || !continuous(a, *current, gap) {
             continue;
         }
         let deadline = a.credit_deadline.unwrap_or(a.window.reset);
@@ -358,6 +369,6 @@ mod tests {
         // Without coupon evidence an ordinary burst is retained.
         let obs = crate::Observations::codex(&s);
         let samples = crate::samples(&obs, true, now);
-        assert!(rushes(samples.iter(), week(reset), Default::default(), 1.5).is_empty());
+        assert!(rushes(samples.iter(), week(reset), Default::default(), 1.5, false).is_empty());
     }
 }

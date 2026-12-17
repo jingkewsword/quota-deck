@@ -386,3 +386,74 @@ fn anchor_and_boundaries_survive_the_public_path() {
         assert!(draw(&r, 39, 0, &mut None).evidence.is_none(), "{change}");
     }
 }
+
+#[test]
+fn raw_demand_replay_keeps_sparse_totals_and_ignores_guidance_targets() {
+    // The held-out 24 hours consume up to 16 points at a steady one point/hour.
+    // Delete observations, not consumption, from the history.
+    let dense: Vec<_> = (0..=72 * 12)
+        .map(|i| sample(NOW - (72 * 12 - i) * HOUR / 12, 88. - i as f64 / 12.))
+        .collect();
+    let sparse: Vec<_> = dense.iter().step_by(12 * 12).copied().collect();
+    let mut jitter = sparse.clone();
+    for (i, row) in jitter.iter_mut().enumerate() {
+        row.window.reset += if i == 6 {
+            0
+        } else if i % 2 == 0 {
+            -3000
+        } else {
+            3000
+        };
+    }
+    let actual_in_24h = 16.;
+    let actual_to_reset = 16.;
+    let actual_depletion = (NOW + 16 * HOUR) as u64;
+    for rows in [&dense, &sparse, &jitter] {
+        let rows = crate::weekly::scope(rows, WIN, None);
+        let mut expected = None;
+        for end in [WIN.reset, NOW + 8 * HOUR, NOW + HOUR / 4] {
+            let (_, evidence) = project(&Utc, &rows, WIN, NOW, end, 16., Default::default(), false);
+            let e = evidence.unwrap();
+            let forecast = |until| {
+                e.consumption(&Utc, NOW as u64, until as u64)
+                    .unwrap()
+                    .min(16.)
+            };
+            assert!((forecast(NOW + DAY) - actual_in_24h).abs() < 1e-8);
+            assert!((forecast(WIN.reset) - actual_to_reset).abs() < 1e-8);
+            assert!(e.rate > 0.);
+            let eta = e
+                .expected_depletion_at(&Utc, NOW as u64, WIN.reset as u64, 16.)
+                .unwrap();
+            assert!(eta.abs_diff(actual_depletion) <= 1);
+            assert_eq!(
+                e.expected_depletion_at(&Utc, NOW as u64, WIN.reset as u64, 55.),
+                None
+            );
+            assert!(
+                (e.consumption(&Utc, NOW as u64, (NOW + DAY) as u64).unwrap() - 24.).abs() < 1e-8
+            );
+            assert!(expected.is_none_or(|prior| prior == e));
+            expected = Some(e);
+        }
+    }
+}
+
+#[test]
+fn fixed_week_anchor_keeps_continuous_pairs_with_opposite_offsets() {
+    let mut clean: Vec<_> = (0..=24 * 12)
+        .map(|i| sample(NOW - (24 * 12 - i) * HOUR / 12, 73. - (i / 12) as f64))
+        .collect();
+    let baseline = weekly_evidence(&clean, WIN, NOW, 1.5).unwrap();
+    for (i, row) in clean.iter_mut().enumerate().take(24 * 12) {
+        row.window.reset += if i % 2 == 0 { -3000 } else { 3000 };
+    }
+    let scoped = crate::weekly::scope(&clean, WIN, None);
+    assert_eq!(weekly_evidence(&scoped, WIN, NOW, 1.5), Some(baseline));
+
+    // Outside the same anchor is still outside, even if close to its neighbor.
+    clean[24 * 12 - 2].window.reset = WIN.reset + 3001;
+    let scoped = crate::weekly::scope(&clean, WIN, None);
+    assert_eq!(scoped.len(), 2);
+    assert!(weekly_evidence(&scoped, WIN, NOW, 1.5).is_none());
+}
