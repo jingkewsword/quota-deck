@@ -75,6 +75,7 @@ pub(super) struct Distribution {
     pub all: Slots,
     pub groups: [Slots; 2],
     pub recent_rate: Option<f64>,
+    pub intervals: super::sparse::Intervals,
     pub calendar: super::weekly::Calendar,
     pub recent_days: Option<Box<Slots>>,
 }
@@ -95,6 +96,7 @@ pub(super) fn collect<T: TimeZone>(
     let anchor = if adaptive { now } else { latest };
     let cutoff = anchor - i64::from(opts.history_days.clamp(1, 28)) * DAY;
     let mut recent_days = adaptive.then(|| Box::new(Slots::new()));
+    let mut intervals = super::sparse::Intervals::default();
     let mut calendar = super::weekly::Calendar::default();
     let start = if adaptive {
         now - 8 * super::WEEK
@@ -132,6 +134,10 @@ pub(super) fn collect<T: TimeZone>(
                 rushes.next();
             }
             if !valid {
+                if win.period == super::WEEK && prior.t >= cutoff && pace::usable(*prior, *current)
+                {
+                    intervals.record(tz, *prior, *current);
+                }
                 continue;
             }
             if let Some(rush) = rushes.peek().filter(|r| r.start <= prior.t) {
@@ -192,6 +198,7 @@ pub(super) fn collect<T: TimeZone>(
         all,
         groups,
         calendar,
+        intervals,
         recent_days,
         recent_rate: pace.rate(*prev, now, gap),
     })
@@ -275,6 +282,8 @@ mod tests {
             plan: None,
             capped: false,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         };
         let profile = |rows: &[Sample<'_>]| fit(&Utc, rows, win, DAY + HOUR, Default::default());
         let first = sample(0, 99.);
@@ -308,6 +317,8 @@ mod tests {
             plan: None,
             capped: false,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         };
         let rows = [
             sample(0, 100.),

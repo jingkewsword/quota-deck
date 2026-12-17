@@ -1,7 +1,47 @@
-//! Local calendar evidence for the adaptive guide. A missing interval has
-//! neither usage nor duration. A measured break contributes duration alone.
-use super::{HOUR, weighted::COUNT};
+//! Local calendar evidence for the adaptive guide. Inferred breaks stay
+//! separate from measured duration, consumption and recent pace.
+use super::{HOUR, Sample, WEEK, WEEKLY_JITTER_MS, Window, weighted::COUNT};
 use std::collections::BTreeMap;
+
+pub(super) fn spent_credit(old: Option<u64>, new: Option<u64>) -> bool {
+    old.zip(new).is_some_and(|(a, b)| a > b)
+}
+
+// Sorted, account-scoped input up to the forecast origin. Compare every reset
+// to a fixed anchor, never to the preceding tick. Do not search past a scope
+// change or a contradictory deadline inside the live week for a matching row.
+pub(super) fn scope<'a>(rows: &[Sample<'a>], win: Window, plan: Option<&str>) -> Vec<Sample<'a>> {
+    let mut anchor = win.reset;
+    let mut out: Vec<Sample> = Vec::new();
+    for &p in rows.iter().rev().filter(|p| p.window.id == win.id) {
+        if out.last().is_some_and(|s| s.t == p.t) {
+            continue;
+        }
+        if p.window.period != WEEK
+            || plan.is_some_and(|v| p.plan != Some(v))
+            || out.last().is_some_and(|s| s.plan != p.plan)
+        {
+            break;
+        }
+        let changed = p.window.reset.abs_diff(anchor) > WEEKLY_JITTER_MS;
+        if changed && p.t >= win.start() {
+            break;
+        }
+        if changed {
+            anchor = p.window.reset;
+        }
+        if let Some(b) = out.last_mut() {
+            b.boundary = changed
+                || p.remaining < b.remaining
+                || spent_credit(p.credits, b.credits)
+                || p.t < anchor - WEEK
+                || b.t > anchor;
+        }
+        out.push(p);
+    }
+    out.reverse();
+    out
+}
 
 const SLOTS: usize = 7 * COUNT;
 const HALF_LIFE_DAYS: f64 = 21.;
@@ -14,6 +54,19 @@ struct Bucket {
 
 #[derive(Default)]
 pub(super) struct Calendar(BTreeMap<i32, Vec<Bucket>>);
+
+impl Calendar {
+    pub fn measured(&self, today: i32, half_life: f64) -> [f64; 24] {
+        let mut measured = [0.; 24];
+        for (&day, row) in &self.0 {
+            let weight = (-(today - day) as f64 / half_life).exp2();
+            for (i, b) in row.iter().enumerate() {
+                measured[i / 12] += weight * b.hours;
+            }
+        }
+        measured
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct Estimate {

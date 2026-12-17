@@ -1,6 +1,14 @@
 //! Keep the current session separate from the clock-time habit model.
 //! Input is scoped to one plan/window and sorted up to the forecast origin.
-use super::{HOUR, Sample, WeightedOptions, Window, adaptive::pressure};
+use super::{HOUR, Sample, WEEK, WEEKLY_JITTER_MS, WeightedOptions, Window, adaptive::pressure};
+
+fn tolerance(win: Window) -> u64 {
+    if win.period == WEEK {
+        WEEKLY_JITTER_MS
+    } else {
+        1000
+    }
+}
 
 #[derive(Default)]
 struct Spend {
@@ -34,7 +42,7 @@ impl Pace {
         }
         // Never transfer momentum across a reset, a refill, a gap, or an expired credit.
         if !valid
-            || b.window.reset.abs_diff(win.reset) > 1000
+            || b.window.reset.abs_diff(win.reset) > tolerance(win)
             || a.credit_deadline.is_some_and(|end| end <= now)
         {
             *self = Self::default();
@@ -74,14 +82,23 @@ impl Pace {
 }
 
 pub(super) fn valid_pair(a: Sample, b: Sample, gap: f64) -> bool {
-    let dt = b.t - a.t;
-    dt > 0
-        && dt as f64 <= b.interval as f64 * gap
+    usable(a, b) && (b.t - a.t) as f64 <= b.interval as f64 * gap
+}
+
+pub(super) fn usable(a: Sample, b: Sample) -> bool {
+    b.t > a.t
+        && !b.boundary
         && a.remaining > 0.
         && !a.capped
         && !b.capped
         && b.remaining <= a.remaining
-        && a.window.reset.abs_diff(b.window.reset) <= 1000
+        && a.window.id == b.window.id
+        && a.window.period == b.window.period
+        && (a.window.period != WEEK
+            || (a.plan == b.plan
+                && b.remaining > 0.
+                && !super::weekly::spent_credit(a.credits, b.credits)))
+        && a.window.reset.abs_diff(b.window.reset) <= tolerance(a.window)
 }
 
 // One hour measured back from the deadline. Spread the allowance across
@@ -140,7 +157,7 @@ pub(super) fn rushes<'a>(
         }
         let until = (deadline - a.t).max(1);
         let target = deadline - (until - 1) / HOUR * HOUR;
-        if bucket.end != a.t || bucket.target.abs_diff(target) > 1000 {
+        if bucket.end != a.t || bucket.target.abs_diff(target) > tolerance(win) {
             bucket.finish(win.period, &mut out);
             bucket = Bucket {
                 start: a.t,
@@ -178,6 +195,8 @@ mod tests {
             capped: false,
             plan: None,
             credit_deadline: None,
+            credits: None,
+            boundary: false,
         }
     }
 
@@ -326,7 +345,7 @@ mod tests {
         assert_eq!(daily.guide, plot(&s, Mode::Daily).guide);
         // Without coupon evidence an ordinary burst is retained.
         let obs = crate::Observations::codex(&s);
-        let samples = crate::samples(&obs, true);
+        let samples = crate::samples(&obs, true, now);
         assert!(rushes(samples.iter(), week(reset), Default::default(), 1.5).is_empty());
     }
 }
