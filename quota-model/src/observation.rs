@@ -30,9 +30,11 @@ pub struct Capabilities {
 impl Source {
     /// Capabilities describe semantics, never user preferences or sample quality.
     pub fn capabilities(self, meter: &crate::Meter) -> Capabilities {
+        // Custom JSON mappings accept windows up to 366 days. Codex remains weekly at most.
+        let max_period = if self == Self::Custom { 366 * 86_400_000 } else { WEEK };
         let history = self != Self::Glm
             && meter.id.as_deref().is_some_and(|id| !id.is_empty())
-            && meter.period_ms.is_some_and(|p| (1..=WEEK).contains(&p))
+            && meter.period_ms.is_some_and(|p| (1..=max_period).contains(&p))
             && crate::history::Span::for_meter(meter, false).is_some();
         let scoped = history && self == Self::Codex;
         Capabilities {
@@ -82,7 +84,12 @@ pub fn plan(v: &Value) -> Option<&str> {
 }
 
 #[derive(Default, Debug)]
-pub struct Observations(Vec<Observation>);
+pub struct Observations {
+    codex: bool,
+    rows: Vec<(Observation, Option<usize>)>,
+    // Most rows repeat the same few dates. Keep a new list only when they change.
+    credit_sets: Vec<Vec<CreditExpiry>>,
+}
 
 impl Observations {
     pub fn codex(snapshot: &Value) -> Self {
@@ -97,6 +104,7 @@ impl Observations {
     }
     pub fn parse(rows: &[Value], source: Source, meters: &[crate::Meter]) -> Self {
         let mut out = Vec::new();
+        let mut credit_sets = Vec::new();
         for row in rows {
             if source == Source::Codex && row["provider"] != "codex" {
                 continue;
@@ -143,27 +151,60 @@ impl Observations {
                 };
                 if time < reset.saturating_sub(period.saturating_add(1000))
                     || time > reset.saturating_add(1000)
-                    || out[base..].iter().any(|o: &Observation| o.id == id)
+                    || out[base..]
+                        .iter()
+                        .any(|(o, _): &(Observation, Option<usize>)| o.id == id)
                 {
                     continue;
                 }
-                out.push(Observation {
-                    id: id.into(),
-                    period,
-                    reset,
-                    time,
-                    used,
-                    interval: interval.unwrap_or(300_000),
-                    valid_interval,
-                    plan: plan(&data["planType"]).map(str::to_owned),
-                    short_capped,
-                });
+                let credit_set = if source == Source::Codex && period == WEEK {
+                    let dates = available_credits(data);
+                    if dates.is_empty() {
+                        None
+                    } else {
+                        if credit_sets.last() != Some(&dates) {
+                            credit_sets.push(dates);
+                        }
+                        Some(credit_sets.len() - 1)
+                    }
+                } else {
+                    None
+                };
+                out.push((
+                    Observation {
+                        id: id.into(),
+                        period,
+                        reset,
+                        time,
+                        used,
+                        interval: interval.unwrap_or(300_000),
+                        valid_interval,
+                        plan: plan(&data["planType"]).map(str::to_owned),
+                        short_capped,
+                    },
+                    credit_set,
+                ));
             }
         }
-        Self(out)
+        Self {
+            codex: source == Source::Codex,
+            rows: out,
+            credit_sets,
+        }
     }
+    pub(crate) fn is_codex(&self) -> bool { self.codex }
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Observation> {
-        self.0.iter()
+        self.rows.iter().map(|(row, _)| row)
+    }
+
+    /// Credits reported on this sample only. Missing metadata never carries forward.
+    pub fn with_credits(&self) -> impl DoubleEndedIterator<Item = (&Observation, &[CreditExpiry])> {
+        self.rows.iter().map(|(row, index)| {
+            (
+                row,
+                index.map_or(&[][..], |i| self.credit_sets[i].as_slice()),
+            )
+        })
     }
     pub fn window<'a>(&'a self, id: &'a str, period: u64) -> impl Iterator<Item = &'a Observation> {
         self.iter()
@@ -180,13 +221,30 @@ pub struct LiveWindow {
     pub remaining: Option<f64>,
 }
 
+fn available_credits(data: &Value) -> Vec<CreditExpiry> {
+    data["creditExpiries"]
+        .as_array()
+        .filter(|_| integer(&data["credits"]).is_some_and(|n| n > 0))
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            integer(v).map(CreditExpiry::EpochMs).or_else(|| {
+                v.as_str()
+                    .filter(|s| s.len() <= 35)
+                    .map(|s| CreditExpiry::Rfc3339(s.into()))
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum CreditExpiry {
     EpochMs(u64),
     Rfc3339(String),
 }
 
 pub struct LiveQuota {
-    /// Available credits only, kept separate from sampled usage.
+    /// Live credits. Sampled dates never replace this list.
     pub credit_expiries: Vec<CreditExpiry>,
     pub at: Option<u64>,
     pub stale: bool,
@@ -214,23 +272,31 @@ impl LiveQuota {
             })
             .collect();
         Self {
-            credit_expiries: data["creditExpiries"]
-                .as_array()
-                .filter(|_| integer(&data["credits"]).is_some_and(|n| n > 0))
-                .into_iter()
-                .flatten()
-                .filter_map(|v| {
-                    integer(v).map(CreditExpiry::EpochMs).or_else(|| {
-                        v.as_str()
-                            .filter(|s| s.len() <= 35)
-                            .map(|s| CreditExpiry::Rfc3339(s.into()))
-                    })
-                })
-                .collect(),
+            credit_expiries: available_credits(data),
             at: integer(&provider["dataAt"]),
             stale: provider["stale"] == true || !provider["error"].is_null(),
             plan: plan(&data["planType"]).map(str::to_owned),
             windows,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn credit_metadata_stays_with_its_own_week_and_sample() {
+        let row = |credits| {
+            json!({"provider":"codex","timestampMs":1000,"data":{"credits":credits,
+        "creditExpiries":[null,3000],"windows":[
+            {"id":"a","periodMs":WEEK,"usedPercent":10,"resetAt":WEEK},
+            {"id":"b","periodMs":18000000,"usedPercent":15,"resetAt":18000000}]}})
+        };
+        let input = Observations::parse(&[row(1), row(1), row(0)], Source::Codex, &[]);
+        assert_eq!(input.iter().count(), 6);
+        assert_eq!(input.credit_sets.len(), 1);
+        let counts: Vec<_> = input.with_credits().map(|(_, v)| v.len()).collect();
+        assert_eq!(counts, [1, 0, 1, 0, 0, 0]);
     }
 }

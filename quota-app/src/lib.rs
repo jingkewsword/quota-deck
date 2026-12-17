@@ -7,6 +7,8 @@ pub mod collector;
 #[cfg(feature = "providers")]
 mod follow;
 pub mod supplier;
+mod natural;
+mod report;
 
 use chrono::{DateTime, Datelike, Local};
 use quota_deck_forecast::{
@@ -16,7 +18,7 @@ use quota_deck_forecast::{
 use quota_model::{
     Meter,
     calendar::day_segments_with,
-    history::{self, History, Span},
+    history::{self, History, Span, WEEK},
     meters,
     observation::{Capabilities, Guidance, LiveQuota, Observations, Source},
     rate::{self, DailyUsage},
@@ -32,6 +34,8 @@ pub struct Options {
     pub weighted: WeightedOptions,
     pub smooth_minutes: u16,
     pub previous: bool,
+    /// Temporary navigation for Codex weekly meters only. None follows the report period.
+    pub weekly_offset: Option<u8>,
     pub interval_minutes: u64,
 }
 
@@ -71,13 +75,15 @@ pub struct Analysis {
     pub recommended: Option<(f64, u64)>,
 }
 
-type SpanCache = Mutex<Option<(u8, Arc<Vec<Arc<Facts>>>)>>;
+// Cache the current view and one historical view, even when paging through many weeks.
+type SpanCache = Mutex<Option<((u8, bool, u8), Arc<Vec<Arc<Facts>>>)>>;
 
 pub struct Dataset {
     source: Source,
     provider: LiveQuota,
     meters: Vec<Meter>,
     input: Observations,
+    readings: Vec<natural::Reading>,
     spans: [SpanCache; 2],
 }
 
@@ -120,13 +126,30 @@ impl Dataset {
             provider: LiveQuota::parse(provider),
             meters,
             input,
+            readings: if source == Source::Custom { natural::readings(rows) } else { vec![] },
             spans: Default::default(),
         }
     }
 
-    fn facts(&self, previous: bool, gap: f64) -> Arc<Vec<Arc<Facts>>> {
-        let key = (gap.clamp(1., 5.) * 10.).round() as u8;
-        let mut cache = self.spans[usize::from(previous)]
+    pub fn weekly_depth(&self) -> u8 {
+        self.meters
+            .iter()
+            .filter_map(|meter| {
+                if meter.period_ms != Some(WEEK) || !self.source.capabilities(meter).previous {
+                    return None;
+                }
+                let start = Span::for_meter(meter, false)?.start;
+                let oldest = self.input.window(meter.id.as_deref()?, WEEK).map(|p| p.time).min()?;
+                Some(start.saturating_sub(oldest).div_ceil(WEEK).min(8) as u8)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn facts(&self, previous: bool, weeks: u8, gap: f64) -> Arc<Vec<Arc<Facts>>> {
+        let gap_step = (gap.clamp(1., 5.) * 10.).round() as u8;
+        let key = (gap_step, previous, weeks);
+        let mut cache = self.spans[usize::from(previous || weeks > 0)]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Some((k, data)) = &*cache {
@@ -142,9 +165,19 @@ impl Dataset {
                     if !caps.history || (previous && !caps.previous) {
                         return None;
                     }
-                    let span = Span::for_meter(meter, previous)?;
+                    let offset = if caps.previous && meter.period_ms == Some(WEEK) {
+                        weeks
+                    } else {
+                        u8::from(previous)
+                    };
+                    let mut span = Span::for_meter(meter, offset > 0)?;
+                    if offset > 1 {
+                        let shift = u64::from(offset - 1) * WEEK;
+                        span.start = span.start.checked_sub(shift)?;
+                        span.end = span.end.checked_sub(shift)?;
+                    }
                     let history =
-                        history::analyze_with_gap(&self.input, meter, span, f64::from(key) / 10.);
+                        history::analyze_with_gap(&self.input, meter, span, f64::from(gap_step) / 10.);
                     let daily = if caps.daily {
                         // The "today" marker changes with the clock and belongs to the host.
                         let days = day_segments_with(span.end, span.duration(), span.start, |t| {
@@ -157,7 +190,7 @@ impl Dataset {
                     } else {
                         vec![]
                     };
-                    let backfill = if caps.backfill && !previous {
+                    let backfill = if caps.backfill && !span.previous {
                         balance::backfill(&self.input, meter, &history, span)
                     } else {
                         None
@@ -179,29 +212,44 @@ impl Dataset {
     }
 
     pub fn analyze(&self, at: u64, options: Options) -> Vec<Analysis> {
-        let facts = self.facts(options.previous, options.weighted.gap_factor);
+        self.analyze_with_state(at, options, &mut None)
+    }
+
+    pub fn analyze_with_state(
+        &self,
+        at: u64,
+        options: Options,
+        early: &mut Option<forecast::EarlyDepletion>,
+    ) -> Vec<Analysis> {
+        let weeks = options.weekly_offset.unwrap_or(u8::from(options.previous)).min(8);
+        let facts = self.facts(options.previous, weeks, options.weighted.gap_factor);
         let interval = options.interval_minutes.clamp(1, 60);
         let gap = options.weighted.gap_factor.clamp(1., 5.);
         let max_age = (interval as f64 * 60_000. * gap) as u64;
-        let live = !options.previous
-            && !self.provider.stale
+        let live = !self.provider.stale
             && !self
                 .provider
                 .at
                 .is_some_and(|t| t > at || at.saturating_sub(t) > max_age);
+        if !live || options.mode != Mode::Adaptive {
+            *early = None;
+        }
+        // Browsing a past week must not change the live week's decision.
+        let mut historical = None;
         let mut guides = if live
             && options.mode != Mode::Off
             && facts
                 .iter()
-                .any(|f| f.capabilities.guidance == Guidance::Adaptive)
+                .any(|f| !f.span.previous && f.capabilities.guidance == Guidance::Adaptive)
         {
-            forecast::calculate_observed(
+            forecast::calculate_with_state(
                 &self.input,
                 &self.provider,
                 options.mode,
                 at,
                 &Local,
                 options.weighted,
+                if weeks == 0 { early } else { &mut historical },
             )
             .unwrap_or_default()
         } else {
@@ -210,6 +258,7 @@ impl Dataset {
         facts
             .iter()
             .map(|f| {
+                let live = live && !f.span.previous;
                 let caps = f.capabilities;
                 let green = if live && caps.balance_forecast {
                     balance::forecast_tuned(
@@ -223,7 +272,7 @@ impl Dataset {
                 } else {
                     None
                 };
-                let gold = if caps.guidance == Guidance::Adaptive {
+                let gold = if live && caps.guidance == Guidance::Adaptive {
                     guides
                         .iter()
                         .position(|p| {

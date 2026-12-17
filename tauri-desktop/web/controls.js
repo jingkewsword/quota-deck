@@ -31,7 +31,7 @@ window.quotaControls = function (host) {
       source?.needsReview?{kind:'error',text:'请核对地址并重新授权'}:
       {kind:'idle',text:source&&!source.saved?'待授权':s.disconnected?'未连接':s.refreshing?'连接中…':'等待刷新'}
   }
-  const notices=[s.configNotice,s.historyNotice,s.storageNotice].filter(Boolean)
+  const notices=[s.configNotice,s.historyNotice,s.chartNotice,s.storageNotice].filter(Boolean)
   for(const [id,label] of [['glm','GLM'],['codex','Codex']]){
     const error=s.providers[id]?.error
     if(typeof error!=='string'||!error||(id==='glm'&&window.QuotaFormat.isGlmKeyError(error)))continue
@@ -43,19 +43,38 @@ window.quotaControls = function (host) {
     group('interval','刷新间隔',radios('interval',Object.fromEntries([1,5,10,30].map(n=>[n,n+' 分钟'])),s.intervalMinutes,id=>interval(Number(id)))),
     group('visible','显示供应商',ids.map(([id,label])=>visible(id,label))),
     group('codex','Codex',[{...visible('codex','显示'),id:'codexVisible'},toggle('codexDaily','按天显示'),group('weeklyView','周视图',radios('weeklyView',{week:'整周视图',untilExpiry:'券前视图'},s.weeklyView,host.weeklyView)),
-      toggle('showLastWeek','显示上周用量'),
-      item('weeklyReport','上周用量与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
+      item('weeklyReport','用量历史与导出…',host.weeklyReport,!s.disconnected&&!s.refreshing&&host.hasSnapshot)]),
     group('extra','额外供应商',[
+      group('provider-codex','OpenAI Codex',[
+        {...item('codex:configure',s.observer?'请在采集端设置网络':'网络设置',()=>open('codex'),!s.observer),id:'configure'}
+      ]),
       item('openConfig','打开配置文件',()=>shell('config')),
       ...[{id:'glm',name:'GLM Coding Plan'},...host.sources].map(source=>{
         const {id,name}=source
         const option=(key,label,fn,enabled)=>({...item(id+':'+key,label,fn,enabled),id:key})
         const view=displayFor(source)
+        const plots=host.plots.get(id)??[]
+        const hasCycle=plots.some(plot=>plot.naturalDay)
+        const natural=host.overrides.get(id)?.naturalDay===true || !hasCycle
+        const weekly=!natural && plots.some(plot=>plot.naturalDay && plot.end-plot.start===7*86400000)
+        const period=(key,label,active,enabled)=>({
+          ...option('period:'+key,label,()=>setDisplay(source,'naturalDay',key==='day'),enabled),
+          type:'radio',checked:active
+        })
         return group('provider-'+id,name,[
           option('configure',id==='glm'?'配置 API':'配置 API 与管理',()=>open(id)),
+          ...(source.loopback ? [] : [option('network',s.observer?'请在采集端设置网络':'网络设置',()=>open({
+            id,name,revision:source.revision??'',authorized:id==='glm'||(source.saved&&!source.needsReview)
+          }),!s.observer)]),
           option('test',s.observer?'请在采集端测试连接':'测试连接',()=>host.test(source),!s.observer&&!s.refreshing&&(id==='glm'||source.saved)),
           ...(id==='glm'?[toggle('showMcp','显示 MCP')]:[
-            ...[['daily','按天分隔'],['balance','余额线'],['rate','消耗线']].map(([key,label])=>
+            group('chartPeriod','图表周期',[
+              period('cycle','重置周期',!natural,hasCycle),
+              period('day','自然日',natural,true)
+            ]),
+            check(id+':daily',weekly?'按天分隔':'按天分隔（仅限周重置图）',
+              weekly && view.daily,()=>setDisplay(source,'daily',!view.daily),weekly),
+            ...[['balance','余额线'],['rate','消耗线']].map(([key,label])=>
               check(id+':'+key,label,view[key],()=>setDisplay(source,key,!view[key]))),
             option('reset','恢复视图默认设置',()=>setDisplay(source,null),host.overrides.has(id))
           ])
@@ -78,7 +97,13 @@ window.quotaControls = function (host) {
       check('floatingFooter','状态栏悬浮显示',s.floatingFooter,()=>host.displayOption('floatingFooter',!s.floatingFooter)),
       check('locked','锁定窗口',s.locked,()=>{lock(!s.locked);shell('show')}),
       check('edgeAutoHide','贴边自动隐藏',s.edgeAutoHide,()=>host.displayOption('edgeAutoHide',!s.edgeAutoHide)),
-      ...(s.edgeAutoHide?[{id:'edgeLength',label:'贴边条长度',settingsOnly:true}]:[]),
+      ...(s.edgeAutoHide?[
+        group('edgeDirection','贴边消耗方向',radios('edgeDirection',{forward:'向上 / 向右',reverse:'向下 / 向左'},
+          s.edgeReverse?'reverse':'forward',id=>host.displayOption('edgeReverse',id==='reverse'))),
+        group('edgeTheme','贴边条主题',radios('edgeTheme',{standard:'标准',power:'红警电量管'},
+          s.edgePower?'power':'standard',id=>host.displayOption('edgePower',id==='power'))),
+        {id:'edgeLength',label:'贴边条长度',settingsOnly:true}
+      ]:[]),
       check('alwaysOnTop','始终置顶',s.alwaysOnTop,()=>top(!s.alwaysOnTop)),
       item('layout','重置窗口布局',()=>{lock(false);shell('reset')})
     ]),
@@ -91,8 +116,8 @@ window.quotaControls = function (host) {
   ]
   const model={items,statuses,refreshing:s.refreshing,theme:s.resolvedTheme,
     ...host.view,version:host.version,repositoryUrl:'https://github.com/Moyf/quota-deck',
-    appearance:{...appearanceValues(p),edgeLength:s.edgeLength},
-    ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:96,min:80,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
+    appearance:{...appearanceValues(p),edgeLength:host.edgeLength},
+    ranges:{...APPEARANCE_RANGES,cardOpacity:{...APPEARANCE_RANGES.cardOpacity,sliderStep:5},edgeLength:{initial:Math.max(96,host.edgeMin),min:host.edgeMin,max:Number.MAX_SAFE_INTEGER,sliderMax:400,unit:'px',
       hint:'左右贴边时调节高度，上下贴边时调节宽度。可以输入超过 400 的整数，实际长度不超过屏幕工作区。'}},tuning,
     tuningRanges:{...TUNING_RANGES,deadlineMinutes:{label:'临期平顶时长',initial:60,min:5,max:360,unit:'分钟'}}}
   return {model,select:key=>actions.get(key)?.()}

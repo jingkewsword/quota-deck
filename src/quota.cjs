@@ -181,34 +181,62 @@ function glmLimitLabel(type) {
   return type || '其他配额'
 }
 
+function glmNumber(value) {
+  if (typeof value === 'string' && !value.trim()) return null
+  return typeof value === 'number' || typeof value === 'string' ? optionalCount(value) : null
+}
+
+function glmPeriod(limit) {
+  if (limit.type !== 'TOKENS_LIMIT' && limit.type !== 'CREDIT_LIMIT') return null
+  // 旧版单窗口 TOKENS_LIMIT 没有周期字段。
+  if (limit.unit == null && limit.type === 'TOKENS_LIMIT') return FIVE_HOUR_MS
+  const unit = glmNumber(limit.unit)
+  if (unit === 3 && glmNumber(limit.number ?? 5) === 5) return FIVE_HOUR_MS
+  if (unit === 6 && glmNumber(limit.number ?? 1) === 1) return WEEKLY_MS
+  return null
+}
+
+function glmUsage(limit) {
+  if (limit.type === 'TOKENS_LIMIT') return clampPercent(limit.percentage)
+  const percent = glmNumber(limit.percentage)
+  if (percent !== null) return clampPercent(percent)
+  const current = glmNumber(limit.currentValue)
+  const total = glmNumber(limit.usage)
+  if (current !== null && current >= 0 && total > 0) return clampPercent(current / total * 100)
+  return null
+}
+
 function parseGlmPayload(payload) {
   if (!payload || typeof payload !== 'object') throw new Error('响应格式异常')
   if (!payload.success) throw new Error('GLM 接口拒绝了查询')
   const data = payload.data || {}
   const limits = Array.isArray(data.limits) ? data.limits : []
-  const tokenLimit =
-    limits.find((limit) => limit && typeof limit === 'object' && limit.type === 'TOKENS_LIMIT') ||
-    null
-  const others = limits.filter(
-    (limit) => limit && typeof limit === 'object' && limit.type !== 'TOKENS_LIMIT'
-  )
-  return {
-    level: typeof data.level === 'string' ? data.level : '',
-    tokenWindow: tokenLimit
-      ? {
-          usedPercent: clampPercent(tokenLimit.percentage),
-          resetAt: toEpochMs(tokenLimit.nextResetTime),
-          periodMs: FIVE_HOUR_MS
-        }
-      : null,
-    others: others.map((limit) => ({
-      type: String(limit.type || ''),
-      label: glmLimitLabel(String(limit.type || '')),
+  const result = {
+    level: typeof data.level === 'string' && data.level.length <= 120 ? data.level : '',
+    tokenWindow: null,
+    others: []
+  }
+  for (const limit of limits) {
+    if (!limit || typeof limit !== 'object') continue
+    const periodMs = glmPeriod(limit)
+    if (periodMs) {
+      const usedPercent = glmUsage(limit)
+      if (usedPercent !== null) {
+        const slot = periodMs === WEEKLY_MS ? 'weeklyWindow' : 'tokenWindow'
+        result[slot] ??= { usedPercent, resetAt: toEpochMs(limit.nextResetTime), periodMs }
+        continue
+      }
+    }
+    const type = String(limit.type || '').slice(0, 80)
+    result.others.push({
+      type,
+      label: glmLimitLabel(type),
       total: optionalCount(limit.usage) ?? 0,
       current: optionalCount(limit.currentValue) ?? 0,
       remaining: optionalCount(limit.remaining) ?? 0
-    }))
+    })
   }
+  return result
 }
 
 const CODEX_WINDOW_IDS = ['primary_window', 'secondary_window']

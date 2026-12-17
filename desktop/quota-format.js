@@ -97,7 +97,7 @@
     return left >= HOUR_MS ? `下一张重置券到期：${Math.floor(left / HOUR_MS)} 小时后` : '下一张重置券到期：1 小时内'
   }
 
-  // 当前周期内到期、且尚未过期的重置券；同一天到期的只保留最早一张。
+  // 到期时间按 [起点, 终点) 归属周期。当前周期每 24 小时保留最早一张，未来周期展示各到期时刻。
   // percent 是到期时刻在周期中的位置，用来把标记画到进度条上。
   function inPeriodResets(expiries, resetAt, periodMs, now) {
     const current = Number.isFinite(now) ? now : Date.now()
@@ -106,10 +106,10 @@
     const seen = new Set()
     const result = []
     for (const expiry of (expiries || []).filter(Number.isFinite).sort((a, b) => a - b)) {
-      if (expiry <= current || expiry >= resetAt) continue
-      const day = Math.floor((expiry - start) / DAY_MS)
-      if (seen.has(day)) continue
-      seen.add(day)
+      if (expiry <= current || expiry < start || expiry >= resetAt) continue
+      const key = start > current ? expiry : Math.floor((expiry - start) / DAY_MS)
+      if (seen.has(key)) continue
+      seen.add(key)
       result.push({ percent: ((expiry - start) / periodMs) * 100, at: expiry })
     }
     return result

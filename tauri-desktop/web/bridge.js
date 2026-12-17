@@ -28,7 +28,9 @@
   }
   const validLength=n=>Number.isSafeInteger(n)&&n>=80
   const state = {
-    edgeAutoHide:saved.edgeAutoHide===true,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
+    edgeAutoHide:saved.edgeAutoHide!==false,edgeLength:validLength(saved.edgeLength)?saved.edgeLength:96,
+    edgeReverse:saved.edgeReverse===true,edgePower:saved.edgePower===true,
+    weeklyDepth:0, previewNextWeek:false,
     weeklyView:saved.weeklyView==='untilExpiry'?'untilExpiry':'week',
     balanceBackfill:saved.balanceBackfill!==false, floatingFooter:saved.floatingFooter!==false,
     observer:false, disconnected:true, demo:false, refreshing:false, locked: saved.locked === true, alwaysOnTop: saved.alwaysOnTop !== false,
@@ -38,7 +40,7 @@
   }
   state.storageNotice=storageNotice
   const configFailure='额外供应商配置读取失败，请检查配置文件'
-  const modes={off:'关闭',daily:'均分预测',advanced:'高级预测',adaptive:'自适应预测'}
+  const modes={adaptive:'自适应预测',off:'关闭',daily:'均分预测',advanced:'高级预测'}
   const old=saved.rateForecastMode
   let mode=Object.hasOwn(modes,old)?old:old==='complex'&&!saved.weighted?.enabled?'adaptive':
     state.preferences.showRecommended?'advanced':'off'
@@ -48,7 +50,8 @@
   const tuning=()=>({...state.preferences.tuning,...adaptive})
   state.preferences.showRecommended=mode!=='off'
   state.preferences.predictRate=mode!=='off'
-  let timer, pendingMove = false, chartVersion = 0, hasSnapshot = false
+  let weeklyOffset = 0 // Temporary arrow navigation always starts on this week.
+  let timer, pendingMove = null, chartVersion = 0, hasSnapshot = false
   const extraResults = new Map(), extraPlots = new Map()
   const extraDisplay = new Map(Object.entries(saved.extraDisplay && typeof saved.extraDisplay === 'object' ? saved.extraDisplay : {}))
   let sourceGeneration=0, reloadAfterRefresh=false
@@ -62,7 +65,7 @@
     extraPlots.delete(id)
     delete state.providers[id]
   }
-  async function refreshExtras() {
+  async function refreshExtras(manual) {
     const epoch=liveEpoch, generation=sourceGeneration
     let sources
     try { sources=await invoke('list_electron_sources') } catch { sources=null }
@@ -80,10 +83,10 @@
     for (let i=0;i<enabled.length;i+=4) {
       await Promise.all(enabled.slice(i,i+4).map(async source=>{
         try {
-          const display = displayFor(source)
           const result = await invoke('refresh_extra_source', {
             id:source.id, revision:source.revision, intervalMinutes:state.intervalMinutes,
-            smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning(), showBalance:display.balance, showRate:display.rate
+            ...(source.loopback ? {manual} : {}),
+            smoothMinutes:state.preferences.tuning.smoothMinutes, weighted:tuning()
           })
           if (state.disconnected || epoch!==liveEpoch || generation!==sourceGeneration || result.source?.revision!==source.revision) return
           extraResults.set(source.id,result.provider)
@@ -127,11 +130,15 @@
     live.setAttribute('aria-label',live.dataset.tooltip)
     live.textContent = state.disconnected ? '连接' : '断开'
     hasSnapshot = false
+    state.weeklyDepth = 0
+    state.previewNextWeek = false
+    weeklyOffset = 0
     ++chartVersion
     state.charts = []
     state.extraCharts = {}
     state.providers = {}
     state.historyNotice = null
+    state.chartNotice = null
     state.fetchedAt = null
     if (state.disconnected) {
       state.refreshing = true
@@ -153,6 +160,7 @@
     try { localStorage.setItem(storeKey,JSON.stringify({
       settingsView:view, weighted:adaptive,visibilityDefaultsV2:true,
       edgeAutoHide:state.edgeAutoHide,edgeLength:state.edgeLength,
+      edgeReverse:state.edgeReverse,edgePower:state.edgePower,
       weeklyView:state.weeklyView,balanceBackfill:state.balanceBackfill,floatingFooter:state.floatingFooter,
       rateForecastMode:mode, preferences:state.preferences, intervalMinutes:state.intervalMinutes, locked:state.locked, alwaysOnTop:state.alwaysOnTop,
       extraDisplay:Object.fromEntries(extraDisplay)
@@ -176,7 +184,7 @@
     return result
   }
   function emit() {
-    const notices=[state.historyNotice,state.configNotice,state.storageNotice].filter(Boolean)
+    const notices=[state.historyNotice,state.chartNotice,state.configNotice,state.storageNotice].filter(Boolean)
     note.hidden = !notices.length
     note.textContent = notices.join(' · ')
     // A page rendering failure must not turn a successful refresh into a
@@ -188,9 +196,17 @@
     publish()
   }
   function chart() {
-    state.extraCharts = Object.fromEntries(state.extraProviders.map(s => [
-      s.id, s.display.balance || s.display.rate ? (extraPlots.get(s.id) ?? []).map(plot=>({...plot,owner:s.id})) : []
-    ]))
+    state.extraCharts = Object.fromEntries(state.extraProviders.map(s => {
+      const byDay = extraDisplay.get(s.id)?.naturalDay === true
+      const plots = extraPlots.get(s.id) ?? []
+      s.dailyWindowIds = s.display.daily && !byDay ? plots.filter(
+        plot => plot.naturalDay && plot.end - plot.start === 7 * 86400000
+      ).map(plot => plot.id) : []
+      const visible = s.display.balance || s.display.rate
+      return [s.id, visible ? plots.map(({naturalDay,...cycle}) => ({
+        ...(byDay && naturalDay ? naturalDay : cycle), owner:s.id
+      })) : []]
+    }))
   }
 
   // Only compute from the current native snapshot. Ignore late results after
@@ -198,22 +214,29 @@
   async function replot(keepOnError=false) {
     const version = ++chartVersion
     const p = state.preferences
-    const previous = p.showLastWeek
-    if (state.disconnected || (!previous && p.balanceChart==='off' && p.rateChart==='off')) {
+    if (state.disconnected || (!weeklyOffset && p.balanceChart==='off' && p.rateChart==='off')) {
       state.charts = []
+      state.chartNotice = null
       return
     }
     if (!hasSnapshot) return
     try {
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
-        previous, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
+        weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
       })
-      if (version === chartVersion && !state.disconnected) state.charts = plots
+      if (version === chartVersion && !state.disconnected) {
+        state.charts = plots
+        state.chartNotice = null
+      }
     } catch {
       if (version === chartVersion) {
         if (!keepOnError) state.charts = []
-        state.historyNotice = '图表计算失败'
+        // Rapid clicks may have advanced several pages. Resume from the week
+        // that is actually still visible, not the last attempted destination.
+        weeklyOffset = state.charts.find(s => Number.isInteger(s.weekOffset))?.weekOffset ?? 0
+        if (weeklyOffset) state.previewNextWeek = false
+        state.chartNotice = '图表计算失败'
       }
     }
   }
@@ -221,10 +244,12 @@
   async function replotSuppliers() {
     if (state.disconnected || !extraPlots.size) return
     const version = chartVersion, epoch = liveEpoch
+    const requested = new Map(extraPlots)
     const datasets = await invoke('supplier_charts', {smoothMinutes:state.preferences.tuning.smoothMinutes,weighted:tuning(),intervalMinutes:state.intervalMinutes}).catch(()=>null)
     if (!datasets || version !== chartVersion || epoch !== liveEpoch || state.disconnected) return
     for (const [id, rows] of Object.entries(datasets)) {
-      if (extraPlots.has(id)) extraPlots.set(id,rows)
+      // A delayed drawing must not reinstate an old source revision or erase a newer reading.
+      if (requested.has(id) && extraPlots.get(id) === requested.get(id)) extraPlots.set(id,rows)
     }
     chart()
   }
@@ -267,7 +292,7 @@
         state.providers = state.demo ? window.QdDemo.demoQuota() : {}
         state.charts = []
       } else {
-        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,extraDisplay:Object.fromEntries(extraDisplay),automatic:automatic===true})
+        const r = await invoke('refresh',{intervalMinutes:state.intervalMinutes,automatic:automatic===true})
         if (r.observer && Number.isSafeInteger(r.takeoverAt)) state.takeoverAt=r.takeoverAt
         const wasFollowing = state.observer
         state.observer = r.observer === true
@@ -277,9 +302,9 @@
           state.extraProviders = []
           if (state.observer) {
             for (const {provider,...source} of r.followed ?? []) {
-              state.extraProviders.push(source)
+              state.extraProviders.push({...source,display:displayFor(source)})
               extraResults.set(source.id,provider)
-              if (source.display?.balance || source.display?.rate) extraPlots.set(source.id,[])
+              extraPlots.set(source.id,[])
             }
             state.preferences=normalizePreferences(state.preferences,state.extraProviders.map(s=>s.id))
           }
@@ -290,13 +315,18 @@
           const n=typeof d === 'string' ? Date.parse(d) : d
           return Number.isFinite(n) && n>0 && n<=8.64e15 ? n : null
         })
+        state.weeklyDepth = Number.isInteger(r.weeklyDepth) ? Math.min(8, Math.max(0, r.weeklyDepth)) : 0
+        weeklyOffset = Math.min(weeklyOffset, state.weeklyDepth)
+        if (!data?.windows?.some(w => w.periodMs===7*86400000 && Number.isFinite(w.resetAt))) {
+          state.previewNextWeek = false
+        }
         hasSnapshot = true
         state.historyNotice = r.historyNotice
         await replot()
         chart()
         emit()
         if (state.observer) await replotSuppliers()
-        else await refreshExtras()
+        else await refreshExtras(automatic!==true)
       }
       // Replotting or displaying stale data does not advance its acquisition time.
       state.fetchedAt = Math.max(0,...Object.values(state.providers).map(p=>p?.dataAt || 0)) || null
@@ -306,6 +336,10 @@
       state.providers = { ...Object.fromEntries(extraResults), codex:{data:null,error:'刷新失败，请检查本机登录'}, glm:{data:null,error:'刷新失败'} }
       state.fetchedAt = null
       state.historyNotice = null
+      state.chartNotice = null
+      weeklyOffset = 0
+      state.previewNextWeek = false
+      state.weeklyDepth = 0
       hasSnapshot = false
       state.charts = []
       ++chartVersion
@@ -320,6 +354,24 @@
       }
     }
   }
+  function stepWeek(delta) {
+    if (state.disconnected || (!hasSnapshot && !state.refreshing) || ![-1, 1].includes(delta)) return
+    // Next week only needs the current reset and known coupon dates. Keep the
+    // current plots intact and never send negative offsets to the native API.
+    const current = state.previewNextWeek ? -1 : weeklyOffset
+    const next = current + delta
+    if (next < -1 || next > state.weeklyDepth) return
+    if (next === -1 || state.previewNextWeek) {
+      state.previewNextWeek = next === -1
+      state.chartNotice = null
+      emit()
+      return
+    }
+    weeklyOffset = next
+    if (!hasSnapshot) return // The in-flight refresh will render the selected week.
+    // Paging only uses the in-memory Codex snapshot; do not refresh suppliers.
+    void replot(true).then(emit)
+  }
   function patch(update) {
     const previous=state.preferences
     state.preferences=applyPreferencesPatch(previous,update,knownSources.map(s=>s.id))
@@ -327,15 +379,26 @@
     // Low/medium/high are heights, not different data sets. Keep the existing
     // charts mounted rather than producing a short, empty intermediate frame.
     const toggledChart=['balanceChart','rateChart'].some(key=>(previous[key]==='off')!==(state.preferences[key]==='off'))
-    const changedPlot = ['showRecommended','showLastWeek','tuning'].some(k=>Object.hasOwn(update,k))
+    const changedPlot = ['showRecommended','tuning'].some(k=>Object.hasOwn(update,k))
     if (toggledChart || changedPlot) updatePlots(toggledChart && !changedPlot)
     emit()
   }
-  const dock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:state.edgeLength})
+  // Keep a short standard length intact when the power tube needs more room.
+  const edgeMin = () => state.edgePower ? 112 : 80
+  const edgeLength = () => Math.max(edgeMin(), state.edgeLength)
+  const requestDock = action=>invoke('dock_widget',{action,enabled:state.edgeAutoHide,length:edgeLength()})
+  const dock = action=>requestDock(action)
     .catch(()=>{state.storageNotice='贴边窗口操作失败';emit()})
-  function lock(enabled) { state.locked=enabled===true; persisted(); emit() }
+  function lock(enabled) {
+    state.locked=enabled===true
+    if (state.locked) pendingMove=null
+    persisted()
+    emit()
+  }
   function inheritDisplay(saved) {
     const received = saved?.preferences
+    state.previewNextWeek = false
+    weeklyOffset = 0
     if (!received || typeof received !== 'object') return
     const order = received.order
     const merged = { ...state.preferences, ...received, collapsed:{ ...state.preferences.collapsed, ...received.collapsed } }
@@ -350,6 +413,7 @@
       void dock('configure')
     }
     if (typeof saved.locked === 'boolean') state.locked = saved.locked
+    if (state.locked) pendingMove=null
     if (typeof saved.alwaysOnTop === 'boolean') {
       state.alwaysOnTop = saved.alwaysOnTop
       doWindow(w=>w.setAlwaysOnTop(state.alwaysOnTop),false)
@@ -391,15 +455,13 @@
     const next=displayFor(source)
     const card=state.extraProviders.find(x=>x.id===id)
     if(card)card.display=next
-    if(!next.balance&&!next.rate){
-      extraPlots.delete(id)
-      void invoke('clear_charts',{id}).catch(()=>{})
-    }
+    // chart() masks hidden plots. Keep the last drawing for instant re-enable;
+    // revocation, revision changes and disconnect still invalidate it.
     persisted();chart();emit()
   }
   function adjust(key,value){
     if(key==='edgeLength') {
-      if(!validLength(value)||value===state.edgeLength)return
+      if(!validLength(value)||value<edgeMin()||value===edgeLength())return
       state.edgeLength=value
       persisted()
       if(state.edgeAutoHide)void dock('configure')
@@ -420,22 +482,24 @@
     emit()
   }
   function displayOption(key,value) {
-    if(!['balanceBackfill','floatingFooter','edgeAutoHide'].includes(key))return
+    if(!['balanceBackfill','floatingFooter','edgeAutoHide','edgeReverse','edgePower'].includes(key))return
+    const before=edgeLength()
     state[key]=value===true
-    if(key==='edgeAutoHide')void dock('configure')
+    if(key==='edgeAutoHide'||(state.edgeAutoHide && before!==edgeLength()))void dock('configure')
     persisted()
     emit()
   }
   async function weeklyReport(){
     if(!hasSnapshot||state.disconnected||state.refreshing)return
     try {
-      await invoke('open_weekly_report',{intervalMinutes:state.intervalMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
-    } catch { state.historyNotice='无法打开上周用量';emit() }
+      await invoke('open_weekly_report',{week:weeklyOffset||1,smoothMinutes:state.preferences.tuning.smoothMinutes,light:state.resolvedTheme==='light',weighted:tuning()})
+    } catch { state.historyNotice='无法打开用量历史';emit() }
   }
   function controls(){
     return window.quotaControls({state,patch,displayFor,setDisplay,modes,mode,open,shell,refresh,lock,view,version,
+      edgeLength:edgeLength(),edgeMin:edgeMin(),
       weeklyView,weeklyReport,displayOption,hasSnapshot,connect:()=>live.click(),
-      tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,
+      tuning:tuning(),adjust,sources:knownSources,overrides:extraDisplay,plots:extraPlots,
       setMode(next){mode=next;patch({predictRate:mode!=='off',showRecommended:mode!=='off'})},
       interval(n){state.intervalMinutes=n;persisted();schedule();emit()},
       top(v){state.alwaysOnTop=v;persisted();doWindow(w=>w.setAlwaysOnTop(v),false);emit()},
@@ -463,7 +527,7 @@
     const summary=[state.demo?'演示 · Quota Deck':'Quota Deck']
     for(const id of state.preferences.visible){
       const p=state.providers[id]
-      const w=p?.data?.tokenWindow||p?.data?.windows?.[0]
+      const w=p?.data?.tokenWindow||p?.data?.weeklyWindow||p?.data?.windows?.[0]
       const name=id==='glm'?'GLM':id==='codex'?'Codex':knownSources.find(x=>x.id===id)?.name
       if(!name)continue
       let value=p?.error?'离线':state.disconnected?'未连接':'…'
@@ -493,7 +557,15 @@
     }else if(type==='reset'){
       adaptive={...adaptiveDefaults};patch({tuning:window.QdPrefs.normalizeTuning()})
     }else if(type==='adjust')adjust(value.key,value.amount)
-    else if(type==='changed'){
+    else if(type==='changed'||type==='networkChanged'){
+      // Network settings don't change provider identity or invalidate cached charts.
+      if(value==='codex'||type==='networkChanged'){
+        if(!state.disconnected){
+          if(state.refreshing)reloadAfterRefresh=true
+          else await refresh()
+        }
+        return
+      }
       ++sourceGeneration
       if(state.refreshing&&!state.disconnected)reloadAfterRefresh=true
       if(value){
@@ -510,12 +582,15 @@
   window.quotaDeck = {
     state: async()=>snapshot(),
     subscribe: listener=>{listeners.add(listener);return()=>listeners.delete(listener)},
-    weeklyView,
+    weeklyView, stepWeek,
     async contextMenu(){
       const items=nativeItems(controls().model)
       try { await invoke('widget_menu',{items}) } catch { await open() }
     },
     lock, refresh, preferences:patch, openSettings:()=>open(), onAppearance:()=>{},
+    configureProvider(id) {
+      if(id==='glm'||knownSources.some(source=>source.id===id))return open(id)
+    },
     openExtraWebsite(id) {
       if(id==='glm'){void shell('glm');return}
       const s=state.extraProviders.find(x=>x.id===id && x.hasWebsite)
@@ -527,16 +602,26 @@
       if(state.edgeAutoHide)await dock('configure')
     },
     expandDock(){void dock('expand')},
-    moveStart(){pendingMove=true},
+    moveStart(){pendingMove={armed:true, attempts:0, docked:state.edgeAutoHide}},
     resizeStart(edge){
+      pendingMove=null
       if (Object.hasOwn(directions,edge)) doWindow(w=>w.startResizeDragging(directions[edge]))
     },
     gestureStep(){
-      if(!pendingMove)return
-      pendingMove=false
-      doWindow(w=>state.edgeAutoHide?dock('drag'):w.startDragging())
+      const move=pendingMove
+      if(!move?.armed || state.locked || !appWindow || move.docked!==state.edgeAutoHide)return
+      move.armed=false
+      move.attempts++
+      // Only another held pointermove can retry. Never dispatch from a late
+      // Promise handler, on missing confirmation, or after a successful move.
+      const request=move.docked?requestDock('drag'):appWindow.startDragging()
+      void request.catch(()=>{
+        if(move!==pendingMove || state.locked || move.docked!==state.edgeAutoHide)return
+        if(move.attempts===1)move.armed=true
+        else if(move.docked){state.storageNotice='贴边窗口操作失败';emit()}
+      })
     },
-    gestureEnd(){pendingMove=false},
+    gestureEnd(){pendingMove=null},
   }
   // The Win32 sizing overlay consumes its own hover events, outside the DOM.
   void appWindow?.listen?.('quota-native-resize-hover', ({payload}) => {
@@ -554,7 +639,7 @@
     const p = state.preferences
     if (state.disconnected || !hasSnapshot || state.refreshing) return
     const jobs = []
-    if (!p.showLastWeek && (p.balanceChart!=='off' || (p.rateChart!=='off' && p.showRecommended && mode!=='off'))) jobs.push(replot())
+    if (p.balanceChart!=='off' || (p.rateChart!=='off' && p.showRecommended && mode!=='off')) jobs.push(replot())
     if (extraPlots.size && p.rateChart!=='off' && p.showRecommended) jobs.push(replotSuppliers())
     if (jobs.length) void Promise.all(jobs).then(emit)
   },60000)

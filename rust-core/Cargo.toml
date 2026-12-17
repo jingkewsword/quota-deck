@@ -5,7 +5,7 @@ edition = "2021"
 
 [features]
 default = []
-providers = ["dep:reqwest", "dep:tokio"]
+providers = ["dep:reqwest", "dep:hyper-util", "dep:tokio", "dep:hyper", "dep:tokio-rustls", "dep:tower-service", "dep:webpki-roots"]
 
 [dependencies]
 base64 = "0.22"
@@ -13,8 +13,13 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 serde_json = "1"
 sha2 = "0.10"
 zeroize = "1"
-tokio = { version = "1", features = ["macros", "net", "sync", "time"], optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time", "io-util"], optional = true }
+hyper-util = { version = "0.1.22", features = ["client-proxy", "client-legacy", "http1", "tokio"], optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+tower-service = { version = "0.3", optional = true }
+webpki-roots = { version = "1", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "system-proxy", "json", "stream"], optional = true }
 
 
 [dev-dependencies]

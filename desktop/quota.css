@@ -551,14 +551,13 @@ body.refreshing .refresh-icon {
   white-space: nowrap;
   color: var(--muted);
 }
-.credit-line[data-tooltip] {
+.credit-line .value[data-tooltip] {
+  align-self: flex-start;
   cursor: help;
-}
-.credit-line[data-tooltip] .value {
   text-decoration: underline dotted;
   text-underline-offset: 3px;
 }
-.credit-line:focus-visible {
+.credit-line .value:focus-visible {
   outline: 1px solid var(--card-border-hover);
   outline-offset: 2px;
   border-radius: 4px;

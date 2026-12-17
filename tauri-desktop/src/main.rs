@@ -12,6 +12,8 @@ fn main() {}
 
 #[cfg(feature = "desktop")]
 mod dock;
+#[cfg(all(windows, feature = "desktop"))]
+mod instance;
 #[cfg(all(target_os = "macos", any(feature = "desktop", test)))]
 mod mac_profile;
 #[cfg(feature = "desktop")]
@@ -28,16 +30,15 @@ mod window_layout;
 #[cfg(feature = "desktop")]
 mod desktop {
     use crate::{charts, legacy_layout};
-    use quota_app::{Dataset, Options, supplier::Suppliers};
+    use quota_app::{Options, supplier::Suppliers};
     use quota_deck_forecast::Mode;
     use quota_deck_rust::{
         credentials,
         extra_service::ExtraService,
         providers::{self, env_glm, read_bounded},
     };
-    use reqwest::Client;
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
     use std::{
         path::Path,
         sync::atomic::{AtomicBool, Ordering},
@@ -47,8 +48,7 @@ mod desktop {
         busy: AtomicBool,
         collector: quota_app::collector::Collector,
         following: AtomicBool,
-        client: Client,
-        pub(crate) snapshot: Mutex<Option<Arc<Dataset>>>,
+        pub(crate) snapshot: crate::weekly_report::ReportSnapshot,
         suppliers: Mutex<Suppliers>,
     }
     pub(crate) fn invalidate_source(app: &tauri::AppHandle, id: &str) {
@@ -159,6 +159,79 @@ mod desktop {
         Ok(sources)
     }
     #[tauri::command]
+    fn codex_network(app: tauri::AppHandle) -> Result<Value, &'static str> {
+        providers::network::settings(&profile_dir(&app)?)
+    }
+    #[tauri::command]
+    fn save_codex_network(app: tauri::AppHandle, config: Value) -> Result<Value, &'static str> {
+        providers::network::save(&profile_dir(&app)?, &config)
+    }
+    #[tauri::command]
+    async fn test_codex_network(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        config: Value,
+    ) -> Result<&'static str, &'static str> {
+        let dir = profile_dir(&app)?;
+        let _lease = match state.collector.active() {
+            Some(active) => active,
+            None => quota_app::collector::Collector::default()
+                .acquire(&dir)?
+                .ok_or("只读跟随中，请在采集端测试连接")?,
+        };
+        providers::network::test(&config).await
+    }
+    #[tauri::command]
+    fn provider_network(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+    ) -> Result<Value, &'static str> {
+        let dir = profile_dir(&app)?;
+        if id == "glm" && revision.is_empty() {
+            return providers::network::glm_settings(&dir);
+        }
+        service.network_settings(&dir, &id, &revision)
+    }
+    #[tauri::command]
+    async fn save_provider_network(
+        app: tauri::AppHandle,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+        config: Value,
+    ) -> Result<Value, &'static str> {
+        let dir = profile_dir(&app)?;
+        if id == "glm" && revision.is_empty() {
+            return providers::network::save_glm(&dir, &config);
+        }
+        service.save_network(&dir, &id, &revision, &config).await
+    }
+    #[tauri::command]
+    async fn test_provider_network(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, AppState>,
+        service: tauri::State<'_, ExtraService>,
+        id: String,
+        revision: String,
+        config: Value,
+    ) -> Result<&'static str, &'static str> {
+        let dir = profile_dir(&app)?;
+        let _lease = match state.collector.active() {
+            Some(active) => active,
+            None => quota_app::collector::Collector::default()
+                .acquire(&dir)?
+                .ok_or("只读跟随中，请在采集端测试连接")?,
+        };
+        if id == "glm" && revision.is_empty() {
+            providers::network::test_glm(&config).await?;
+        } else {
+            service.test_network(&dir, &id, &revision, &config).await?;
+        }
+        Ok("connected")
+    }
+    #[tauri::command]
     async fn test_source(
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
@@ -176,7 +249,8 @@ mod desktop {
                 .ok_or("只读跟随中，请在采集端测试连接")?,
         };
         if id == "glm" {
-            return providers::test_glm(&state.client).await;
+            let client = providers::network::glm_for_refresh(&dir)?;
+            return providers::test_glm(&client).await;
         }
         service.refresh(&dir, &id, &revision).await.map(|_| ())
     }
@@ -217,9 +291,8 @@ mod desktop {
     async fn refresh_extra_source(
         smooth_minutes: u16,
         weighted: quota_deck_forecast::WeightedOptions,
-        show_balance: bool,
-        show_rate: bool,
         interval_minutes: u64,
+        manual: Option<bool>,
         app: tauri::AppHandle,
         service: tauri::State<'_, ExtraService>,
         id: String,
@@ -233,26 +306,30 @@ mod desktop {
             .collector
             .active()
             .ok_or("只读模式，未查询自定义供应商")?;
-        let result =
-            quota_app::refresh::custom(&service, &profile_dir(&app)?, &id, &revision).await;
+        let profile = profile_dir(&app)?;
+        let result = if manual == Some(true) {
+            service.refresh_manual(&profile, &id, &revision).await
+        } else {
+            quota_app::refresh::custom(&service, &profile, &id, &revision).await
+        };
         match &result {
             Ok(row) => lease.publish_extra(&row["source"], &row["provider"]),
             Err(_) => lease.forget(&id),
         }
         let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         let mut result = result.inspect_err(|_| cache.remove(&id))?;
-        if !show_balance && !show_rate {
-            cache.remove(&id);
-            result["charts"] = json!([]);
-            return Ok(result);
-        }
-        let mut source = result["source"].clone();
-        source["display"] = json!({"balance":show_balance, "rate":show_rate});
-        let dataset = cache.record(&source, &result["provider"], interval_minutes);
+        let mut samples = result.as_object_mut().and_then(|r| r.remove("samples"));
+        let dataset = cache.record_with_samples(
+            &result["source"],
+            &result["provider"],
+            interval_minutes,
+            samples.as_mut().and_then(Value::as_array_mut).map(Vec::as_mut_slice),
+        );
         drop(cache);
         result["charts"] = json!(
             dataset
-                .map(|d| charts::series(d.analyze(
+                .map(|d| charts::supplier(
+                    &d,
                     providers::clock(),
                     Options {
                         smooth_minutes,
@@ -260,7 +337,7 @@ mod desktop {
                         interval_minutes,
                         ..Default::default()
                     }
-                )))
+                ))
                 .unwrap_or_default()
         );
         Ok(result)
@@ -311,14 +388,16 @@ mod desktop {
         app: tauri::AppHandle,
         state: tauri::State<'_, AppState>,
         interval_minutes: u64,
-        extra_display: Option<Value>,
         automatic: Option<bool>,
     ) -> Result<Value, &'static str> {
         if state.busy.swap(true, Ordering::AcqRel) {
             return Err("已有额度查询在运行");
         }
         let _guard = Busy(&state.busy);
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+        let changed = state.snapshot.begin_refresh()?;
+        if changed {
+            crate::weekly_report::expire_window(&app);
+        }
         let profile = profile_dir(&app)?;
         use quota_app::collector::Turn;
         let (lease, wait_until) =
@@ -330,28 +409,23 @@ mod desktop {
         if state.following.swap(lease.is_none(), Ordering::AcqRel) != lease.is_none() {
             *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
-        let data = if let Some(lease) = lease {
+        let mut data = if let Some(lease) = lease {
+            let client = providers::network::glm_for_refresh(&profile).ok();
             let data =
-                quota_app::refresh::builtin(&state.client, Ok(&profile), interval_minutes).await;
+                quota_app::refresh::builtin(client.as_ref(), Ok(&profile), interval_minutes).await;
             lease.publish_builtin(&profile, &data.display["providers"], interval_minutes);
             data
         } else {
             let (mut data, rows) =
                 quota_app::refresh::observe(&state.collector, &profile, wait_until).await;
             let minutes = data.display["sampleMinutes"].as_u64().unwrap_or(5);
-            let overrides = extra_display.unwrap_or_default();
             let mut cache = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
             cache.retain(|id| rows.iter().any(|s| s.meta["id"] == id));
             let mut cards = Vec::new();
-            for mut item in rows {
-                let Some(id) = item.meta["id"].as_str().map(str::to_owned) else {
+            for item in rows {
+                let Some(id) = item.meta["id"].as_str() else {
                     continue;
                 };
-                for key in ["balance", "rate", "daily"] {
-                    if let Some(flag) = overrides[&id][key].as_bool() {
-                        item.meta["display"][key] = json!(flag);
-                    }
-                }
                 cache.record(&item.meta, &item.provider, minutes);
                 cards.push(
                     json!({"id":id,"name":item.meta["name"],"display":item.meta["display"],
@@ -362,7 +436,11 @@ mod desktop {
             data.display["followed"] = Value::Array(cards);
             data
         };
-        *state.snapshot.lock().map_err(|_| "图表不可用")? = Some(data.dataset);
+        data.display["weeklyDepth"] = json!(data.dataset.weekly_depth());
+        let changed = state.snapshot.install(data.dataset, data.report_owner)?;
+        if changed {
+            crate::weekly_report::expire_window(&app);
+        }
         Ok(data.display)
     }
 
@@ -388,7 +466,7 @@ mod desktop {
             let at = providers::clock();
             let mut output = json!({});
             for (id, dataset) in sources {
-                output[id] = json!(charts::series(dataset.analyze(at, options)));
+                output[id] = json!(charts::supplier(&dataset, at, options));
             }
             output
         })
@@ -402,26 +480,25 @@ mod desktop {
         mode: Mode,
         weighted: quota_deck_forecast::WeightedOptions,
         smooth_minutes: u16,
-        previous: bool,
+        weekly_offset: u8,
         interval_minutes: u64,
     ) -> Result<Vec<Value>, &'static str> {
-        let snapshot = state.snapshot.lock().map_err(|_| "图表不可用")?.clone();
-        let Some(data) = snapshot else {
+        let charts = &state.snapshot.charts;
+        let request = charts.lock().map_err(|_| "图表不可用")?.request();
+        let Some((data, revision, mut early)) = request else {
             return Ok(vec![]);
         };
-        tauri::async_runtime::spawn_blocking(move || {
-            charts::codex(
-                &data,
-                mode,
-                previous,
-                providers::clock(),
-                interval_minutes.clamp(1, 60),
-                weighted,
-                smooth_minutes,
-            )
+        let (plots, early) = tauri::async_runtime::spawn_blocking(move || {
+            let plots = charts::codex_with_state(
+                &data, mode, weekly_offset, providers::clock(), interval_minutes.clamp(1, 60),
+                weighted, smooth_minutes, &mut early,
+            );
+            (plots, early)
         })
         .await
-        .map_err(|_| "图表计算失败")
+        .map_err(|_| "图表计算失败")?;
+        charts.lock().map_err(|_| "图表不可用")?.finish(revision, early);
+        Ok(plots)
     }
 
     #[tauri::command]
@@ -430,17 +507,18 @@ mod desktop {
         state: tauri::State<'_, AppState>,
         id: Option<String>,
     ) -> Result<(), &'static str> {
-        let mut suppliers = state.suppliers.lock().map_err(|_| "供应商图表不可用")?;
         if let Some(id) = id {
-            suppliers.remove(&id);
+            state.suppliers.lock().map_err(|_| "供应商图表不可用")?.remove(&id);
         } else {
+            // Revoke outstanding export dialogs before window teardown. Never
+            // hold either data mutex across window operations or disconnect.
+            state.snapshot.clear()?;
             if let Some(report) = app.get_webview_window("report") {
                 let _ = report.destroy();
             }
             state.collector.disconnect();
             state.following.store(false, Ordering::Release);
-            *suppliers = Suppliers::default();
-            *state.snapshot.lock().map_err(|_| "图表不可用")? = None;
+            *state.suppliers.lock().map_err(|_| "供应商图表不可用")? = Suppliers::default();
         }
         Ok(())
     }
@@ -480,12 +558,11 @@ mod desktop {
         let instance = if smoke_test() {
             None
         } else {
-            match super::shell::instance().expect("无法初始化窗口唤起事件") {
+            match crate::instance::Instance::start(crate::instance::NAME).expect("无法初始化窗口事件") {
                 Some(event) => Some(event),
                 None => return,
             }
         };
-        let client = providers::client().expect("HTTPS client");
         let builder = tauri::Builder::default()
             .setup(move |app| {
                 #[cfg(target_os = "macos")]
@@ -510,13 +587,18 @@ mod desktop {
                 busy: AtomicBool::new(false),
                 collector: Default::default(),
                 following: AtomicBool::new(false),
-                client,
-                snapshot: Mutex::default(),
+                snapshot: Default::default(),
                 suppliers: Mutex::default(),
             })
             .invoke_handler(tauri::generate_handler![
                 refresh,
                 test_source,
+                codex_network,
+                save_codex_network,
+                test_codex_network,
+                provider_network,
+                save_provider_network,
+                test_provider_network,
                 crate::settings::open_settings,
                 crate::settings::add_source,
                 crate::settings::source_draft,
@@ -529,6 +611,7 @@ mod desktop {
                 crate::weekly_report::open_weekly_report,
                 crate::weekly_report::weekly_report_data,
                 crate::weekly_report::save_weekly_png,
+                crate::weekly_report::save_weekly_csv,
                 crate::settings::widget_action,
                 crate::settings::sync_tray,
                 codex_charts,
@@ -571,5 +654,17 @@ mod desktop {
 
 #[cfg(feature = "desktop")]
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).any(|arg| arg == "--quit") {
+        // Handle this before Tauri, the single-instance show path and any profile access.
+        if std::env::args_os().len() != 2 {
+            std::process::exit(2);
+        }
+        if let Err(err) = instance::request_quit(instance::NAME, std::time::Duration::from_secs(10)) {
+            eprintln!("Quota Deck --quit: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     desktop::run();
 }

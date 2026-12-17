@@ -1,20 +1,56 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const { mapResponse } = require('../src/extra-providers.cjs')
 const { parseGlmPayload } = require('../src/quota.cjs')
-const { glmConfig, glmData, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('../desktop/glm-provider.cjs')
+const { glmConfig, mapProviderResponse, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential } = require('../desktop/glm-provider.cjs')
 
-test('GLM JSON 映射保留旧卡片及缺失字段处理', () => {
+test('内置 GLM 保留旧卡片及缺失字段处理', () => {
   const samples = [
     { success: true, data: { level: 'lite', limits: [{ type: 'TOKENS_LIMIT', percentage: 47, nextResetTime: 1900000000000 }, { type: 'TIME_LIMIT', usage: 100, currentValue: 12, remaining: 88 }] } },
     { success: true, data: { limits: [{ type: 'TOKENS_LIMIT' }] } },
+    { success: true, data: { level: 'lite', limits: [{ type: 'TOKENS_LIMIT', unit: 3, number: 5, usage: 500, currentValue: 15 }] } },
     { success: true, data: { limits: [{ type: 'TOKENS_LIMIT', percentage: '12.5', nextResetTime: '1900000000' }] } },
     { success: true, data: { limits: [{ type: 'TOKENS_LIMIT', percentage: -5, nextResetTime: 'bad' }, { type: 'TOKENS_LIMIT', percentage: 60 }] } },
     { success: true, data: { limits: [] } },
     { success: true, data: {} }
   ]
-  for (const payload of samples) assert.deepEqual(glmData(glmConfig, payload), parseGlmPayload(payload))
-  assert.throws(() => glmData(glmConfig, { success: false }), /查询失败/)
+  for (const payload of samples) {
+    const legacy = mapResponse(glmConfig, payload)
+    const first = legacy.windows[0]
+    assert.deepEqual(mapProviderResponse(glmConfig, payload), {
+      level: legacy.planType || '',
+      tokenWindow: first ? { usedPercent: first.usedPercent, resetAt: first.resetAt, periodMs: first.periodMs } : null,
+      others: legacy.details || []
+    })
+  }
+  assert.throws(() => mapProviderResponse(glmConfig, { success: false }), /查询失败/)
+})
+
+test('内置 GLM 按周期显示积分窗口，独立计算百分比和重置时间', () => {
+  const payload = { success: true, data: { level: 'lite', limits: [
+    { type: 'CREDIT_LIMIT', unit: 6, number: 1, currentValue: 42, usage: 200, nextResetTime: 1900000000 },
+    { type: 'CREDIT_LIMIT', unit: '3', number: '5', percentage: 0 },
+    { type: 'MCP_LIMIT', usage: 80, remaining: 80 }
+  ] } }
+  const data = mapProviderResponse(glmConfig, payload)
+  assert.deepEqual(data.tokenWindow, { usedPercent: 0, periodMs: 18000000, resetAt: null })
+  assert.deepEqual(data.weeklyWindow, { usedPercent: 21, periodMs: 604800000, resetAt: 1900000000000 })
+  assert.deepEqual(data.others.map(item => item.type), ['MCP_LIMIT'])
+  const custom = mapProviderResponse(structuredClone(glmConfig), payload)
+  assert.deepEqual(custom.windows, [])
+  assert.equal(custom.details.length, 3)
+})
+
+test('GLM 周窗口不冒充 5h 窗口，未知周期和无有效用量的积分保留为明细', () => {
+  const data = parseGlmPayload({ success: true, data: { limits: [
+    { type: 'TOKENS_LIMIT', unit: 6, number: 1, percentage: '65' },
+    { type: 'CREDIT_LIMIT', unit: 3, number: 5, usage: 0, currentValue: 2 },
+    { type: 'CREDIT_LIMIT', unit: 3, number: 8, percentage: 90 }
+  ] } })
+  assert.equal(data.tokenWindow, null)
+  assert.equal(data.weeklyWindow.usedPercent, 65)
+  assert.equal(data.others.length, 2)
 })
 
 test('只识别完整匹配的四个原始示例版本', () => {

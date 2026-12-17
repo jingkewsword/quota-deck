@@ -637,6 +637,19 @@ test('inPeriodResets 只保留本周期内未过期的券并按天去重', () =>
   assert.deepEqual(inPeriodResets(undefined, resetAt, 7 * day, now), [])
 })
 
+test('下周菱形按完整七天定位，只展示下周内的到期时刻', () => {
+  const week = 7 * 86400000
+  const start = Date.UTC(2026, 11, 20, 0, 15)
+  const now = start - 2 * 86400000
+  const end = start + week
+  const dates = [end, start - 1, start, start + 3600000, start, start + week / 2, null]
+  const markers = inPeriodResets(dates, end, week, now)
+  assert.deepEqual(markers.map(m => m.at), [start, start + 3600000, start + week / 2])
+  assert.equal(markers[0].percent, 0)
+  assert.equal(markers[2].percent, 50)
+  assert.deepEqual(inPeriodResets([start - 1, end], end, week, now), [])
+})
+
 test('formatRefreshIn 分钟取整', () => {
   assert.equal(formatRefreshIn(300000), '5 分钟后刷新')
   assert.equal(formatRefreshIn(20000), '1 分钟内刷新')

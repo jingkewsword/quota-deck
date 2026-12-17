@@ -3,6 +3,7 @@ pub mod observation;
 pub mod calendar;
 pub mod history;
 pub mod rate;
+pub mod report;
 pub mod supplier;
 
 #[derive(Clone, Debug, PartialEq)]

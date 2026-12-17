@@ -30,7 +30,7 @@ function harness() {
     networkGuard: { check: async () => true }, approvalStore: { read: async () => null },
     approvalIdentity: (_config, value) => ({ credential: value }),
     requestIdentity: value => JSON.stringify(value),
-    requestJson: async () => ({ used: 10 }), mapResponse: (_config, payload) => ({ windows: [{ usedPercent: payload.used }] }),
+    requestJson: async () => ({ used: 10 }), mapProviderResponse: (_config, payload) => ({ windows: [{ usedPercent: payload.used }] }),
     effectiveDisplay: () => ({ balance: false, rate: false }), extraHistory: { clear() {}, add() {} },
     publish() {}, appendHistory: async () => {}, extraReloadTail: Promise.resolve()
   }
@@ -87,7 +87,6 @@ test('Linux 内置 GLM 可以通过测试连接重建绑定并恢复自动刷新
   h.config.auth = { env: 'GLM_API_KEY', header: 'Authorization' }
   h.providerId = value => value.id
   h.glmConfig = h.config
-  h.adaptGlm = value => value
   h.revokeExtra = id => {
     h.automaticExtraRefreshes.get(id)?.controller.abort()
     h.automaticExtraRefreshes.delete(id)
@@ -139,7 +138,6 @@ for (const dnsFails of [false, true]) {
     const h = harness()
     h.config.id = 'glm'
     h.glmConfig = h.config
-    h.adaptGlm = value => value
     h.revokeExtra = id => {
       h.automaticExtraRefreshes.get(id)?.controller.abort()
       h.automaticExtraRefreshes.delete(id)
@@ -181,7 +179,6 @@ test('较早测试结束不会解除后一次测试的并发保护', async () =>
   const h = harness()
   h.config.id = 'glm'
   h.glmConfig = h.config
-  h.adaptGlm = value => value
   h.revokeExtra = id => {
     h.automaticExtraRefreshes.get(id)?.controller.abort()
     h.automaticExtraRefreshes.delete(id)

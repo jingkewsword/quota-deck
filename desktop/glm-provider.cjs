@@ -1,6 +1,7 @@
 'use strict'
 
 const path = require('node:path')
+const { parseGlmPayload } = require('../src/quota.cjs')
 const { mapResponse } = require('../src/extra-providers.cjs')
 const example = require('./extra-example.cjs')
 const { knownExamples } = require('./glm-example-versions.cjs')
@@ -25,15 +26,11 @@ function migrateGlmExamplePreferences(value) {
   if (next.collapsed) delete next.collapsed['glm-json']
   return next
 }
-function adaptGlm(mapped) {
-  const first = mapped.windows[0]
-  return {
-    level: mapped.planType || '',
-    tokenWindow: first ? { usedPercent: first.usedPercent, resetAt: first.resetAt, periodMs: first.periodMs } : null,
-    others: mapped.details || []
-  }
+function mapProviderResponse(config, payload) {
+  if (config !== glmConfig) return mapResponse(config, payload)
+  if (!payload?.success) throw new Error('接口报告查询失败')
+  return parseGlmPayload(payload)
 }
-function glmData(config, payload) { return adaptGlm(mapResponse(config, payload)) }
 async function loadGlmCredential({ env, readStored, readFile, projectDir }) {
   const fromEnv = typeof env?.GLM_API_KEY === 'string' ? env.GLM_API_KEY.trim() : ''
   if (fromEnv) return { key: fromEnv, source: '环境变量 GLM_API_KEY' }
@@ -54,4 +51,4 @@ async function loadGlmCredential({ env, readStored, readFile, projectDir }) {
   } catch { /* Missing project environment file is normal. */ }
   return { key: '', source: '' }
 }
-module.exports = { glmConfig, glmData, adaptGlm, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential }
+module.exports = { glmConfig, mapProviderResponse, isUnmodifiedGlmExample, migrateGlmExamplePreferences, loadGlmCredential }

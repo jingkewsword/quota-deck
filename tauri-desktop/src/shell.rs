@@ -119,52 +119,26 @@ pub(crate) fn restore(window: &WebviewWindow) {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn instance() -> io::Result<Option<std::os::windows::io::OwnedHandle>> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::{
-        Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
-        System::Threading::{CreateEventW, SetEvent},
-    };
-    // An auto-reset event doubles as the per-session instance guard. A launch
-    // during setup stays signalled until the first window is ready.
-    let name: Vec<_> = r"Local\io.github.moyf.quota-deck-tauri.show"
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // SAFETY: the name is NUL terminated and CreateEventW returns an owned handle.
-    let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
-    if raw.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
-    if existing {
-        if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
-            return Err(io::Error::last_os_error());
+pub(crate) fn quit(app: &AppHandle) {
+    for label in ["main", "settings"] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = save(&window);
         }
-        return Ok(None);
     }
-    Ok(Some(event))
+    app.exit(0);
 }
 
 #[cfg(windows)]
-pub(crate) fn watch(app: AppHandle, event: std::os::windows::io::OwnedHandle) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::{
-        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::WaitForSingleObject,
-    };
-    // tray-icon handles TaskbarCreated. Reapply the window flags separately,
-    // including when the WebView's timers have been suspended.
-    std::thread::spawn(move || loop {
-        // SAFETY: this thread owns the event for the entire wait.
-        let result = unsafe { WaitForSingleObject(event.as_raw_handle(), 2000) };
-        let handle = app.clone();
-        if app
-            .run_on_main_thread(move || match result {
-                WAIT_OBJECT_0 => show(&handle),
-                WAIT_TIMEOUT => {
+pub(crate) fn watch(app: AppHandle, instance: crate::instance::Instance) {
+    use crate::instance::Command;
+    // Keep the events alive until shutdown and maintain flags even if WebView timers pause.
+    std::thread::spawn(move || {
+        while let Ok(command) = instance.wait(2000) {
+            let handle = app.clone();
+            let dispatch = app.run_on_main_thread(move || match command {
+                Command::Quit => quit(&handle),
+                Command::Show => show(&handle),
+                Command::Maintain => {
                     if let Some(main) = handle.get_webview_window("main") {
                         maintain(&main);
                     }
@@ -172,12 +146,10 @@ pub(crate) fn watch(app: AppHandle, event: std::os::windows::io::OwnedHandle) {
                         let _ = settings.set_skip_taskbar(true);
                     }
                 }
-                _ => {}
-            })
-            .is_err()
-            || !matches!(result, WAIT_OBJECT_0 | WAIT_TIMEOUT)
-        {
-            break;
+            });
+            if dispatch.is_err() {
+                break;
+            }
         }
     });
 }
@@ -249,12 +221,7 @@ fn tray(app: &App) -> tauri::Result<()> {
                     let _ = w.emit("quota-tray-refresh", ());
                 }
             }
-            "quit" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = save(&w);
-                }
-                app.exit(0);
-            }
+            "quit" => quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

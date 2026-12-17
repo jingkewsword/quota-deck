@@ -101,7 +101,7 @@ function providerSummary(provider) {
   if (!provider) return { text: '…', level: null }
   if (provider.error && !provider.data) return { text: '离线', level: null }
   const data = provider.data
-  const window = data?.tokenWindow || data?.windows?.[0]
+  const window = data?.tokenWindow || data?.weeklyWindow || data?.windows?.[0]
   if (!window) return { text: '—', level: null }
   return {
     text: `${Math.round(displayPercent(window.usedPercent))}%`,
@@ -572,6 +572,21 @@ function updateCardBody(card, provider, now) {
   if (note) {
     const noteNode = el('div', 'note', note.text)
     noteNode.dataset.kind = note.kind
+    const id = card.dataset.provider
+    const missingKey = id === 'glm'
+      ? /请在设置中配置 GLM API Key|请在右键菜单配置 API Key/.test(provider?.error || '')
+      : id !== 'codex' && (provider?.needsAuthorization || ['未授权此供应商', '供应商凭据不可用，请重新授权'].includes(provider?.error))
+    if (missingKey && window.quotaDeck.configureProvider && !state.observer) {
+      if (note.kind === 'error') noteNode.textContent = id === 'glm' ? '未配置 API Key' : '供应商未授权'
+      const configure = el('button', 'configure-key', '配置 API Key')
+      configure.type = 'button'
+      configure.addEventListener('pointerdown', event => event.stopPropagation())
+      configure.addEventListener('click', event => {
+        event.stopPropagation()
+        window.quotaDeck.configureProvider(id)
+      })
+      noteNode.append(configure)
+    }
     body.append(noteNode)
     if (note.kind !== 'stale') {
       if (card.dataset.provider === 'codex') {
@@ -598,6 +613,8 @@ function updateCardBody(card, provider, now) {
   if (id === 'glm') {
     if (data.tokenWindow)
       body.append(windowBlock({ label: '5h 窗口', ...data.tokenWindow }, now))
+    if (data.weeklyWindow)
+      body.append(windowBlock({ label: '每周', ...data.weeklyWindow }, now))
     if (prefs().showMcp) {
       for (const other of data.others || []) {
         const line = el('div', 'quota-line')
@@ -615,19 +632,20 @@ function updateCardBody(card, provider, now) {
         series: state.charts?.find(series => series.id === win.id)
       }))
     if (Number.isFinite(data.credits)) {
-      // 左侧是最近一张可用券的到期提示，右侧是总数；悬浮查看各券到期日。
+      // 左侧是最近一张可用券的到期提示，右侧是总数；只有总数可悬浮或聚焦查看各券到期日。
       const line = el('div', 'quota-line credit-line')
+      const count = el('span', 'value', `余 ${data.credits} 张可用`)
       line.append(
         el(
           'span',
           'name',
           data.credits > 0 ? format.creditExpiryLabel(expiries) : '重置券'
         ),
-        el('span', 'value', `余 ${data.credits} 张可用`)
+        count
       )
       if (data.credits > 0) {
-        line.tabIndex = 0
-        line.dataset.tooltip = format.creditExpiryTooltip(data.credits, expiries)
+        count.tabIndex = 0
+        count.dataset.tooltip = format.creditExpiryTooltip(data.credits, expiries)
       }
       body.append(line)
     }
@@ -775,7 +793,7 @@ function updateEdgeTab(now = Date.now()) {
   for (const id of ids) {
     const provider = state.providers?.[id]
     const data = provider?.data
-    const weekly = data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
+    const weekly = data?.weeklyWindow ?? data?.windows?.find(win => win.periodMs === 7 * format.DAY_MS)
     const quota = weekly ?? data?.tokenWindow ?? data?.windows?.[0]
     if (!Number.isFinite(quota?.usedPercent)) continue
     percent = displayPercent(quota.usedPercent)

@@ -61,7 +61,16 @@ fn display(p: &Value, glm: bool, now: u64) -> Option<Value> {
                 "total":number(&row["total"]),"remaining":number(&row["remaining"])})
             })
             .collect();
-        json!({"level":level,"tokenWindow":window(&data["tokenWindow"])?,"others":others})
+        let token = window(&data["tokenWindow"]);
+        let weekly = window(&data["weeklyWindow"]);
+        if token.is_none() && weekly.is_none() {
+            return None;
+        }
+        let mut result = json!({"level":level,"tokenWindow":token,"others":others});
+        if let Some(weekly) = weekly {
+            result["weeklyWindow"] = weekly;
+        }
+        result
     } else {
         let windows: Vec<_> = data["windows"]
             .as_array()?
@@ -362,6 +371,17 @@ mod tests {
         fs::remove_file(root.join("quota-follow-v1")).unwrap();
         fs::remove_file(root.join("quota-last-poll-v1")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn glm_relay_keeps_only_display_fields_even_without_a_session() {
+        let provider = json!({"dataAt":100,"data":{"weeklyWindow":{
+            "usedPercent":32,"periodMs":604800000,"resetAt":200,"key":"private"
+        }}});
+        let sample = display(&provider, true, 110).unwrap();
+        assert!(sample["data"]["tokenWindow"].is_null());
+        assert_eq!(sample["data"]["weeklyWindow"],
+            json!({"usedPercent":32.0,"periodMs":604800000,"resetAt":200}));
     }
 
     #[test]

@@ -260,7 +260,7 @@ async function requestJson(config, credential, options = {}) {
   })
 }
 
-async function connectExtra(config, credential, confirm, transport = requestJson, options = {}) {
+async function connectExtra(config, credential, confirm, transport = requestJson, options = {}, map = mapResponse) {
   validateConfig(config)
   if (typeof credential !== 'string' || !/^[\x21-\x7e]{1,4096}$/.test(credential)) throw new Error('API Key 缺失或含有非法字符')
   if (options.signal?.aborted) throw new Error('授权已撤销')
@@ -269,7 +269,7 @@ async function connectExtra(config, credential, confirm, transport = requestJson
   if (options.signal?.aborted) throw new Error('授权已撤销')
   const payload = await transport(config, credential, { ...options, approvedAddresses: addresses, allowPreviouslyApprovedPrivate: true })
   if (options.signal?.aborted) throw new Error('授权已撤销')
-  return mapResponse(config, payload)
+  return map(config, payload)
 }
 
 module.exports = { MAX_CONFIG, MAX_RESPONSE, validateConfig, mapResponse, requestJson, connectExtra, publicV4, privateV4, resolveAddresses }

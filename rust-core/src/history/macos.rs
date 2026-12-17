@@ -200,6 +200,8 @@ mod tests {
 
     #[test]
     fn reopen_isolated_history_and_never_rekey_or_overwrite() {
+        #[cfg(feature = "providers")]
+        let _isolation = crate::isolate_test_file_locks();
         let mut unique = [0u8; 16];
         SystemRandom::new().fill(&mut unique).unwrap();
         let dir = std::env::temp_dir().join(format!("qd-mac-{}", format::hex(&unique)));

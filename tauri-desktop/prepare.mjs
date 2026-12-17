@@ -10,7 +10,7 @@ const put = (name,body) => writeFile(new URL(name,dist),body)
 await mkdir(dist,{recursive:true})
 for (const name of ['quota.css','settings.css','quota-format.js'])
   await copyFile(new URL(name,base),new URL(name,dist))
-for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
+for (const name of ['bridge.js','controls.js','settings-bridge.js','rust.css','chart-view.js','dock-reveal.js','edge-power.js','edge-power.css','widget-layout.js','widget-layout.css','report.html','report.css','report.js'])
   await copyFile(new URL('web/'+name,import.meta.url),new URL(name,dist))
 if (legacyWidget) await put('rust.css',await local('rust.css')+'\n'+await local('edge-tab.css'))
 await copyFile(new URL('../assets/icon.png',import.meta.url),new URL('icon.png',dist))
@@ -23,6 +23,10 @@ if (legacyWidget) {
   preferences=replace(preferences,'codexDaily: true,','codexDaily: true, showRemaining: false,')
   preferences=replace(preferences,"'predictRate', 'showLastWeek']","'predictRate', 'showLastWeek', 'showRemaining']")
 }
+// Only Electron still uses a persistent last-week toggle. The Tauri widget
+// navigates with arrows and starts on the current week, including on upgrade.
+preferences=replace(preferences,'    showLastWeek: false,\n','')
+preferences=replace(preferences,", 'showLastWeek'",'')
 await put('upstream.js',exportModule('QdPrefs',preferences)+exportModule('QdDemo',await read('demo.cjs')))
 function replace(text,from,to) {
   if (!text.includes(from)) throw Error('Upstream integration point changed: '+from)
@@ -40,9 +44,9 @@ for (const page of ['index','settings']) {
   let html=(await read(page+'.html')).replace(/\s*<meta http-equiv="Content-Security-Policy"[^>]*>/,'')
     .replace('../assets/icon.png','icon.png')
   html=replace(html,'</head>','  <link rel="stylesheet" href="rust.css">\n</head>')
-  if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n</head>')
+  if(widget)html=replace(html,'</head>','  <link rel="stylesheet" href="widget-layout.css">\n  <link rel="stylesheet" href="edge-power.css">\n</head>')
   if(widget && legacyWidget) html=replace(html,'  <div id="tooltip"',await local('edge-tab.html')+'  <div id="tooltip"')
-  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','widget-layout.js',entry]:['settings-bridge.js',entry]
+  const scripts=widget?['upstream.js','controls.js','bridge.js','chart-view.js','dock-reveal.js','edge-power.js','widget-layout.js',entry]:['settings-bridge.js',entry]
   await put(page+'.html',replace(html,'<script src="'+entry+'"></script>',scripts.map(s=>'<script src="'+s+'"></script>').join('\n')))
 }
 let renderer=await read('renderer.js')
@@ -63,22 +67,44 @@ if (legacyWidget) {
 adapt('window.quotaDeck.onDock(({ edge, folded, length }) => {',
       'window.quotaDeck.onDock(({ edge, folded, length, collapse }) => {')
 adapt('  edgeTab.hidden = !folded', '  window.quotaDockTab(edge, folded, collapse)')
+adapt("  const meter = edgeTab.querySelector('.edge-meter')", `  let edgeUsed = null
+  const meter = edgeTab.querySelector('.edge-meter')`)
+adapt('    percent = displayPercent(quota.usedPercent)', `    edgeUsed = Math.min(100, Math.max(0, quota.usedPercent))
+    percent = displayPercent(quota.usedPercent)`)
+adapt('  edgeTab.dataset.level = level', `  edgeTab.dataset.level = level
+  edgeTab.dataset.reverse = String(state.edgeReverse === true)
+  edgeTab.dataset.power = String(state.edgePower === true)
+  if (state.edgePower) window.quotaPowerMeter(meter, edgeUsed)`)
+adapt("  edgeTab.setAttribute('aria-label', label + ' ' + value + '，展开 Quota Deck')",
+  `  const caption = label + ' ' + value + '，展开 Quota Deck'
+  const credits = state.edgePower && visible.includes('codex') ? state.providers?.codex?.data : null
+  window.quotaCreditTimer(edgeTab, credits, now, caption)`)
 // Native moves can consume pointerup. Clear a stale gesture before the
 // next press reaches a grip or the surface, even without an intervening move.
 if (renderer.includes("['pointerup', 'pointercancel', 'lostpointercapture']"))
   adapt("['pointerup', 'pointercancel', 'lostpointercapture']", "['pointerup', 'pointercancel']")
+// WebView2 may already have lost the active pointer. Window listeners
+// still own movement and cleanup; capture is only an optimization.
+adapt('  target.setPointerCapture(event.pointerId)\n  windowGesture = {', `  try { target.setPointerCapture(event.pointerId) } catch (error) {
+    if (error?.name !== 'NotFoundError' && error?.name !== 'InvalidStateError') throw error
+  }
+  windowGesture = {
+    pointerType: event.pointerType,`)
 adapt("surface.addEventListener('pointerdown', (event) => {", `window.addEventListener('pointerdown', (event) => {
-  if (event.isPrimary && event.button === 0 && windowGesture?.pointerId === event.pointerId)
+  const newMousePress = event.pointerType === 'mouse' && windowGesture?.pointerType === 'mouse'
+  if (event.isPrimary && event.button === 0 && (newMousePress || windowGesture?.pointerId === event.pointerId))
     endWindowGesture()
 }, true)
 surface.addEventListener('pointerdown', (event) => {`)
 // Daily overlays and the legacy history fallback both consume the same measured data.
 renderer=replace(renderer,'format.dailyUsage(series.balance, series.start, series.end)','series.daily')
+renderer=section(renderer,'    for (const reset of series.resets)', '  if (section.updateRecommendation || section.updateForecast)',
+  '    window.quotaCharts.balanceEvents(plot, series, px, py, el)\n  }\n')
 renderer=section(renderer,'  const showRecommendation =','  const dailyMode =',`  const showRecommendation = !series.lastWeek && !balance &&
     (codex ? series.guide.length > 1 : prefs().showRecommended && Boolean(series.recommended))
   const predict = showRecommendation && codex
   const guidePoints = now => {
-    if (!showRecommendation || now < series.start || now >= (series.creditTarget ?? series.end)) return []
+    if (!showRecommendation || now < series.start || now >= (series.budget?.depletionAt ?? series.creditTarget ?? series.end)) return []
     if (codex) return series.guide
     return [[now,series.recommended[0]],[series.end,series.recommended[0]]]
   }
@@ -90,15 +116,16 @@ renderer=section(renderer,'      const index = (t - first)','      return format
       const rate = b > a ? x+(y-x)*(t-a)/(b-a) : y
 `)
 adapt("(series.rateProfile ? '' : '（均摊）')","(series.creditTarget ? '（券到期前）' : series.guide.length === 2 ? '（均摊）' : '')")
-adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
+adapt("series.rateProfile ? '预测速率线 · 按历史同时段用量分配剩余额度'","series.budget?.depletionAt ? '预计耗尽 · ' + format.formatDateTime(series.budget.depletionAt) : series.creditTarget ? '消耗目标 · 重置券到期前' : series.guide.length > 2 ? '消耗目标 · 重置前'")
 adapt("    svg.append(guide)\n    let displayedPoints", `    const band = series.budget && predict ? svgEl('path', '', {
       fill: '#dfad4d', 'fill-opacity': 0.08 + 0.16 * series.budget.pressure,
       'pointer-events': 'none', 'aria-hidden': 'true'
     }) : null
     if (band) {
       svg.append(band)
-      const target = series.creditTarget ? '券到期前' : '重置前'
-      caption.firstElementChild.textContent += ' · ' + target + '用 ' + format.formatNumber(series.budget.remaining) + '%'
+      caption.firstElementChild.textContent += ' · ' + (series.budget.depletionAt
+        ? '预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽'
+        : (series.creditTarget ? '券到期前' : '重置前') + '用 ' + format.formatNumber(series.budget.remaining) + '%')
     }
     svg.append(guide)
     let displayedPoints`)
@@ -109,8 +136,9 @@ adapt("      guideHit.setAttribute('d', guide.getAttribute('d'))", `      if (ba
           + ' H' + px(points[0][0]) + ' Z')
       }
       guideHit.setAttribute('d', guide.getAttribute('d'))`)
-adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + ' · 建议 ' + format.formatNumber(rate)
+adapt("      return format.formatDateTime(t) + ' · 预测速率 '", `      if (series.budget) return format.formatDateTime(t) + (series.budget.depletionAt ? ' · 预测 ' : ' · 建议 ') + format.formatNumber(rate)
         + '%/h · 均速 ' + format.formatNumber(series.budget.meanPerHour) + '%/h'
+        + (series.budget.depletionAt ? '\\n预计 ' + format.formatDateTime(series.budget.depletionAt) + ' 耗尽' : '')
       return format.formatDateTime(t) + ' · 预测速率 '`)
 adapt('series.forecastDurationMs','series.lookbackMs')
 adapt('Number.isFinite(series.forecastRate)','series.projection != null')
@@ -124,9 +152,17 @@ adapt("forecast.setAttribute('d', 'M' + px(now)", "forecast.setAttribute('d', 'M
 adapt('  updateCardBody(card, provider, now)', '  window.quotaLayout.summary(card, provider, now)\n  updateCardBody(card, provider, now)')
 adapt('function renderFooter(now) {', 'function renderFooter(now) {\n  window.quotaLayout.render(state, now)')
 adapt("  hideTooltip()\n  window.quotaDeck.openSettings()", "  hideTooltip()\n  window.quotaDeck.contextMenu()")
+adapt("  const label = balance ? '余额' : '消耗'", "  const label = (balance ? '余额' : '消耗') + (series.calendar ? ' · 自然日' : '')")
 adapt('  const dailyMode = balance || !codex', '  const dailyMode = series.coupon || balance || !codex')
 adapt('  const max = balance ? 100 : runs.reduce', '  const peak = balance ? 100 : runs.reduce')
 adapt('  const scale = ', '  const max = balance ? 100 : window.quotaCharts.axis(series,peak)\n  const scale = ')
+// Keep the upstream measured paths. Draw gap boundaries separately so an
+// isolated point between two gaps doesn't get two strokes down to zero.
+renderer=section(renderer,'  if (!balance && runs.length > 1) {','  const path = []',`  if (!balance && runs.length > 1) {
+    const d = window.quotaCharts.rateGapEdges(runs, px, py)
+    if (d) svg.append(svgEl('path', 'chart-gap-edge', { d, 'vector-effect': 'non-scaling-stroke' }))
+  }
+`)
 adapt("    svg.append(guide)\n    let displayedPoints", `    if (series.coupon && series.budget && initialGuide.length) {
       const mean = py(series.budget.meanPerHour)
       svg.append(svgEl('path','chart-credit-mean',{
@@ -146,13 +182,42 @@ adapt("  section.append(caption, plot)", `  if (balance && series.coupon && sect
     prefs().tuning.gapFactor*state.intervalMinutes*60000)
   section.append(caption, plot)`)
 adapt("    const [t, v] = runs[0][0]", `    const [t, v] = runs[0][0]
-    if (state.balanceBackfill && series.backfill && !series.lastWeek) {
+    const boundary = series.resets.some(event => event.t === t)
+    if (!boundary && state.balanceBackfill && series.backfill && !series.lastWeek) {
       window.quotaCharts.origin(series, svg, svgEl, px, py, [t,v])
-    } else`)
+    } else if (!boundary)`)
 adapt("      forecast.dataset.tooltip = reachesZero", "      forecast.dataset.tooltip = (series.preliminary ? '初估 · ' : '') + (reachesZero")
 adapt("        : '预计重置时剩余 ' + format.formatNumber(endBalance) + '%' + basis",
       "        : (series.coupon ? '预计券到期时剩余 ' : '预计重置时剩余 ') + format.formatNumber(endBalance) + '%' + basis)")
 adapt("    plot.append(el('span', 'chart-empty', empty))", "    if (!initialGuide.length) plot.append(el('span', 'chart-empty', empty))")
+// With a scoped offline snapshot there is no live window block. Keep the
+// local history entry point even if both optional plots are disabled.
+adapt('        for (const series of state.charts || []) {', `        if (state.weeklyDepth > 0 && !state.charts?.some(series => series.lastWeek)) {
+          body.append(window.quotaCharts.weekNav({}, {historyOnly:true}, state.weeklyDepth))
+        }
+        for (const series of state.charts || []) {`)
+adapt('function windowBlock(win, now, options = {}) {', `function windowBlock(win, now, options = {}) {
+  const weekNav = window.quotaCharts.weekNav(win, options, state.weeklyDepth, state.previewNextWeek)
+  if (state.previewNextWeek && weekNav && options.codex) {
+    const node = el('div', 'window window-next-week window-daily')
+    node.dataset.resetAt = String(win.resetAt + win.periodMs)
+    node.dataset.periodMs = String(win.periodMs)
+    node.dataset.creditExpiries = JSON.stringify(options.credits > 0 ? options.creditExpiries : [])
+    const head = el('div', 'window-head')
+    head.append(weekNav, el('span', 'week-expiry-summary'))
+    const row = el('div', 'bar-row')
+    const bar = el('div', 'bar')
+    bar.append(el('div', 'bar-seps'))
+    row.append(bar, el('div', 'bar-resets'))
+    node.append(head, row, el('div', 'bar-days'), el('div', 'window-meta'))
+    updateWindowMeta(node, now)
+    return node
+  }`)
+adapt("    el('span', 'window-label', win.label),", "    weekNav ?? el('span', 'window-label', win.label),")
+adapt("node.append(el('div', 'window-label', win.label + ' · 上周'))",
+      "node.append(weekNav ?? el('div', 'window-label', win.label + ' · 上周'))")
+adapt('上周暂无记录', '该周暂无记录')
+adapt('上周暂无连续有效采样', '该周暂无连续有效采样')
 adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   const expiry = window.quotaCharts.credit(win, options, now)
   const deadline = expiry && state.weeklyView === 'untilExpiry' ? expiry : null
@@ -163,8 +228,10 @@ adapt("  const node = el('div', 'window')", `  const node = el('div', 'window')
   }
   const hourly = options.codex && win.periodMs === 5 * 3600000
   if (hourly) node.dataset.hourly = '1'`)
+adapt("daily: display.daily, chartKinds: display,",
+      "daily: state.extraProviders?.find(item => item.id === id)?.dailyWindowIds?.includes(win.id), chartKinds: display,")
 adapt("  const daily = options.daily === true && win.periodMs === 7 * format.DAY_MS",
-      "  const daily = hourly || Boolean(deadline) || (options.daily === true && win.periodMs === 7 * format.DAY_MS)")
+      "  const daily = hourly || Boolean(deadline) || (options.daily === true && !options.series?.calendar && Boolean(win.resetAt) && win.periodMs === 7 * format.DAY_MS)")
 adapt("  node.append(head)\n  addHistoryCharts", "  if (expiry) head.insertBefore(window.quotaCharts.switcher(state.weeklyView), head.lastChild)\n  node.append(head)\n  addHistoryCharts")
 adapt("codex: true, daily: prefs().codexDaily, creditExpiries: expiries,",
       "codex: true, credits:data.credits, daily: prefs().codexDaily, creditExpiries: expiries,")
@@ -175,11 +242,24 @@ adapt("  const periodMs = Number(node.dataset.periodMs)\n  updateTimeProgress(no
   const deadline = Number(node.dataset.creditEnd)
   const end = deadline || resetAt
   const periodMs = end - start
-  updateTimeProgress(node, now)
+  const preview = node.classList.contains('window-next-week')
+  if (!preview) updateTimeProgress(node, now)
   const segments = window.quotaCharts.ticks(end, periodMs, Boolean(deadline || node.dataset.hourly))`)
 adapt("...format.inPeriodResets(expiries, resetAt, periodMs, now).map",
       "...(deadline ? [{percent:100, at:deadline}] : format.inPeriodResets(expiries, resetAt, periodMs, now)).map")
 adapt("format.formatMonthDay(at)} 到期", "format.formatDateTime(at)} 到期")
+adapt('marker.dataset.tooltip = `本周期内有重置券可用：',
+      "marker.dataset.tooltip = preview ? '重置券 ' + format.formatDateTime(at) + ' 到期' : `本周期内有重置券可用：")
+adapt("  // 倒计时居左、重置时间居右", `  if (preview) {
+    node.querySelector('.week-expiry-summary').textContent = resets.childElementCount
+      ? '重置券到期' : '暂无已知到期券'
+    meta.replaceChildren(
+      el('span', 'meta-countdown', format.formatDateTime(start) + ' 开始'),
+      el('span', 'meta-reset-at', format.formatDateTime(end) + ' 结束')
+    )
+    return
+  }
+  // 倒计时居左、重置时间居右`)
 adapt("    el('span', 'meta-reset-at', format.formatDateTime(resetAt))", "    el('span', 'meta-reset-at', deadline ? '券到期 '+format.formatDateTime(deadline) : format.formatDateTime(resetAt))")
 adapt("  for (const node of cards.querySelectorAll('.window')) updateWindowMeta(node, now)", `  if ([...cards.querySelectorAll('[data-next-credit]')].some(n => now >= Number(n.dataset.nextCredit))) {
     render(state)
@@ -198,7 +278,8 @@ adapt("    cards.insertBefore(card, direction < 0 ? neighbor : neighbor.nextElem
     window.quotaCharts.settle(neighbor, rect.top)
     card.style.transform = 'translateY('+(event.clientY-reorder.startY+reorder.startTop-card.offsetTop)+'px)'`)
 adapt("      card: section,\n      pointerId:", "      card: section, startY:event.clientY, startTop:section.offsetTop,\n      pointerId:")
-adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric","label = provider.error ? '旧数据' : weekly ? '周' : metric")
+adapt("label = provider.error ? '旧数据' : weekly ? '周' + metric : metric",
+      "label = provider.error ? '旧数据' : weekly ? (state.edgePower && prefs().showRemaining ? '周余' : '周') : metric")
 adapt("  node.dataset.level = format.levelForUsed(win.usedPercent)", `  node.dataset.level = format.levelForUsed(win.usedPercent)
   node.dataset.used = Number.isFinite(win.usedPercent) ? String(win.usedPercent) : ''`)
 adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (percent === null) return
@@ -215,6 +296,9 @@ adapt("  if (percent === null) return\n  const width = percent + '%'", `  if (pe
     }
   }
   const width = percent + '%'`)
+// Keep the painted bars behind the curves, but give each day one uninterrupted
+// pointer target above them. Moves still bubble to the plot's time readout.
+adapt("  if (dailyMode !== 'off') {", "  const dailyHits = []\n  if (dailyMode !== 'off') {")
 adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.setAttribute('aria-hidden','true')
       svg.append(bar)
       const hit = svgEl('rect','chart-daily-hit',{
@@ -222,7 +306,8 @@ adapt("      bar.dataset.tooltip = label\n      svg.append(bar)", `      bar.set
         role:'img','aria-label':label
       })
       hit.dataset.tooltip = label
-      svg.append(hit)`)
+      dailyHits.push(hit)`)
+adapt('svg.append(guideHit)', 'svg.append(guideHit)\n  svg.append(...dailyHits)')
 adapt('let tooltipTarget = null', 'let tooltipTarget = null\nlet tooltipPoint = null')
 adapt("  tooltipTarget = null\n  tooltip.hidden = true", "  tooltipTarget = null\n  tooltipPoint = null\n  tooltip.hidden = true")
 adapt('function showTooltip(target) {','function showTooltip(target, point = null) {')
@@ -242,6 +327,7 @@ adapt("for (const type of ['pointerout', 'focusout']) {",
   "})\nfor (const type of ['pointerout', 'focusout']) {")
 await put('renderer.js',renderer)
 let settings=await read('settings.js')
+settings=replace(settings,"item.id === 'configure' || item.id === 'test'", "['configure','network','test'].includes(item.id)")
 if(legacyWidget) settings=section(settings,'function rangeControl','function controls(',await local('settings-range.js')+'\n')
 settings=replace(settings,'input.step = step','input.step = input === slider ? (spec.sliderStep ?? step) : step')
 settings=replace(settings,'refreshButton.disabled = model.refreshing','refreshButton.disabled = !items.refresh.enabled')
@@ -251,8 +337,12 @@ settings=replace(settings,"parameters('消耗预测线', ['historyDays', 'sigmaM
     const fields = selected === 'daily' ? ['historyDays'] : ['historyDays','sigmaMinutes','halfLifeDays']
     if (selected === 'adaptive') fields.push('deadlineMinutes')
     parameters('消耗预测线',fields)`)
-settings=replace(settings,'  const extras = items.extra',`  const add = group('自定义供应商')
-  add.append(action(items.addSource))
-  const extras = items.extra`)
+settings=replace(settings,'  if (config) heading.append(action(config))',`  const toolbar = element('div', 'provider-toolbar')
+  const buttons = element('div', 'actions')
+  if (config) buttons.append(action(config))
+  buttons.append(action(items.addSource, '＋ 新增供应商'))
+  toolbar.append(element('h2', '', '自定义供应商'), buttons)
+  content.append(toolbar)`)
+settings=replace(settings,"refresh.querySelector('.row').append(refreshButton)", "refresh.previousElementSibling.append(refreshButton)")
 settings=replace(settings,"  actions.append(action(items.hide)", "  actions.append(action(items.inherit), action(items.hide)")
 await put('settings.js',settings)

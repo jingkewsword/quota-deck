@@ -15,6 +15,7 @@ pub struct Source<'a> {
     pub prefix: &'a str,
     pub revision: String,
     pub allow_private: bool,
+    pub loopback: bool,
     config: &'a Value,
 }
 
@@ -102,6 +103,24 @@ fn period(v: &Value) -> Option<f64> {
     let p = amount(&v["value"])? * m;
     (0. < p && p <= 366. * 86400e3 && object(v, &["unit", "value"])).then_some(p)
 }
+// Check the literal authority before URL normalization. No DNS, shorthand IP,
+// userinfo, arbitrary hosts or implicit port in local mode.
+pub(crate) fn checked_local(v: &Value) -> Option<&str> {
+    let url = string(v, 2048)?;
+    if url.contains(['?', '#', '\\']) || url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let authority = url.strip_prefix("http://")?.split('/').next()?;
+    let (host, port) = authority.split_once(':')?;
+    if !matches!(host, "127.0.0.1" | "localhost")
+        || port.starts_with('0')
+        || !port.bytes().all(|b| b.is_ascii_digit())
+        || port.parse::<u16>().ok()? == 0
+    {
+        return None;
+    }
+    Some(url)
+}
 pub(crate) fn checked_https(v: &Value) -> Option<&str> {
     let url = string(v, 2048)?;
     let authority = url.strip_prefix("https://")?.split('/').next()?;
@@ -166,8 +185,15 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         }
     }
     let req = &v["request"];
-    let url = checked_https(&req["url"]).ok_or(INVALID)?;
-    if !object(req, &["url", "allowPrivate"])
+    let loopback = req["allowLocal"] == true;
+    let url = if loopback {
+        checked_local(&req["url"])
+    } else {
+        checked_https(&req["url"])
+    }
+    .ok_or(INVALID)?;
+    if !object(req, &["url", "allowPrivate", "allowLocal"])
+        || req.get("allowLocal").is_some_and(|x| !x.is_boolean())
         || req.get("allowPrivate").is_some_and(|x| !x.is_boolean())
     {
         return Err(INVALID);
@@ -306,7 +332,8 @@ pub fn parse(v: &Value) -> Result<Source<'_>, &'static str> {
         header,
         prefix,
         revision: format!("{:x}", Sha256::digest(v.to_string())),
-        allow_private: req["allowPrivate"] != false,
+        allow_private: !loopback && req["allowPrivate"] != false,
+        loopback,
         config: v,
     })
 }
@@ -336,11 +363,18 @@ impl Source<'_> {
             } else {
                 used_field.and_then(amount).ok_or(RESPONSE)?
             };
+            let mut label = s["label"].clone();
             if let Some(l) = s.get("limit") {
                 let n = field("limit")
                     .and_then(amount)
                     .filter(|&x| x > 0.)
                     .ok_or(RESPONSE)?;
+                if self.loopback && s["used"]["unit"] == "count" && used < 1e12 && n < 1e12 {
+                    label = json!(format!(
+                        "{}  {used:.2} / {n}",
+                        label.as_str().ok_or(RESPONSE)?
+                    ));
+                }
                 used = used * bytes(&s["used"]["unit"]).ok_or(RESPONSE)?
                     / (n * bytes(&l["unit"]).ok_or(RESPONSE)?)
                     * 100.;
@@ -386,9 +420,15 @@ impl Source<'_> {
                     reset = Some(t);
                 }
             }
+            let mut duration = s.get("period").and_then(period);
+            if self.loopback && s["id"] == "primary" && reset.is_some() && duration.is_none() {
+                if let Some(p) = data.get("periodMs") {
+                    duration = Some(p.as_u64().filter(|v| (1..=31 * 86_400_000).contains(v)).ok_or(RESPONSE)? as f64);
+                }
+            }
             rows.push(
-                json!({"id":s["id"],"label":s["label"],"usedPercent":used.clamp(0.,100.),
-                "resetAt":reset,"periodMs":s.get("period").and_then(period)}),
+                json!({"id":s["id"],"label":label,"usedPercent":used.clamp(0.,100.),
+                "resetAt":reset,"periodMs":duration}),
             );
         }
         let mut result = json!({"windows":rows});
@@ -450,9 +490,13 @@ impl Source<'_> {
         let mut canonical = self.config.clone();
         canonical.sort_all_objects();
         let view = format!("{:x}", Sha256::digest(canonical.to_string()));
-        let slots: Vec<_> = self.config["slots"].as_array().into_iter().flatten()
-            .map(|slot| json!({"id":slot["id"],"label":slot["label"]})).collect();
-        json!({"id":self.id,"name":self.name,"url":self.url,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
+        let slots: Vec<_> = self.config["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|slot| json!({"id":slot["id"],"label":slot["label"]}))
+            .collect();
+        json!({"id":self.id,"name":self.name,"url":self.url,"loopback":self.loopback,"viewSlots":slots,"viewRevision":view,"revision":self.revision,"hasWebsite":self.website().is_some(),
         "display":{
             "daily":self.config["display"]["daily"]==true,
             "balance":self.config["display"]["balance"]==true,
@@ -506,6 +550,61 @@ mod tests {
         "request":{"url":"https://quota.example.org/usage"},"success":{"path":["ok"],"equals":true},
         "slots":[{"id":"primary","label":"调用","used":{"path":["used"],"unit":"count"},
             "limit":{"path":["limit"],"unit":"count"},"reset":{"path":["reset"],"unit":"in-seconds"}}]})
+    }
+    #[test]
+    fn loopback_calendar_period_tracks_month_length() {
+        let mut c = config();
+        c["request"] = json!({"url":"http://localhost:8080/q","allowLocal":true});
+        c["slots"][0]["reset"] = json!({"path":["resetAt"],"unit":"unix-auto"});
+        let source = parse(&c).unwrap();
+        for days in 28..=32u64 {
+            let ms = days * 86_400_000;
+            let result = source.map(&json!({"ok":true,"used":2.25,"limit":9,
+                "periodMs":ms,"resetAt":1_800_000_000_000u64}), 10);
+            if days > 31 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap()["windows"][0]["periodMs"], ms as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_requires_literal_endpoint_and_explicit_opt_in() {
+        let mut c = config();
+        c["request"]["url"] = json!("http://127.0.0.1:7777/usage");
+        assert!(parse(&c).is_err());
+        c["request"]["allowLocal"] = json!(true);
+        let ip = parse(&c).unwrap();
+        assert!(ip.loopback && !ip.allow_private);
+        let identity = ip.request_identity();
+        let card = ip
+            .map(&json!({"ok":true,"used":2.25,"limit":9,"reset":60}), 10)
+            .unwrap();
+        assert_eq!(card["windows"][0]["usedPercent"], 25.0);
+        assert_eq!(card["windows"][0]["label"], "调用  2.25 / 9");
+        c["request"]["url"] = json!("http://localhost:8888/usage");
+        assert_ne!(identity, parse(&c).unwrap().request_identity());
+        for url in [
+            "http://127.1:80",
+            "http://127.0.0.2:80",
+            "http://localhost:0",
+            "http://localhost",
+            "http://localhost:65536",
+            "http://localhost:80@evil.org",
+            "http://localhost.evil.org:80",
+            "http://user@localhost:80",
+            "http://10.0.0.1:80",
+            "http://example.org:80",
+            "http://localhost:80/?secret",
+            "http://localhost:80/#x",
+            "http://2130706433:8080",
+            "http://localhost:80\\@evil.org",
+            "https://example.org",
+        ] {
+            c["request"]["url"] = json!(url);
+            assert!(parse(&c).is_err(), "{url}");
+        }
     }
     #[test]
     fn config_limits_include_hidden_sources_and_count_utf8_bytes() {
