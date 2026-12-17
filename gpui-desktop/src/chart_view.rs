@@ -79,10 +79,14 @@ pub fn balance_plot(
                         if let Ok(path) = fill.build() { window.paint_path(path, axis.alpha(0.09)); }
                         paint_dashed(window, from, to, axis);
                     }
-                    BreakKind::Reset => {
-                        let mut line = PathBuilder::stroke(px(1.6));
-                        line.move_to(point(to.x, from.y)); line.line_to(to);
-                        if let Ok(path) = line.build() { window.paint_path(path, tone); }
+                    BreakKind::Event { gap, .. } => {
+                        // A balance event after missing samples marks the returned
+                        // observation; it cannot show a measured jump.
+                        if !gap && break_.to.1 > break_.from.1 {
+                            let mut line = PathBuilder::stroke(px(1.6));
+                            line.move_to(point(to.x, from.y)); line.line_to(to);
+                            if let Ok(path) = line.build() { window.paint_path(path, tone); }
+                        }
                         let r = px(3.);
                         let mut marker = PathBuilder::fill();
                         marker.move_to(point(to.x, to.y - r));

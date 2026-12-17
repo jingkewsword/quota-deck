@@ -617,7 +617,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         if let Some(v) = focus {
             v.runs(&mut data.runs);
             data.breaks.retain_mut(|gap| {
-                if matches!(gap.kind, crate::history_model::BreakKind::Reset) && gap.to.0 > v.week.x(v.visible.end) { return false; }
+                if matches!(gap.kind, crate::history_model::BreakKind::Event { .. }) && gap.to.0 > v.week.x(v.visible.end) { return false; }
                 let Some((a, b)) = v.segment(gap.from, gap.to) else { return false; };
                 gap.from = a;
                 gap.to = b;

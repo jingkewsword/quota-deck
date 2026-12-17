@@ -10,6 +10,7 @@ pub(in crate::native) struct ProviderForm {
     url: Entity<InputState>,
     slots: [WindowFields; 3],
     header: AuthHeader,
+    allow_local: bool,
     pub(super) editing: bool,
     pub(super) deleting: bool,
     fixtures: std::collections::HashMap<String, SupplierDraft>,
@@ -41,6 +42,7 @@ impl ProviderForm {
             url: field(window, cx, "https://api.example.com/quota"),
             slots: std::array::from_fn(|i| WindowFields::new(i == 0, window, cx)),
             header: AuthHeader::Bearer,
+            allow_local: false,
             editing: false,
             deleting: false,
             fixtures: if fixture {
@@ -88,6 +90,7 @@ impl ProviderForm {
         self.url
             .update(cx, |s, cx| s.set_value(draft.url, window, cx));
         self.header = draft.header;
+        self.allow_local = draft.allow_local;
         for (fields, slot) in
             self.slots
                 .iter_mut()
@@ -111,6 +114,7 @@ impl ProviderForm {
             name: self.name.read(cx).value().to_string(),
             url: self.url.read(cx).value().to_string(),
             header: self.header,
+            allow_local: self.allow_local,
             primary: primary.draft(cx),
             weekly: weekly.enabled.then(|| weekly.draft(cx)),
             monthly: monthly.enabled.then(|| monthly.draft(cx)),
@@ -362,13 +366,29 @@ impl SettingsPanel {
                     .text_size(px(12.))
                     .text_color(muted)
                     .child(if self.form.editing {
-                        "编辑额度查询接口 · 更换地址或认证方式会清除原授权"
+                        "编辑额度查询接口 · 更换请求目标或认证方式会清除原授权"
                     } else {
-                        "添加额度查询接口 · HTTPS GET"
+                        "添加额度查询接口 · GET"
                     }),
             )
             .child(labeled("供应商名称", &self.form.name))
-            .child(labeled("额度接口地址（请勿填写密钥）", &self.form.url))
+            .child(
+                Checkbox::new("allow-local-source")
+                    .label("本机 HTTP 接口（仅回环直连）")
+                    .checked(self.form.allow_local)
+                    .on_click(cx.listener(|panel, checked, _, cx| {
+                        panel.form.allow_local = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(labeled(
+                if self.form.allow_local {
+                    "本机接口（如 http://127.0.0.1:8080/usage）"
+                } else {
+                    "HTTPS 接口（请勿填写密钥）"
+                },
+                &self.form.url,
+            ))
             .child(div().text_size(px(12.)).child("认证方式"))
             .child(
                 div().flex().flex_wrap().gap(px(6.)).children(

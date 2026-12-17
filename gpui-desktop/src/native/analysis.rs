@@ -30,6 +30,7 @@ impl Deck {
             },
             weighted: self.shell.weighted,
             previous: false,
+            weekly_offset: None,
             interval_minutes: self.shell.refresh_minutes,
             smooth_minutes: self.shell.smooth_minutes,
         };

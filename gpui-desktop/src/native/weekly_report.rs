@@ -90,6 +90,7 @@ impl Deck {
         let options = Options {
             mode: Mode::Off,
             previous: true,
+            weekly_offset: None,
             weighted: self.shell.weighted,
             interval_minutes: self.shell.refresh_minutes,
             smooth_minutes: self.shell.smooth_minutes,
