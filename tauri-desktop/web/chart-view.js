@@ -25,8 +25,8 @@ window.quotaCharts = (() => {
   function until(series, end) {
     if (!series || !end || series.lastWeek || end >= series.end || end <= series.start) return series
     const visible = { ...series, naturalEnd:series.end, end, coupon:true, daily:[], guide:clipGuide(series.guide, end) }
-    // Keep reset-based suggestions intact but do not label them as a coupon budget.
-    if (end !== series.creditTarget && !(series.budget?.depletionAt <= end)) visible.budget = null
+    // The displayed range may be shorter than the budget's own deadline.
+    if (end !== (series.budget?.adviceDeadlineAt ?? series.creditTarget) && !(series.budget?.depletionAt <= end)) visible.budget = null
     const f = series.projection
     if (f && f.end > end) {
       visible.projection = { ...f, end, depleted:false,
@@ -119,7 +119,7 @@ window.quotaCharts = (() => {
     if (series.budget) {
       const target = document.createElement('span')
       target.className = 'target-pace'
-      target.textContent = (series.budget.depletionAt ? '预测均速 ' : '目标均速 ') + series.budget.meanPerHour.toFixed(1)
+      target.textContent = (series.budget.adviceActive ? '建议均速 ' : '预测均速 ') + series.budget.meanPerHour.toFixed(1)
       title.append(target)
       if (series.budget.depletionAt) {
         const end = document.createElement('span')

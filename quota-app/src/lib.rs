@@ -131,6 +131,13 @@ impl Dataset {
         }
     }
 
+    pub fn weekly_reset(&self) -> Option<u64> {
+        self.meters
+            .iter()
+            .find(|meter| meter.period_ms == Some(WEEK) && self.source.capabilities(meter).previous)
+            .and_then(|meter| meter.reset_at)
+    }
+
     pub fn weekly_depth(&self) -> u8 {
         self.meters
             .iter()

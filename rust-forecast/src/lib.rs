@@ -69,6 +69,8 @@ pub struct Budget {
     pub remaining: f64,
     pub mean_per_hour: f64,
     pub pressure: f64,
+    pub advice_active: bool,
+    pub advice_deadline_at: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -621,7 +623,12 @@ pub fn calculate_with_state<T: TimeZone>(
                     ),
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
-                        let end = credit_target.map_or(win.reset, |t| t as i64);
+                        let manual = options.advice_deadline
+                            .filter(|_| win.period == WEEK)
+                            .and_then(|t| i64::try_from(t).ok())
+                            .filter(|&t| now < t && t < win.reset);
+                        let end = credit_target.into_iter().map(|t| t as i64)
+                            .chain(manual).min().unwrap_or(win.reset);
                         let key = (win.period == WEEK).then(|| EarlyDepletion {
                             id: value.id.clone(),
                             plan: provider.plan.clone(),
@@ -638,28 +645,26 @@ pub fn calculate_with_state<T: TimeZone>(
                                     && current.reset.abs_diff(previous.reset)
                                         <= SAME_WINDOW_RESET_TOLERANCE_MS
                             });
-                        let points = adaptive::guide(
+                        let projection = adaptive::projection(
                             tz, &scoped, win, now, end, remaining, options, continuing,
                         );
-                        if remaining > 0. {
-                            let until = points.last()?.0.round() as i64;
+                        if remaining > 0. && projection.points.len() > 1 {
+                            let until = projection.depletion_at.map(|t| t as i64).unwrap_or(win.reset);
                             if until < end {
                                 *early = key;
                             }
-                            let duration = (until - now).max(1);
+                            let duration = (projection.points.last().unwrap().0.round() as i64 - now).max(1);
                             budget = Some(Budget {
-                                depletion_at: (until < end).then_some(until as u64),
+                                depletion_at: projection.depletion_at,
                                 duration_ms: duration as u64,
                                 remaining,
-                                mean_per_hour: remaining * HOUR as f64 / duration as f64,
-                                pressure: if until < end {
-                                    0.
-                                } else {
-                                    adaptive::pressure(win.period, end - now, options)
-                                },
+                                mean_per_hour: area(&projection.points) * HOUR as f64 / duration as f64,
+                                pressure: projection.pressure,
+                                advice_active: projection.advice_active,
+                                advice_deadline_at: projection.advice_active.then_some(end as u64),
                             });
                         }
-                        points
+                        projection.points
                     }
                 };
             }

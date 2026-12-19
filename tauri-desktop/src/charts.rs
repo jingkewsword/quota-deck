@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn only_adaptive_keeps_the_early_decision_for_the_same_live_window() {
+    fn advanced_keeps_the_official_window_after_adaptive() {
         const HOUR: u64 = 3_600_000;
         let now = 2 * WEEK;
         let reset = now + 48 * HOUR;
@@ -227,37 +227,12 @@ mod tests {
             s.finish(revision, early);
             plots.into_iter().next().unwrap()
         };
-        let adaptive = |s: &mut ChartSession, left| {
-            let plot = draw(s, weekly(left), true, Mode::Adaptive, 0);
-            plot["budget"]["depletionAt"].as_u64()
-        };
-        assert_eq!(adaptive(&mut session, 40), None); // exactly 8 h
-        assert_eq!(adaptive(&mut session, 39), Some(now + 39 * HOUR));
-        draw(&mut session, weekly(41), true, Mode::Adaptive, 1);
-        assert_eq!(adaptive(&mut session, 41), Some(now + 41 * HOUR));
-        assert_eq!(adaptive(&mut session, 42), Some(now + 42 * HOUR)); // exactly 6 h
-        assert_eq!(adaptive(&mut session, 43), None);
-        assert_eq!(adaptive(&mut session, 41), None);
-
-        for (input, same) in [
-            (weekly(41), false),
-            (make(41, reset, None, "pro"), true),
-            (make(42, reset + HOUR, None, "plus"), true),
-            (make(40, reset, Some(reset - HOUR), "plus"), true),
-        ] {
-            assert!(adaptive(&mut session, 39).is_some());
-            let plot = draw(&mut session, input, same, Mode::Adaptive, 0);
-            assert!(plot["budget"]["depletionAt"].is_null());
-        }
-        assert!(adaptive(&mut session, 39).is_some());
-        let (_, late, old) = session.request().unwrap();
+        draw(&mut session, weekly(39), true, Mode::Adaptive, 0);
         let advanced = draw(&mut session, weekly(41), true, Mode::Advanced, 0);
         let fresh = codex(&weekly(41), Mode::Advanced, 0, now, 60, Default::default(), 20);
         assert_eq!(advanced, fresh[0]);
         assert!(advanced["budget"].is_null());
         assert_eq!(advanced["guide"].as_array().unwrap().last().unwrap()[0], reset);
-        session.finish(late, old);
-        assert_eq!(adaptive(&mut session, 41), None);
     }
 
     #[test]

@@ -13,7 +13,11 @@
   try { saved = JSON.parse(localStorage.getItem(storeKey)) || {} }
   catch { storageNotice='显示设置读取失败，本次使用默认设置' }
   const storedPreferences = saved.preferences ?? {}
-  const early = window.earlyReset.create(saved.earlyResets, () => { persisted(); emit() })
+  const early = window.earlyReset.create(saved.earlyResets, () => {
+    persisted()
+    emit()
+    void replot(true).then(emit)
+  })
   const oldVisible = Array.isArray(storedPreferences.visible) ? storedPreferences.visible : ['codex']
   const useNewVisibilityDefaults = saved.visibilityDefaultsV2 !== true
   const wasOnlyBuiltInDefaults = oldVisible.length === 2 && oldVisible.includes('codex') && oldVisible.includes('glm')
@@ -22,8 +26,9 @@
   const channel=window.BroadcastChannel ? new BroadcastChannel('quota-deck-settings-v2') : null
   let trayQueue=Promise.resolve()
   let pendingDialog=null, knownSources=[], traySignature='', version='Tauri'
-  const adaptiveDefaults={creditDeadline:true,deadlineMinutes:60}
+  const adaptiveDefaults={showUsageAdvice:true,creditDeadline:true,deadlineMinutes:60}
   let adaptive={
+    showUsageAdvice:saved.weighted?.showUsageAdvice!==false,
     creditDeadline:saved.weighted?.creditDeadline!==false,
     deadlineMinutes:Number.isInteger(saved.weighted?.deadlineMinutes)?Math.min(360,Math.max(5,saved.weighted.deadlineMinutes)):60
   }
@@ -227,7 +232,8 @@
     try {
       const plots = await invoke('codex_charts', {
         mode:p.showRecommended && p.rateChart!=='off' ? mode : 'off',
-        weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes
+        weeklyOffset, weighted:tuning(), smoothMinutes:p.tuning.smoothMinutes, intervalMinutes:state.intervalMinutes,
+        earlyReset:early.advice()
       })
       if (version === chartVersion && !state.disconnected) {
         state.charts = plots
@@ -475,7 +481,8 @@
       publish()
       return
     }
-    if(key==='creditDeadline' && typeof value==='boolean') adaptive.creditDeadline=value
+    if(key==='showUsageAdvice' && typeof value==='boolean') adaptive.showUsageAdvice=value
+    else if(key==='creditDeadline' && typeof value==='boolean') adaptive.creditDeadline=value
     else if(key==='deadlineMinutes' && Number.isInteger(value)&&value>=5&&value<=360) adaptive.deadlineMinutes=value
     else if(Object.hasOwn(window.QdPrefs.TUNING_RANGES,key))return patch({tuning:{[key]:value}})
     else if(Object.hasOwn(window.QdPrefs.APPEARANCE_RANGES,key))return patch({[key]:value})

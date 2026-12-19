@@ -11,6 +11,9 @@ pub(super) const COUNT: usize = (DAY / SLOT) as usize;
 #[serde(default, rename_all = "camelCase")]
 pub struct WeightedOptions {
     pub credit_deadline: bool,
+    pub show_usage_advice: bool,
+    /// Validated one-time target for this account and official window.
+    pub advice_deadline: Option<u64>,
     pub deadline_minutes: u16,
     pub gap_factor: f64,
     pub rate_radius: u16,
@@ -24,6 +27,8 @@ impl Default for WeightedOptions {
     fn default() -> Self {
         Self {
             credit_deadline: true,
+            show_usage_advice: true,
+            advice_deadline: None,
             deadline_minutes: 60,
             gap_factor: 1.5,
             rate_radius: 30,

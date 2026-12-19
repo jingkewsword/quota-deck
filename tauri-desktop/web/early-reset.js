@@ -154,7 +154,11 @@
       if (entry) menu.push(item('earlyRemove',text.remove,()=>commit(null)))
       return menu
     }
-    return {bind, current, actions, serialize:()=>Object.fromEntries(
+    const advice = () => {
+      const entry = current()
+      return entry ? {owner:key, at:entry.at, end:entry.end} : null
+    }
+    return {bind, current, advice, actions, serialize:()=>Object.fromEntries(
       [...records].filter(([,entry])=>entry.at > Date.now()))}
   }
 

@@ -90,6 +90,22 @@ impl ReportSnapshot {
         Ok(changed)
     }
 
+    pub(crate) fn chart_request(
+        &self,
+        _key: Option<&str>,
+    ) -> Result<Option<(std::sync::Arc<Dataset>, u64, Option<quota_deck_forecast::EarlyDepletion>, bool)>, &'static str> {
+        let _binding = self.binding.lock().map_err(|_| "用量历史不可用")?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let matches = _key.is_some_and(|key| {
+            _binding.owner.as_ref().filter(|owner| owner.is_current())
+                .and_then(Scope::display_key).as_deref() == Some(key)
+        });
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let matches = false;
+        Ok(self.charts.lock().map_err(|_| "图表不可用")?.request()
+            .map(|(data, revision, early)| (data, revision, early, matches)))
+    }
+
     pub(crate) fn install(
         &self,
         data: std::sync::Arc<Dataset>,
