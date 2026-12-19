@@ -1,6 +1,16 @@
 # GPUI 需求记录
 
-Windows GPUI 客户端的现有实现见 [#14](https://github.com/jingkewsword/quota-deck/pull/14)。这里集中记录后续需求，暂未排期，是否继续开发待定。新需求可直接追加，写明使用场景、期望行为和验证方法。
+Windows GPUI 在 fork 独立推进，实现在 [#14](https://github.com/jingkewsword/quota-deck/pull/14)。这里记录与正式客户端的功能差距及验收状态。优先复用共享 Rust 数据和计算层，GPUI 独立实现界面。
+
+## 本轮跟进
+
+| 顺序 | 项目 | 验收 |
+| --- | --- | --- |
+| 1 · 开发中 | [历史导入和离线回显](https://github.com/Moyf/quota-deck/pull/45) | 用 30 分钟历史、一次真缺采和短尾实时点检查实耗线；验收断网重启回显时另核对采样时间和授权隔离。分别记录导入与离线恢复的进展。 |
+| 2 · 待接 | [重置前视图](https://github.com/Moyf/quota-deck/pull/46) | 从已有券前视图扩展：取最早有效的券到期或一次性提前重置，过期后取下一有效时间，否则恢复整周。两张图、刻度、提示与倒计时用同一终点；核对历史和周期元数据保持原值。 |
+| 3 · 待核验 | [周期开始标记](https://github.com/Moyf/quota-deck/pull/40)、[八周报告](https://github.com/Moyf/quota-deck/pull/30)、[自定义周期／自然日](https://github.com/Moyf/quota-deck/pull/34) | 对照已有 GPUI 周报、PNG 导出与共享周期分类，只补实际缺口。 |
+| 独立 | [自适应用量建议 #27](https://github.com/jingkewsword/quota-deck/pull/27) | 先稳定共享实现：预测按实际消耗验收，建议按显示规则验收。 |
+| 等基线 | [Windows 便携更新](https://github.com/Moyf/quota-deck/pull/38) | 共享更新基线稳定后，再评估 GPUI 单 EXE 的签名和升级验证。 |
 
 ## 余额图的周期变化与回升提示
 
@@ -13,7 +23,7 @@ Windows GPUI 客户端的现有实现见 [#14](https://github.com/jingkewsword/q
 
 ## 已有对照项，待核验
 
-以下项目来自 [#14 的功能对照](https://github.com/jingkewsword/quota-deck/blob/08f0613/docs/quota-deck-gpui-parity.md)。若恢复开发，先用当时版本复核，再决定是否需要补功能。
+以下项目来自 [#14 的功能对照](https://github.com/jingkewsword/quota-deck/blob/08f0613/docs/quota-deck-gpui-parity.md)。以当前 GPUI 预览复核，再决定是否需要补功能。
 
 - 对照 Tauri 检查四边贴边迷你条、用量与余量切换、进度条时间差提示。
 - 在不同缩放的屏幕间移动窗口，检查折叠、展开和切换状态栏后，最后一行及券信息能否完整显示。
