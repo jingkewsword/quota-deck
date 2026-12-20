@@ -97,12 +97,17 @@ impl Deck {
         cx.notify();
     }
 
-    fn apply_suppliers(&mut self, items: Vec<Supplier>, minutes: u64) {
+    fn apply_suppliers(&mut self, mut items: Vec<Supplier>, minutes: u64) {
         self.extra_history
             .retain(|id| items.iter().any(|item| item.meta["id"] == id));
-        for item in &items {
-            self.extra_history
-                .record(&item.meta, &item.provider, minutes);
+        for item in &mut items {
+            let mut samples = item.samples.take();
+            self.extra_history.record_with_samples(
+                &item.meta,
+                &item.provider,
+                minutes,
+                samples.as_deref_mut(),
+            );
         }
         self.suppliers = items;
     }
