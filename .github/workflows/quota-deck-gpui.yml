@@ -1,6 +1,19 @@
 name: Quota Deck GPUI
 on:
   workflow_dispatch:
+  push:
+    branches: [split/gpui]
+    paths:
+      - 'gpui-desktop/**'
+      - 'rust-core/**'
+      - 'quota-model/**'
+      - 'quota-app/**'
+      - 'rust-forecast/**'
+      - 'tauri-desktop/tauri.conf.json'
+      - 'assets/icon.ico'
+      - 'assets/icon.png'
+      - 'LICENSE'
+      - '.github/workflows/quota-deck-gpui.yml'
   pull_request:
     branches: [main]
     paths:
