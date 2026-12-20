@@ -511,6 +511,28 @@ fn local_sample_time(response: &Value, now: u64) -> Result<(u64, bool), &'static
     Ok((at, stale))
 }
 
+// A local history can be a regular rollup, independent of the desktop poll.
+// Require repeated evidence for one grid. An isolated gap cannot set the
+// schedule, and the partial interval to the live reading is never a vote.
+fn history_step(points: &[Value]) -> Option<u64> {
+    let gaps = points.windows(2).map(|pair| {
+        pair[1]["timestampMs"].as_u64()?.checked_sub(pair[0]["timestampMs"].as_u64()?)
+    });
+    let step = gaps.clone().min()??;
+    if !(60_000..=3_600_000).contains(&step) {
+        return None;
+    }
+    let mut regular = 0;
+    for gap in gaps {
+        let gap = gap?;
+        if gap % step != 0 {
+            return None;
+        }
+        regular += usize::from(gap == step);
+    }
+    (regular >= 4 && regular * 2 > points.len() - 1).then_some(step)
+}
+
 // Only numeric, in-cycle observations can enter the native chart cache.
 // Fall back to polling history if the optional series is malformed.
 fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
@@ -527,8 +549,6 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
     }
     let mut rows = Vec::with_capacity(points.len() + 1);
     let mut earliest = start;
-    // Elapsed time is not a sampling schedule. A missed poll must not
-    // widen its own gap threshold. None uses the app's configured interval.
     let interval = match response.get("sampleIntervalMs") {
         Some(v) => Some(v.as_u64().filter(|i| (1..=3_600_000).contains(i))?),
         None => None,
@@ -543,6 +563,13 @@ fn local_history(response: &Value, provider: &Value) -> Option<Vec<Value>> {
         rows.push(json!({"timestampMs":time,"sampleIntervalMs":interval,
             "data":{"windows":[meter]}}));
     }
+    let interval = interval.or_else(|| {
+        let step = history_step(&rows)?;
+        for row in &mut rows {
+            row["sampleIntervalMs"] = json!(step);
+        }
+        Some(step)
+    });
     rows.push(json!({"timestampMs":now,"sampleIntervalMs":interval,
         "data":{"windows":[window]}}));
     Some(rows)
@@ -569,6 +596,28 @@ mod tests {
                     json!({"sampledAtMs":101})] {
             assert!(local_sample_time(&bad, 100).is_err());
         }
+    }
+
+    #[test]
+    fn imported_rollup_keeps_real_gaps_and_ignores_the_partial_live_interval() {
+        let step = 1_800_000u64;
+        let at = 8 * step + 60_000;
+        let provider = json!({"dataAt":at,"data":{"windows":[{"id":"primary",
+            "periodMs":10 * step,"resetAt":10 * step,"usedPercent":9}]}});
+        let mut response = json!({"usageHistory":[[0,0],[step,1],[2*step,2],[3*step,3],
+            [6*step,6],[7*step,7],[8*step,8]]});
+        let rows = local_history(&response, &provider).unwrap();
+        assert!(rows.iter().all(|r| r["sampleIntervalMs"] == step));
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[4]["timestampMs"], 6 * step);
+        response["sampleIntervalMs"] = json!(300_000);
+        let rows = local_history(&response, &provider).unwrap();
+        assert!(rows.iter().all(|r| r["sampleIntervalMs"] == 300_000));
+        assert_eq!(history_step(&rows[..2]), None);
+        response.as_object_mut().unwrap().remove("sampleIntervalMs");
+        response["usageHistory"][3][0] = json!(3 * step + 1);
+        let rows = local_history(&response, &provider).unwrap();
+        assert!(rows.iter().all(|r| r["sampleIntervalMs"].is_null()));
     }
 
     #[test]

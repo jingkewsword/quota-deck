@@ -71,7 +71,7 @@ pub async fn observe(
             meta["followSession"] = frame["session"].clone();
             let provider = crate::follow::extra(&frame, &meta, now)
                 .unwrap_or_else(|| providers::sample(Err("等待采集端提供数据")));
-            Supplier { meta, provider }
+            Supplier { meta, provider, samples: None }
         })
         .collect();
     (result, suppliers)
@@ -126,6 +126,8 @@ pub async fn all(
 pub struct Supplier {
     pub meta: Value,
     pub provider: Value,
+    // Validated native history; collector frames carry current readings only.
+    pub samples: Option<Vec<Value>>,
 }
 
 pub async fn approved_sources(
@@ -157,13 +159,20 @@ pub async fn approved_sources(
                     return Some(Supplier {
                         meta,
                         provider: serde_json::json!({"data":null,"error":message}),
+                        samples: None,
                     });
                 }
-                let provider = match custom(&service, &path, id, rev).await {
-                    Ok(row) => row["provider"].clone(),
-                    Err(error) => serde_json::json!({"data":null,"error":error}),
+                let (provider, samples) = match custom(&service, &path, id, rev).await {
+                    Ok(mut row) => {
+                        let samples = match row["samples"].take() {
+                            Value::Array(rows) => Some(rows),
+                            _ => None,
+                        };
+                        (row["provider"].take(), samples)
+                    }
+                    Err(error) => (serde_json::json!({"data":null,"error":error}), None),
                 };
-                Some(Supplier { meta, provider })
+                Some(Supplier { meta, provider, samples })
             });
         }
         while let Some(item) = tasks.join_next().await {
