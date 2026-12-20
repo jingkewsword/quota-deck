@@ -8,7 +8,7 @@ Windows GPUI 在 fork 独立推进，实现在 [#14](https://github.com/jingkews
 | --- | --- | --- |
 | 1 · Windows CI 通过 | [历史导入和离线回显](https://github.com/Moyf/quota-deck/pull/45) | 本机直接采集已接通历史点；[Windows x64 构建和合成数据开窗通过](https://github.com/jingkewsword/quota-deck/actions/runs/50563909480)。用同一份带真缺采和短尾实时点的半小时历史，分别核验直采实耗线、断网重启回显和双端跟随；当前跟随状态帧仅携带实时读数。 |
 | 2 · 待接 | [重置前视图（上游合入 #47）](https://github.com/Moyf/quota-deck/pull/47) | 从已有券前视图扩展：以本周最早有效的券到期或一次性提前重置为终点，过期后取下一有效时间，否则恢复整周。余额图、实耗图、刻度、提示与倒计时使用同一终点；保留固定 PST 和旧偏移兼容，与按日期计算夏令时的地区时区分别核对。实耗历史、自然周期及实际耗尽估计保持原值。 |
-| 2a · 跟踪上游 | [提前重置设置跨周保留 #51](https://github.com/Moyf/quota-deck/pull/51) | 独立于视图验收。核对设置按账号和工作区隔离；自然截止漂移一秒或换周不删除公告；未来周的公告可编辑，但在进入该周前不裁当前图。到期和手动清除分别核验。实现前复查上游。 |
+| 2a · 上游已合入，待适配 | [提前重置设置跨周保留 #51](https://github.com/Moyf/quota-deck/pull/51) | 独立于视图验收。核对设置按账号和工作区隔离；自然截止漂移一秒或换周不删除公告；未来周的公告可编辑，但在进入该周前不裁当前图。到期和手动清除分别核验。以合入提交 [`f3fdbe7`](https://github.com/Moyf/quota-deck/commit/f3fdbe786c074c4e5718f1cf3b80b87283d21148) 的存储规则为准。 |
 | 3 · 待核验 | [周期开始标记](https://github.com/Moyf/quota-deck/pull/40)、[八周报告](https://github.com/Moyf/quota-deck/pull/30)、[自定义周期／自然日](https://github.com/Moyf/quota-deck/pull/34) | 对照已有 GPUI 周报、PNG 导出与共享周期分类，只补实际缺口。 |
 | 独立 | [自适应用量建议 #27](https://github.com/jingkewsword/quota-deck/pull/27) | 先稳定共享实现：预测按实际消耗验收，建议按显示规则验收。 |
 | 等基线 | [Windows 便携更新](https://github.com/Moyf/quota-deck/pull/38) | 共享更新基线稳定后，再评估 GPUI 单 EXE 的签名和升级验证。 |
