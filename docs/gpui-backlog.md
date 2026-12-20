@@ -6,7 +6,7 @@ Windows GPUI 在 fork 独立推进，实现在 [#14](https://github.com/jingkews
 
 | 顺序 | 项目 | 验收 |
 | --- | --- | --- |
-| 1 · 开发中 | [历史导入和离线回显](https://github.com/Moyf/quota-deck/pull/45) | 用 30 分钟历史、一次真缺采和短尾实时点检查实耗线；验收断网重启回显时另核对采样时间和授权隔离。分别记录导入与离线恢复的进展。 |
+| 1 · 导入已推，待验 | [历史导入和离线回显](https://github.com/Moyf/quota-deck/pull/45) | 用 30 分钟历史、一次真缺采和短尾实时点检查实耗线；验收断网重启回显时另核对采样时间和授权隔离。[导入改动已提交](https://github.com/jingkewsword/quota-deck/commit/7a862d7089a3bfc19813a75cc35b4df917447a9f)，Windows 待验；离线持久化仍待开发。 |
 | 2 · 待接 | [重置前视图](https://github.com/Moyf/quota-deck/pull/46) | 从已有券前视图扩展：取最早有效的券到期或一次性提前重置，过期后取下一有效时间，否则恢复整周。两张图、刻度、提示与倒计时用同一终点；核对历史和周期元数据保持原值。 |
 | 3 · 待核验 | [周期开始标记](https://github.com/Moyf/quota-deck/pull/40)、[八周报告](https://github.com/Moyf/quota-deck/pull/30)、[自定义周期／自然日](https://github.com/Moyf/quota-deck/pull/34) | 对照已有 GPUI 周报、PNG 导出与共享周期分类，只补实际缺口。 |
 | 独立 | [自适应用量建议 #27](https://github.com/jingkewsword/quota-deck/pull/27) | 先稳定共享实现：预测按实际消耗验收，建议按显示规则验收。 |
