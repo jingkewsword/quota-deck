@@ -538,3 +538,13 @@ mod macos;
 pub use macos::{read_only, record};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::record_glm;
+
+// Separate display preferences from history-row identities (upstream display-v1 contract).
+#[cfg(windows)]
+pub(crate) fn display_key(profile: &std::path::Path, workspace: &str, member: &str) -> Option<String> {
+    use ring::hmac;
+    let key = windows::history_key(profile, None).ok()?;
+    let msg = serde_json::json!(["quota-deck-display-v1", workspace, member]).to_string();
+    let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &*key), msg.as_bytes());
+    Some(format::hex(mac.as_ref()))
+}

@@ -154,6 +154,8 @@ impl Deck {
                             let minutes = snapshot.display["sampleMinutes"].as_u64().unwrap_or(interval);
                             this.apply_suppliers(suppliers, minutes);
                         }
+                        this.display_scope = snapshot.report_owner.as_ref().and_then(|owner| owner.display_key());
+                        this.display_owner = snapshot.report_owner;
                         this.dataset = snapshot.dataset;
                         this.snapshot = Arc::new(snapshot.display);
                         this.analysis.clear();
@@ -164,6 +166,8 @@ impl Deck {
                             this.extra_history = Suppliers::default();
                             this.suppliers.clear();
                             this.analysis.clear();
+                            this.display_scope = None;
+                            this.display_owner = None;
                             this.dataset = Arc::new(Dataset::codex(&Value::Null));
                             this.snapshot = Arc::new(serde_json::json!({"observer":true}));
                         }

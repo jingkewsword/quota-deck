@@ -18,17 +18,30 @@ pub enum Zoom {
 pub struct CreditView {
     pub week: Span,
     pub visible: Span,
+    pub early: bool,
 }
 
 impl CreditView {
-    pub fn available(week: Span, data: &Value, now: u64) -> Option<Self> {
-        if week.previous || week.duration() != WEEK || !(week.start..week.end).contains(&now)
-            || !data["credits"].as_f64().is_some_and(|n| n > 0.) {
+    pub fn available(week: Span, data: &Value, now: u64, early_at: Option<u64>) -> Option<Self> {
+        if week.previous || week.duration() != WEEK || !(week.start..week.end).contains(&now) {
             return None;
         }
-        let (_, end) = status_model::credit_markers(&data["creditExpiries"], now, week.start, week.end)
-            .into_iter().next()?;
-        Some(Self { week, visible: Span { end, ..week } })
+        let credit = data["credits"].as_f64().filter(|n| *n > 0.).and_then(|_| {
+            status_model::credit_markers(&data["creditExpiries"], now, week.start, week.end)
+                .into_iter().next().map(|(_, end)| end)
+        });
+        let early_at = early_at.filter(|at| *at > now && *at < week.end);
+        let end = credit.into_iter().chain(early_at).min()?;
+        Some(Self { week, visible: Span { end, ..week }, early: early_at == Some(end) })
+    }
+
+    pub fn label(self) -> &'static str {
+        if self.early { "提前重置" } else { "券到期" }
+    }
+
+    pub fn countdown(self, now: u64) -> String {
+        status_model::reset_countdown(self.visible.end, now)
+            .replace("重置", if self.early { "提前重置" } else { "到期" })
     }
 
     pub fn focus(self, zoom: Zoom) -> Option<Self> {
@@ -121,22 +134,39 @@ mod tests {
         let week = Span { start: 0, end: WEEK, previous: false };
         let data = json!({"credits":2,"creditExpiries":[WEEK, 10*HOUR, 16*HOUR, 14*HOUR]});
         let now = 10*HOUR;
-        let v = CreditView::available(week, &data, now).unwrap();
+        let v = CreditView::available(week, &data, now, None).unwrap();
         assert!(v.focus(Zoom::Week).is_none());
         assert_eq!(v.focus(Zoom::UntilExpiry).unwrap().visible.start, 0);
         assert_eq!(v.visible.end, 14*HOUR);
-        assert_eq!(CreditView::available(week, &data, 14*HOUR).unwrap().visible.end, 16*HOUR);
-        assert!(CreditView::available(week, &data, 16*HOUR).is_none());
+        assert_eq!(CreditView::available(week, &data, 14*HOUR, None).unwrap().visible.end, 16*HOUR);
+        assert!(CreditView::available(week, &data, 16*HOUR, None).is_none());
         let used = json!({"credits":0,"creditExpiries":[14*HOUR]});
-        assert!(CreditView::available(week, &used, now).is_none());
-        assert!(CreditView::available(Span { previous:true, ..week }, &data, now).is_none());
-        assert!(CreditView::available(Span { end:5*HOUR, ..week }, &data, HOUR).is_none());
+        assert!(CreditView::available(week, &used, now, None).is_none());
+        assert!(CreditView::available(Span { previous:true, ..week }, &data, now, None).is_none());
+        assert!(CreditView::available(Span { end:5*HOUR, ..week }, &data, HOUR, None).is_none());
+    }
+
+    #[test]
+    fn announcement_and_credit_share_one_endpoint() {
+        let week = Span { start:0, end:WEEK, previous:false };
+        let data = json!({"credits":1,"creditExpiries":[14*HOUR]});
+        let first = CreditView::available(week, &data, 10*HOUR, Some(16*HOUR)).unwrap();
+        assert_eq!(first.visible.end, 14*HOUR);
+        assert!(!first.early);
+        assert_eq!(first.countdown(10*HOUR), "4小时00分后到期");
+        let next = CreditView::available(week, &data, 14*HOUR, Some(16*HOUR)).unwrap();
+        assert!(next.early);
+        assert_eq!(next.visible.end, 16*HOUR);
+        assert!(CreditView::available(week, &data, 16*HOUR, Some(16*HOUR)).is_none());
+        assert!(CreditView::available(week, &Value::Null, 10*HOUR, Some(WEEK+HOUR)).is_none());
+        let following = Span {start:WEEK, end:2*WEEK, previous:false};
+        assert!(CreditView::available(following, &Value::Null, WEEK, Some(WEEK+HOUR)).unwrap().early);
     }
 
     #[test]
     fn same_axis_for_real_samples_guides_and_clipped_balance() {
         let week = Span { start: 0, end: WEEK, previous:false };
-        let v = CreditView { week, visible: Span { start: 0, end: 14*HOUR, previous:false }};
+        let v = CreditView { week, early:false, visible: Span { start: 0, end: 14*HOUR, previous:false }};
         let now = week.x(10*HOUR);
         let mut runs = vec![vec![(1., 1.)], vec![(now, 0.4)]];
         v.runs(&mut runs);

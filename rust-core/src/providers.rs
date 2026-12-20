@@ -48,6 +48,11 @@ impl Scope {
         auth().ok().is_some_and(|login| self.matches(&login))
     }
 
+    #[cfg(windows)]
+    pub fn display_key(&self) -> Option<String> {
+        crate::history::display_key(&self.profile, &self.workspace, &self.member)
+    }
+
     fn matches(&self, login: &Auth) -> bool {
         login.workspace == self.workspace && login.member.as_ref() == Some(&self.member)
     }

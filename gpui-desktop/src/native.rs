@@ -68,12 +68,12 @@ struct ChartHover {
     pointer: Point<Pixels>,
 }
 
-fn credit_balance_label(f: chart_parity::BalanceForecast, span: Span) -> String {
+fn credit_balance_label(f: chart_parity::BalanceForecast, span: Span, label: &str) -> String {
     if f.depleted {
         chart_parity::balance_forecast_label(f, span.start, span.end).unwrap_or_default()
     } else {
         let prefix = if f.preliminary { "初估" } else { "预计" };
-        format!("{prefix}券到期时剩 {:.1}%", f.to.1 * 100.)
+        format!("{prefix}{label}时剩 {:.1}%", f.to.1 * 100.)
     }
 }
 
@@ -85,6 +85,8 @@ fn chart_id(kind: &str, meter: &Meter, previous: bool) -> String {
 struct Deck {
     focus: FocusHandle,
     snapshot: Arc<Value>,
+    display_owner: Option<quota_deck_core::providers::Scope>,
+    display_scope: Option<String>,
     mode: Mode,
     analysis_revision: u64,
     supplier_revision: u64,
@@ -206,6 +208,11 @@ fn save_mode(file: &Path, mode: Mode) -> std::io::Result<()> {
 }
 
 impl Deck {
+    fn early_reset(&self, at: u64) -> Option<&crate::early_reset::Announcement> {
+        self.display_scope.as_ref().and_then(|key| self.shell.early_resets.get(key))
+            .filter(|entry| entry.active(at))
+    }
+
     fn change_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if self.mode == mode { return; }
         self.mode = mode;
@@ -500,7 +507,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
             .bg(self.track().opacity(0.45)).p(px(2.)).text_size(px(11.));
         for (view, key, label, help) in [
             (Zoom::Week, "week", "整周", "从本周起点到自然重置"),
-            (Zoom::UntilExpiry, "expiry", "券前", "从本周起点到最近一张重置券到期"),
+            (Zoom::UntilExpiry, "expiry", "重置前", "从本周起点到最近的券到期或提前重置"),
         ] {
             let selected = self.shell.weekly_view == view;
             let hover = self.track();
@@ -578,7 +585,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         if let Some(view) = focus {
             let expiry = chart_parity::local_reset_label(view.visible.end).unwrap_or_default();
             bar_row = bar_row.child(div().id("focused-credit-expiry").absolute().right(px(-5.)).top(px(0.))
-                .pointer_hint(format!("重置券到期 · {expiry}"), self.light)
+                .pointer_hint(format!("{} · {expiry}", view.label()), self.light)
                 .child(Icon::default().data(CREDIT_MARKER_ICON).size(px(11.))));
         } else if let (Some(end), Some(period)) = (m.reset_at, m.period_ms) {
             if let Some(start) = end.checked_sub(period) {
@@ -595,9 +602,9 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let mut timeline = div().flex().flex_col().gap(px(2.)).child(bar_row);
         if has_days { timeline = timeline.child(labels); }
         if let Some(end) = m.reset_at {
-            let countdown = status_model::reset_countdown(end, at);
+            let countdown = focus.map_or_else(|| status_model::reset_countdown(end, at), |view| view.countdown(at));
             let label = match focus {
-                Some(view) => format!("券到期 {}", chart_parity::local_reset_label(view.visible.end).unwrap_or_default()),
+                Some(view) => format!("{} {}", view.label(), chart_parity::local_reset_label(view.visible.end).unwrap_or_default()),
                 None => chart_parity::local_reset_label(end).unwrap_or_default(),
             };
             timeline = timeline.child(div().flex().justify_between().text_size(px(10.))
@@ -628,7 +635,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
         let guide = if self.light { rgba(0x16854caa) } else { rgba(0x43d28aaf) };
         let key = chart_id("balance", m, previous);
         let caption = self.chart_hover.as_ref().filter(|hover| hover.id == key).and_then(|hover| hover.measured.clone()).unwrap_or_else(|| match (focus, forecast) {
-            (Some(_), Some(f)) => credit_balance_label(f, span.unwrap()),
+            (Some(view), Some(f)) => credit_balance_label(f, span.unwrap(), view.label()),
             _ => "0–100%".into(),
         });
         div().flex().flex_col().gap(px(2.))
@@ -726,7 +733,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                             let span = span?;
                             let time = span.start + (f64::from(x.clamp(f.from.0, f.to.0)) * span.duration() as f64).round() as u64;
                             let stamp = chart_parity::local_reset_label(time)?;
-                            let result = if focus.is_some() { credit_balance_label(f, span) }
+                            let result = if let Some(view) = focus { credit_balance_label(f, span, view.label()) }
                                 else { chart_parity::balance_forecast_label(f, span.start, span.end)? };
                             let minutes = f.lookback_ms / 60_000;
                             let basis = if minutes % 60 == 0 { format!("{}h", minutes / 60) }
@@ -770,7 +777,7 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                             if let Some(v) = focus {
                                 let t = v.visible.start + (f64::from(x) * v.visible.duration() as f64).round() as u64;
                                 if t > now() {
-                                    return format!("距券到期 {} 分钟", (v.visible.end - t).div_ceil(60_000));
+                                    return format!("距{} {} 分钟", v.label(), v.visible.end.saturating_sub(t).div_ceil(60_000));
                                 }
                             }
                             "该位置没有连续采样".into()
@@ -1079,7 +1086,8 @@ fn history_boundaries(span: Option<Span>, now: u64) -> Vec<f32> {
                     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok();
                     let selected = sources.first().and_then(|s|s["id"].as_str()).map(str::to_owned);
                     let form = settings::ProviderForm::new(window, cx, fixture);
-                    cx.new(|_| settings::SettingsPanel { deck, main, extras, key, form, sources, selected,
+                    let early = settings::EarlyResetForm::new(&deck, window, cx);
+                    cx.new(|_| settings::SettingsPanel { deck, main, extras, key, form, early, sources, selected,
                         review: None, status, pending: false, runtime, fixture })
                 },
             );
@@ -1194,7 +1202,7 @@ impl Render for Deck {
             let at = now();
             for m in model::meters(&codex["data"]) {
                 let credit = Span::for_meter(&m, false)
-                    .and_then(|s| CreditView::available(s, &codex["data"], at));
+                    .and_then(|s| CreditView::available(s, &codex["data"], at, self.early_reset(at).map(|entry| entry.at)));
                 let focus = credit.and_then(|v| v.focus(self.shell.weekly_view));
                 let days = match (focus, m.reset_at, m.period_ms) {
                     (Some(v), _, _) => v.ticks(at),
@@ -1587,7 +1595,7 @@ impl Render for Deck {
                         let deck = menu_deck.clone();
                         move |menu, _, _| menu
                             .item(menu_item(deck.clone(), QuickAction::WeeklyView(Zoom::Week), "整周视图".into(), weekly_view == Zoom::Week, true))
-                            .item(menu_item(deck.clone(), QuickAction::WeeklyView(Zoom::UntilExpiry), "券前视图".into(), weekly_view == Zoom::UntilExpiry, true))
+                            .item(menu_item(deck.clone(), QuickAction::WeeklyView(Zoom::UntilExpiry), "重置前视图".into(), weekly_view == Zoom::UntilExpiry, true))
                             .separator()
                             .item(menu_item(deck.clone(), QuickAction::Dates, "按天显示".into(), daily, true))
                             .item(menu_item(deck.clone(), QuickAction::LastWeek, "上周用量与导出…".into(), false, true))
@@ -1706,6 +1714,8 @@ pub fn run() {
                         focus,
                         dataset: Arc::new(Dataset::codex(&snapshot)),
                         snapshot,
+                        display_owner: None,
+                        display_scope: (smoke || fixture).then(|| "gpui-demo".to_owned()),
                         mode,
                         analysis_revision: 0,
                         supplier_revision: 0,

@@ -153,7 +153,7 @@ fn aead(key: &[u8]) -> io::Result<LessSafeKey> {
     ))
 }
 
-fn history_key(
+pub(super) fn history_key(
     profile: &Path,
     mut history_for_initialization: Option<&mut File>,
 ) -> io::Result<Zeroizing<[u8; 32]>> {

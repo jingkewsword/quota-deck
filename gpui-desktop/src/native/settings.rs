@@ -1,5 +1,7 @@
 use super::*;
 mod providers;
+mod early_reset;
+pub(super) use early_reset::EarlyResetForm;
 pub(super) use providers::ProviderForm;
 use gpui_kit::component::{checkbox::Checkbox, input::{Input, InputContentType}, scroll::ScrollableElement};
 
@@ -290,6 +292,7 @@ pub(super) struct SettingsPanel {
     pub(super) extras: Arc<ExtraService>,
     pub(super) key: Entity<InputState>,
     pub(super) form: ProviderForm,
+    pub(super) early: EarlyResetForm,
     pub(super) sources: Vec<Value>,
     pub(super) selected: Option<String>,
     pub(super) review: Option<Value>,
@@ -427,6 +430,8 @@ impl Render for SettingsPanel {
              if deck.light { rgb(0xd9dfe5) } else { rgb(0x383e49) },
              deck.muted(), deck.ink(), deck.green(), deck.shell.settings_page == 2)
         });
+        let early = self.early_panel(panel_bg, line, muted, accent, cx);
+        let show_early = deck.read(cx).shell.settings_page == 1;
         let glm = self.glm_panel(panel_bg, line, muted, accent, cx);
         let suppliers = div().flex_none().flex().flex_col().gap(px(12.)).p(px(16.))
             .rounded(px(12.)).border_1().border_color(line).bg(panel_bg)
@@ -488,7 +493,7 @@ impl Render for SettingsPanel {
                     .hover(move |style| style.bg(line)).child("×")
                     .on_click(|_, window, _| window.remove_window())))
             .child(div().id("settings-scroll").flex_1().min_h(px(0.))
-                .flex().flex_col().gap(px(14.)).p(px(16.)).child(card).when(show_sources, |el| el.child(glm).child(suppliers)).overflow_y_scrollbar())
+                .flex().flex_col().gap(px(14.)).p(px(16.)).child(card).when(show_early, |el| el.child(early)).when(show_sources, |el| el.child(glm).child(suppliers)).overflow_y_scrollbar())
             .child(div().flex_none().px(px(18.)).py(px(6.)).border_t_1().border_color(line)
                 .bg(panel_bg).text_size(px(11.)).text_color(muted).child("滚动查看其他设置  ↕"))
     }

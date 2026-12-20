@@ -107,7 +107,7 @@ pub(crate) fn update_tray_menu(tray: &TrayIcon, prefs: &Preferences) {
     let _ = rates.append(&daily);
     let codex = Submenu::new("Codex", true);
     let _ = codex.append(&CheckMenuItem::with_id("qd.week", "整周视图", true, prefs.weekly_view == Zoom::Week, None));
-    let _ = codex.append(&CheckMenuItem::with_id("qd.until-expiry", "券前视图", true, prefs.weekly_view == Zoom::UntilExpiry, None));
+    let _ = codex.append(&CheckMenuItem::with_id("qd.until-expiry", "重置前视图", true, prefs.weekly_view == Zoom::UntilExpiry, None));
     let _ = codex.append(&PredefinedMenuItem::separator());
     let _ = codex.append(&CheckMenuItem::with_id("qd.dates", "按天显示", true, prefs.codex_daily, None));
     let _ = codex.append(&MenuItem::with_id("qd.report", "上周用量与导出…", true, None));
@@ -401,6 +401,7 @@ pub(crate) struct Preferences {
     pub(crate) card_opacity: CardOpacity,
     pub(crate) codex_daily: bool,
     pub(crate) weekly_view: Zoom,
+    pub(crate) early_resets: std::collections::BTreeMap<String, crate::early_reset::Announcement>,
     pub(crate) rate_chart: bool,
     pub(crate) show_recommended: bool,
     pub(crate) rate_log_scale: bool,
@@ -431,6 +432,7 @@ impl Default for Preferences {
             card_opacity: CardOpacity::default(),
             codex_daily: true,
             weekly_view: Zoom::Week,
+            early_resets: Default::default(),
             rate_chart: true,
             show_recommended: true,
             rate_log_scale: false,
