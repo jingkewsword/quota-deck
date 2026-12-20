@@ -30,7 +30,7 @@ pub use weighted::WeightedOptions;
 const HOUR: i64 = 3_600_000;
 const DAY: i64 = 24 * HOUR;
 const WEEK: i64 = 7 * DAY;
-const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 1_000;
+const SAME_WINDOW_RESET_TOLERANCE_MS: u64 = 3_000;
 const BIN: i64 = HOUR / 4;
 // Also covers two windows per minute for the adaptive eight-week horizon.
 const MAX_SAMPLES: usize = 2 * 28 * 24 * 60 * 4;
@@ -90,6 +90,9 @@ pub struct EarlyDepletion {
     plan: Option<String>,
     reset: u64,
     credit: Option<u64>,
+    credits: Option<u64>,
+    remaining: f64,
+    at: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -113,6 +116,32 @@ struct Sample<'a> {
     plan: Option<&'a str>,
     capped: bool,
     credit_deadline: Option<i64>,
+}
+
+// Find switches before the normal plan and period filters hide them. A
+// redeemed credit can mask a refill even if the balance did not rise.
+fn weekly_start(input: &Observations, provider: &LiveQuota, win: Window, now: i64) -> i64 {
+    let mut rows: Vec<_> = input
+        .iter()
+        .rev()
+        .filter(|p| p.id == win.id && p.time <= now as u64)
+        .take(MAX_SAMPLES)
+        .collect();
+    rows.sort_by_key(|p| std::cmp::Reverse(p.time));
+    rows.dedup_by_key(|p| p.time);
+    let mut credits = provider.credits;
+    for p in rows {
+        if p.period != WEEK as u64
+            || p.plan != provider.plan
+            || p.credits.zip(credits).is_some_and(|(old, new)| old > new)
+            || (p.time as i64 >= win.start()
+                && p.reset.abs_diff(win.reset as u64) > SAME_WINDOW_RESET_TOLERANCE_MS)
+        {
+            return p.time as i64 + 1;
+        }
+        credits = p.credits.or(credits);
+    }
+    0
 }
 
 fn samples(input: &Observations, use_credits: bool) -> Vec<Sample<'_>> {
@@ -575,11 +604,17 @@ pub fn calculate_with_state<T: TimeZone>(
         let mut credit_target = None;
         let mut budget = None;
         if mode != Mode::Off && !provider.stale && (start..win.reset).contains(&now) {
+            let weekly = mode == Mode::Adaptive && win.period == WEEK;
+            let from = if weekly {
+                weekly_start(input, provider, win, now)
+            } else {
+                0
+            };
             let recent = rows.iter().rev().find(|s| {
                 s.window.id == win.id
                     && s.window.period == win.period
-                    && s.window.reset == win.reset
-                    && (start..=now).contains(&s.t)
+                    && (weekly || s.window.reset == win.reset)
+                    && (start.max(from)..=now).contains(&s.t)
             });
             // Successful live replies are sufficient for a flat budget guide
             // at rollover or when scoped history cannot be written. History
@@ -590,11 +625,11 @@ pub fn calculate_with_state<T: TimeZone>(
                 .filter(|t| (start..=now).contains(t) && recent.is_none_or(|s| *t >= s.t))
                 .and(value.remaining);
             if let Some(remaining) = live.or_else(|| recent.map(|s| s.remaining)) {
-                let scoped: Vec<_> = rows
+                let mut scoped: Vec<_> = rows
                     .iter()
                     .copied()
                     .filter(|s| {
-                        s.t <= now
+                        (from..=now).contains(&s.t)
                             && (mode == Mode::Adaptive || s.t >= now - 4 * WEEK)
                             && s.window.id == win.id
                             && s.window.period == win.period
@@ -603,6 +638,15 @@ pub fn calculate_with_state<T: TimeZone>(
                                 || s.plan == provider.plan.as_deref())
                     })
                     .collect();
+                if weekly {
+                    if provider.short_capped || recent.is_some_and(|p| remaining > p.remaining) {
+                        scoped.clear();
+                    }
+                    // Normalize only forecast copies inside the anchored week.
+                    for p in scoped.iter_mut().rev().take_while(|p| p.t >= start) {
+                        p.window.reset = win.reset;
+                    }
+                }
                 guide = match mode {
                     Mode::Off => vec![],
                     Mode::Daily => project(
@@ -622,29 +666,38 @@ pub fn calculate_with_state<T: TimeZone>(
                     Mode::Adaptive => {
                         credit_target = adaptive::target(provider, win, now, options);
                         let end = credit_target.map_or(win.reset, |t| t as i64);
-                        let key = (win.period == WEEK).then(|| EarlyDepletion {
-                            id: value.id.clone(),
-                            plan: provider.plan.clone(),
-                            reset: value.reset,
-                            credit: credit_target,
+                        let prior = previous.as_ref().filter(|p| {
+                            let mut later = remaining;
+                            weekly
+                                && p.id == value.id
+                                && p.plan == provider.plan
+                                && p.credit == credit_target
+                                && p.credits == provider.credits
+                                && p.reset.abs_diff(value.reset) <= SAME_WINDOW_RESET_TOLERANCE_MS
+                                && (from..=now).contains(&p.at)
+                                && scoped.iter().rev().take_while(|s| s.t > p.at).all(|s| {
+                                    let valid = !s.capped && s.remaining >= later;
+                                    later = s.remaining;
+                                    valid
+                                })
+                                && (p.at == now || later <= p.remaining)
                         });
-                        let continuing = key
-                            .as_ref()
-                            .zip(previous.as_ref())
-                            .is_some_and(|(current, previous)| {
-                                current.id == previous.id
-                                    && current.plan == previous.plan
-                                    && current.credit == previous.credit
-                                    && current.reset.abs_diff(previous.reset)
-                                        <= SAME_WINDOW_RESET_TOLERANCE_MS
-                            });
+                        let continuing = prior.is_some();
                         let points = adaptive::guide(
                             tz, &scoped, win, now, end, remaining, options, continuing,
                         );
                         if remaining > 0. {
                             let until = points.last()?.0.round() as i64;
                             if until < end {
-                                *early = key;
+                                *early = Some(EarlyDepletion {
+                                    id: value.id.clone(),
+                                    plan: provider.plan.clone(),
+                                    reset: prior.map_or(value.reset, |p| p.reset),
+                                    credit: credit_target,
+                                    credits: provider.credits,
+                                    remaining,
+                                    at: now,
+                                });
                             }
                             let duration = (until - now).max(1);
                             budget = Some(Budget {

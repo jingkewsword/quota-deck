@@ -66,6 +66,7 @@ pub struct Observation {
     pub used: f64,
     pub interval: u64,
     pub plan: Option<String>,
+    pub credits: Option<u64>,
     pub short_capped: bool,
     pub valid_interval: bool,
 }
@@ -122,11 +123,7 @@ impl Observations {
             let interval = integer(&row["sampleIntervalMs"]);
             let valid_interval = row["sampleIntervalMs"].is_null()
                 || interval.is_some_and(|i| (1..=3_600_000).contains(&i));
-            let short_capped = data["shortCapped"] == true
-                || windows.iter().any(|w| {
-                    integer(&w["periodMs"]) == Some(18_000_000)
-                        && w["usedPercent"].as_f64() == Some(100.)
-                });
+            let short_capped = short_capped(data, windows);
             let base = out.len();
             for w in windows {
                 let (Some(id), Some(period), Some(used)) = (
@@ -180,6 +177,7 @@ impl Observations {
                         interval: interval.unwrap_or(300_000),
                         valid_interval,
                         plan: plan(&data["planType"]).map(str::to_owned),
+                        credits: integer(&data["credits"]),
                         short_capped,
                     },
                     credit_set,
@@ -221,6 +219,13 @@ pub struct LiveWindow {
     pub remaining: Option<f64>,
 }
 
+fn short_capped(data: &Value, windows: &[Value]) -> bool {
+    data["shortCapped"] == true
+        || windows.iter().any(|w| {
+            integer(&w["periodMs"]) == Some(18_000_000) && w["usedPercent"].as_f64() == Some(100.)
+        })
+}
+
 fn available_credits(data: &Value) -> Vec<CreditExpiry> {
     data["creditExpiries"]
         .as_array()
@@ -246,6 +251,8 @@ pub enum CreditExpiry {
 pub struct LiveQuota {
     /// Live credits. Sampled dates never replace this list.
     pub credit_expiries: Vec<CreditExpiry>,
+    pub credits: Option<u64>,
+    pub short_capped: bool,
     pub at: Option<u64>,
     pub stale: bool,
     pub plan: Option<String>,
@@ -273,6 +280,8 @@ impl LiveQuota {
             .collect();
         Self {
             credit_expiries: available_credits(data),
+            credits: integer(&data["credits"]),
+            short_capped: short_capped(data, data["windows"].as_array().map_or(&[], Vec::as_slice)),
             at: integer(&provider["dataAt"]),
             stale: provider["stale"] == true || !provider["error"].is_null(),
             plan: plan(&data["planType"]).map(str::to_owned),
